@@ -427,7 +427,8 @@ func TestEpayRSAModeSignsOrdersAndVerifiesCallbacks(t *testing.T) {
 
 func TestUpdateOptionValidatesEpaySignSettings(t *testing.T) {
 	db := setupModelListControllerTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	require.NoError(t, db.AutoMigrate(&model.Option{}, &model.Tenant{}, &model.TenantOption{}))
+	require.NoError(t, db.Create(&model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}).Error)
 	originalOptionMap := common.OptionMap
 	paymentSetting := operation_setting.GetPaymentSetting()
 	originalSignType := paymentSetting.EpaySignType

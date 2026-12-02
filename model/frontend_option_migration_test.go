@@ -178,3 +178,45 @@ func TestRetiredThemeOptionIsPersistedButNotPublished(t *testing.T) {
 	_, published := common.OptionMap[retiredThemeOptionKey]
 	assert.False(t, published)
 }
+func TestTenantOptionsAreIsolated(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	oldDB := DB
+	DB = db
+	t.Cleanup(func() { DB = oldDB })
+	require.NoError(t, db.AutoMigrate(&TenantOption{}))
+
+	values, err := TenantOptions(1)
+	require.NoError(t, err)
+	assert.Equal(t, "", values["Notice"])
+	require.NoError(t, UpdateTenantOption(1, "Notice", "A"))
+	require.NoError(t, UpdateTenantOption(2, "Notice", "B"))
+	values, err = TenantOptions(1)
+	require.NoError(t, err)
+	assert.Equal(t, "A", values["Notice"])
+	values, err = TenantOptions(2)
+	require.NoError(t, err)
+	assert.Equal(t, "B", values["Notice"])
+	require.NoError(t, UpdateTenantOption(1, "Notice", ""))
+	values, err = TenantOptions(1)
+	require.NoError(t, err)
+	assert.Equal(t, "", values["Notice"])
+	assert.Error(t, UpdateTenantOption(1, "SystemName", "wrong scope"))
+}
+
+func TestDefaultTenantOptionBackfillPreservesChanges(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&Tenant{}, &Option{}, &TenantOption{}))
+	tenant := Tenant{Slug: "default", Name: "Default", Status: 1}
+	require.NoError(t, db.Create(&tenant).Error)
+	require.NoError(t, db.Create(&Option{Key: "Notice", Value: "legacy"}).Error)
+	require.NoError(t, backfillDefaultTenantOptions(db))
+	var option TenantOption
+	require.NoError(t, db.First(&option, "tenant_id = ? AND key = ?", tenant.ID, "Notice").Error)
+	assert.Equal(t, "legacy", option.Value)
+	require.NoError(t, db.Model(&option).Update("value", "changed").Error)
+	require.NoError(t, backfillDefaultTenantOptions(db))
+	require.NoError(t, db.First(&option, "tenant_id = ? AND key = ?", tenant.ID, "Notice").Error)
+	assert.Equal(t, "changed", option.Value)
+}

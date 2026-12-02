@@ -347,6 +347,7 @@ func migrateDB() error {
 		&Tenant{},
 		&TenantMembership{},
 		&TenantUserAccount{},
+		&TenantOption{},
 		&UserSession{},
 		&AuthFlow{},
 		&ExternalIdentityClaim{},
@@ -385,6 +386,9 @@ func migrateDB() error {
 		return err
 	}
 	if err := DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}).Error; err != nil {
+		return err
+	}
+	if err := backfillDefaultTenantOptions(DB); err != nil {
 		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {

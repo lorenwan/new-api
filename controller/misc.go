@@ -178,10 +178,21 @@ func GetStatus(c *gin.Context) {
 }
 
 func GetNotice(c *gin.Context) {
-	common.OptionMapRWMutex.RLock()
-	notice := common.OptionMap["Notice"]
-	common.OptionMapRWMutex.RUnlock()
-	serveRevalidatedJSON(c, notice)
+	slug, explicit := c.GetQuery("tenant")
+	if !explicit {
+		slug = "default"
+	}
+	var tenant model.Tenant
+	if err := model.DB.Where("slug = ? AND status = ?", slug, common.UserStatusEnabled).First(&tenant).Error; err != nil {
+		common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Tenant access denied"))
+		return
+	}
+	values, err := model.TenantOptions(tenant.ID)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+		return
+	}
+	serveRevalidatedJSON(c, values["Notice"])
 }
 
 func GetAbout(c *gin.Context) {

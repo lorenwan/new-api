@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
+import { useSearch } from '@tanstack/react-router'
 import { useState, useMemo } from 'react'
 
 import { useStatus } from '@/hooks/use-status'
@@ -64,6 +65,7 @@ function getAnnouncementKey(item: Record<string, unknown>): string {
  * Provides unread counts and read status management
  */
 export function useNotifications() {
+  const { tenant } = useSearch({ strict: false })
   const [popoverOpen, setPopoverOpen] = useState(false)
   const [activeTab, setActiveTab] = useState<'notice' | 'announcements'>(
     'notice'
@@ -75,8 +77,8 @@ export function useNotifications() {
     isLoading: noticeLoading,
     refetch: refetchNotice,
   } = useQuery({
-    queryKey: ['notice'],
-    queryFn: async () => requireServerSuccess(await getNotice()),
+    queryKey: ['notice', tenant ?? 'default'],
+    queryFn: async () => requireServerSuccess(await getNotice(tenant)),
     staleTime: 1000 * 60 * 5, // 5 minutes
   })
 

@@ -51,16 +51,27 @@ const STATUS_RELATED_KEYS = new Set([
   'QuotaRemindThreshold',
 ])
 
-export function useUpdateOption() {
+export function useUpdateOption(tenant?: string) {
   const queryClient = useQueryClient()
 
   return useMutation({
     mutationFn: async (request: UpdateOptionRequest) =>
-      requireServerSuccess(await updateSystemOption(request)),
+      requireServerSuccess(
+        await updateSystemOption(
+          request,
+          request.key === 'Notice' ? tenant : undefined
+        )
+      ),
     onSuccess: (data, variables) => {
       if (data.success) {
         // Always refresh system-options
         queryClient.invalidateQueries({ queryKey: ['system-options'] })
+
+        if (variables.key === 'Notice') {
+          queryClient.invalidateQueries({
+            queryKey: ['notice', tenant ?? 'default'],
+          })
+        }
 
         // If updating frontend-display-related config, also refresh status
         if (STATUS_RELATED_KEYS.has(variables.key)) {

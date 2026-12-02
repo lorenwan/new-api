@@ -22,10 +22,10 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { getSystemOptions } from '../api'
 
-export function useSystemOptions(enabled = true) {
+export function useSystemOptions(enabled = true, tenant?: string) {
   return useQuery({
-    queryKey: ['system-options'],
-    queryFn: async () => requireServerSuccess(await getSystemOptions()),
+    queryKey: ['system-options', tenant ?? 'platform'],
+    queryFn: async () => requireServerSuccess(await getSystemOptions(tenant)),
     staleTime: 5 * 60 * 1000,
     enabled,
   })

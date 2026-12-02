@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
@@ -82,10 +83,45 @@ func buildCompletionRatioMetaValue(optionValues map[string]string) string {
 }
 
 func GetOptions(c *gin.Context) {
+	if raw, ok := c.Get("tenant_scope"); ok {
+		scope := raw.(middleware.TenantScope)
+		values, err := model.TenantOptions(scope.Tenant.ID)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+			return
+		}
+		options := make([]*model.Option, 0, len(values))
+		for key, value := range values {
+			options = append(options, &model.Option{Key: key, Value: value})
+		}
+		common.ApiSuccess(c, options)
+		return
+	}
+
+	var defaultNotice string
+	if c.Query("scope") != "platform" {
+		var tenant model.Tenant
+		if err := model.DB.Where("slug = ?", "default").First(&tenant).Error; err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+			return
+		}
+		values, err := model.TenantOptions(tenant.ID)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+			return
+		}
+		defaultNotice = values["Notice"]
+	}
 	var options []*model.Option
 	optionValues := make(map[string]string)
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
+		if k == "Notice" {
+			if c.Query("scope") == "platform" {
+				continue
+			}
+			v = defaultNotice
+		}
 		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" {
 			continue
 		}
@@ -189,6 +225,38 @@ func UpdateOption(c *gin.Context) {
 	err := common.DecodeJson(c.Request.Body, &option)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if raw, ok := c.Get("tenant_scope"); ok {
+		value, valid := option.Value.(string)
+		if !valid || option.Key != "Notice" {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		scope := raw.(middleware.TenantScope)
+		if err := model.UpdateTenantOption(scope.Tenant.ID, option.Key, value); err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+			return
+		}
+		common.ApiSuccess(c, nil)
+		return
+	}
+	if option.Key == "Notice" {
+		value, valid := option.Value.(string)
+		if !valid || c.Query("scope") == "platform" {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		var tenant model.Tenant
+		if err := model.DB.Where("slug = ?", "default").First(&tenant).Error; err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+			return
+		}
+		if err := model.UpdateTenantOption(tenant.ID, option.Key, value); err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+			return
+		}
+		common.ApiSuccess(c, nil)
 		return
 	}
 	switch option.Value.(type) {

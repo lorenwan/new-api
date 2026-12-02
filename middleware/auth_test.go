@@ -669,3 +669,46 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
 }
+
+func TestTenantSettingsRequireTenantRoot(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	gin.SetMode(gin.TestMode)
+	user := createMiddlewarePATUser(t, "tenant-settings", "tenant-settings-legacy")
+	tenantA := model.Tenant{Slug: "settings-a", Name: "A", Status: common.UserStatusEnabled}
+	tenantB := model.Tenant{Slug: "settings-b", Name: "B", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&tenantA).Error)
+	require.NoError(t, model.DB.Create(&tenantB).Error)
+	require.NoError(t, model.DB.Create(&model.TenantMembership{TenantID: tenantA.ID, UserID: user.Id, Role: common.RoleRootUser, Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, model.DB.Create(&model.TenantMembership{TenantID: tenantB.ID, UserID: user.Id, Role: common.RoleCommonUser, Status: common.UserStatusEnabled}).Error)
+	bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "tenant-settings-test")
+	require.NoError(t, err)
+	router := gin.New()
+	router.Use(RejectUnmigratedTenantRoutes())
+	router.GET("/api/option/", RootAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.PUT("/api/option/", RootAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.GET("/api/option/model_pricing", RootAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/api/option/?tenant=settings-a", http.StatusNoContent},
+		{"/api/option/?tenant=settings-b", http.StatusForbidden},
+		{"/api/option/?tenant=unknown", http.StatusForbidden},
+		{"/api/option/?scope=platform", http.StatusForbidden},
+		{"/api/option/?tenant=settings-a&scope=platform", http.StatusForbidden},
+		{"/api/option/model_pricing?tenant=settings-a", http.StatusForbidden},
+	} {
+		response := middlewareBearerRequest(router, tc.path, bundle.AccessToken)
+		assert.Equal(t, tc.status, response.Code, "%s: %s", tc.path, response.Body.String())
+	}
+	request := httptest.NewRequest(http.MethodPut, "/api/option/?tenant=settings-a", nil)
+	request.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	require.Equal(t, http.StatusNoContent, response.Code)
+	var audit model.AuditLog
+	require.NoError(t, model.LOG_DB.Order("id desc").First(&audit).Error)
+	require.NotNil(t, audit.Other.AuditInfo)
+	assert.Equal(t, fmt.Sprint(tenantA.ID), audit.Other.AuditInfo.Params["tenant_id"])
+	assert.Equal(t, user.Id, audit.UserId)
+}

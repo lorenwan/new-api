@@ -149,6 +149,10 @@ func finishAdminAudit(c *gin.Context, writer *auditResponseWriter) {
 	for _, p := range c.Params {
 		routeParams[p.Key] = p.Value
 	}
+	if raw, ok := c.Get("tenant_scope"); ok {
+		scope := raw.(TenantScope)
+		routeParams["tenant_id"] = strconv.Itoa(scope.Tenant.ID)
+	}
 
 	// op.params 为语言无关参数，供前端 i18n 渲染；generic 时携带 method/route。
 	opParams := map[string]any{}

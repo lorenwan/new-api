@@ -14,7 +14,7 @@ import (
 func RejectUnmigratedTenantRoutes() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		tenant, hasTenant := c.GetQuery("tenant")
-		if hasTenant && (c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && tenant != "default")) {
+		if hasTenant && (c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && !isTenantSettingsRoute(c) && c.FullPath() != "/api/notice" && tenant != "default")) {
 			abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
 			return
 		}
@@ -71,4 +71,9 @@ func requiresTenantScope(c *gin.Context) bool {
 
 func isTenantSelfRoute(c *gin.Context) bool {
 	return c.FullPath() == "/api/user/self" && c.Request.Method == http.MethodGet
+}
+
+// Only the general options endpoint has tenant-aware handlers.
+func isTenantSettingsRoute(c *gin.Context) bool {
+	return c.FullPath() == "/api/option/" && (c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPut)
 }

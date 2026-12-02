@@ -44,6 +44,7 @@ type SettingsPageProps<
     titleKey: string
   }
   extraArgs?: TExtraArgs
+  tenant?: string
   loadingMessage?: string
   resolveSettings?: (
     settings: TSettings,
@@ -108,11 +109,12 @@ export function SettingsPage<
   getSectionContent,
   getSectionMeta,
   extraArgs,
+  tenant,
   loadingMessage = 'Loading settings...',
   resolveSettings,
 }: SettingsPageProps<TSettings, TSectionId, TExtraArgs>) {
   const { t } = useTranslation()
-  const { data, isLoading, isError, refetch } = useSystemOptions()
+  const { data, isLoading, isError, refetch } = useSystemOptions(true, tenant)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const params = useParams({ from: routePath as any })
   const activeSection = (params?.section ?? defaultSection) as TSectionId
