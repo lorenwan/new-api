@@ -8,6 +8,8 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -174,6 +176,43 @@ func AssignTenantUser(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	common.ApiSuccess(c, nil)
+}
+
+func RemoveTenantUser(c *gin.Context) {
+	tenantID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || tenantID <= 0 {
+		common.ApiErrorT(c, "Invalid tenant ID")
+		return
+	}
+	userID, err := strconv.Atoi(c.Param("user_id"))
+	if err != nil || userID <= 0 {
+		common.ApiErrorT(c, "Invalid user ID")
+		return
+	}
+	authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserDelete, struct {
+		UserID   int `json:"user_id"`
+		TenantID int `json:"tenant_id"`
+	}{UserID: userID, TenantID: tenantID})
+	if authorization == nil {
+		return
+	}
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		if err := model.RemoveTenantMemberWithTx(tx, tenantID, userID); err != nil {
+			return err
+		}
+		return authz.ClearTenantUserPermissionsInTx(tx, tenantID, userID)
+	})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := authz.ReloadPolicy(); err != nil {
+		common.SysError(common.LogText("failed to reload tenant permissions: %s", err.Error()))
+	}
+	recordManageAuditFor(c, userID, "tenant.membership_remove", map[string]any{
+		"tenant_id": tenantID, "verification_method": authorization.Method,
+	})
 	common.ApiSuccess(c, nil)
 }
 

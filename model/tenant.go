@@ -17,6 +17,8 @@ type Tenant struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
+const TenantMembershipRemoved = 3
+
 type TenantMembership struct {
 	TenantID  int       `json:"tenant_id" gorm:"primaryKey;index:idx_tenant_member_group,priority:1;index:idx_user_tenant_status,priority:3"`
 	UserID    int       `json:"user_id" gorm:"primaryKey;index:idx_user_tenant_status,priority:1"`
@@ -61,4 +63,35 @@ func CreateUserInDefaultTenant(user *User) error {
 		}
 		return createDefaultTenantAccount(tx, user)
 	})
+}
+
+// RemoveTenantMemberWithTx closes the membership and revokes only its model API keys.
+func RemoveTenantMemberWithTx(tx *gorm.DB, tenantID, userID int) error {
+	var tenant Tenant
+	if err := tx.Select("id", "slug").First(&tenant, tenantID).Error; err != nil {
+		return err
+	}
+	var membership TenantMembership
+	if err := lockForUpdate(tx).Where("tenant_id = ? AND user_id = ?", tenantID, userID).First(&membership).Error; err != nil {
+		return err
+	}
+	tokens := tx.Model(&Token{}).Where("user_id = ?", userID)
+	if tenant.Slug == "default" {
+		// Until historic keys are assigned by the operator, only the default
+		// tenant can own a key without an explicit tenant ID.
+		tokens = tokens.Where("(tenant_id = ? OR tenant_id = ? OR tenant_id IS NULL)", tenantID, 0)
+	} else {
+		tokens = tokens.Where("tenant_id = ?", tenantID)
+	}
+	var revoked []Token
+	if err := tokens.Session(&gorm.Session{}).Select("id", commonKeyCol).Find(&revoked).Error; err != nil {
+		return err
+	}
+	if err := invalidateTokensCache(revoked); err != nil {
+		return err
+	}
+	if err := tokens.Delete(&Token{}).Error; err != nil {
+		return err
+	}
+	return tx.Model(&membership).Update("status", TenantMembershipRemoved).Error
 }

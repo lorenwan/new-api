@@ -301,7 +301,11 @@ func handleOAuthVerification(c *gin.Context, provider string, oauthUser *oauth.O
 		writeSecurityOperationError(c, err)
 		return
 	}
-	recordUserSecurityAudit(c, identity.UserID, "user.security_verify", map[string]any{"method": proof.Method, "scope": proof.Scope, "provider": provider})
+	audit := map[string]any{"method": proof.Method, "scope": proof.Scope, "provider": provider}
+	if proof.TenantID > 0 {
+		audit["tenant_id"] = proof.TenantID
+	}
+	recordUserSecurityAudit(c, identity.UserID, "user.security_verify", audit)
 	common.ApiSuccess(c, proof)
 }
 
