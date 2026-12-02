@@ -42,6 +42,9 @@ func TestMain(m *testing.M) {
 	if err := db.AutoMigrate(
 		&Task{},
 		&User{},
+		&Tenant{},
+		&TenantMembership{},
+		&TenantUserAccount{},
 		&UserSession{},
 		&AuthFlow{},
 		&ExternalIdentityClaim{},
@@ -67,6 +70,10 @@ func TestMain(m *testing.M) {
 		panic("failed to migrate: " + err.Error())
 	}
 
+	if err := db.Create(&Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}).Error; err != nil {
+		panic("failed to create default test tenant: " + err.Error())
+	}
+
 	os.Exit(m.Run())
 }
 
@@ -83,6 +90,8 @@ func truncateTables(t *testing.T) {
 		DB.Exec("DELETE FROM tokens")
 		DB.Exec("DELETE FROM user_access_tokens")
 		DB.Exec("DELETE FROM user_oauth_bindings")
+		DB.Exec("DELETE FROM tenant_user_accounts")
+		DB.Exec("DELETE FROM tenant_memberships")
 		DB.Exec("DELETE FROM users")
 		DB.Exec("DELETE FROM logs")
 		DB.Exec("DELETE FROM channels")

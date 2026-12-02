@@ -17,12 +17,19 @@ import (
 func SetApiRouter(router *gin.Engine) {
 	apiRouter := router.Group("/api")
 	apiRouter.Use(middleware.RouteTag("api"))
+	apiRouter.Use(middleware.RejectUnmigratedTenantRoutes())
 	apiRouter.Use(gzip.Gzip(gzip.DefaultCompression))
 	apiRouter.Use(middleware.AccessTokenAudit())
 	apiRouter.Use(middleware.BodyStorageCleanup()) // 清理请求体存储
 	apiRouter.Use(middleware.GlobalAPIRateLimit())
 	anonymousRequestBodyLimit := middleware.AnonymousRequestBodyLimit()
 	{
+		apiRouter.GET("/tenants", middleware.RootAuth(), controller.ListTenants)
+		apiRouter.POST("/tenants", middleware.RootAuth(), controller.CreateTenant)
+		apiRouter.GET("/tenants/:id", middleware.RootAuth(), controller.GetTenant)
+		apiRouter.GET("/user/:id/tenants", middleware.RootAuth(), controller.ListUserTenants)
+		apiRouter.PATCH("/tenants/:id", middleware.RootAuth(), controller.UpdateTenant)
+		apiRouter.PUT("/tenants/:id/users/:user_id", middleware.RootAuth(), controller.AssignTenantUser)
 		apiRouter.GET("/setup", controller.GetSetup)
 		apiRouter.POST("/setup", anonymousRequestBodyLimit, controller.PostSetup)
 		apiRouter.GET("/status", controller.GetStatus)
@@ -98,6 +105,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.POST("/sessions/revoke-others", middleware.DisableCache(), controller.RevokeOtherLoginSessions)
 				selfRoute.GET("/self/groups", controller.GetUserGroups)
 				selfRoute.GET("/self", controller.GetSelf)
+				selfRoute.GET("/self/tenants", controller.ListSelfTenants)
 				selfRoute.GET("/models", controller.GetUserModels)
 				selfRoute.PUT("/self", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.UpdateSelf)
 				selfRoute.DELETE("/self", middleware.DisableCache(), controller.DeleteSelf)

@@ -62,6 +62,28 @@ func authHelper(c *gin.Context, minRole int) {
 		abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_USER_DISABLED", common.NewMessage("User has been banned"))
 		return
 	}
+	slug, explicit := c.GetQuery("tenant")
+	tenantRoute := requiresTenantScope(c)
+	if explicit && tenantRoute && slug != "default" && (useAccessToken || !isTenantSelfRoute(c)) {
+		abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
+		return
+	}
+	if !explicit && c.Query("scope") != "platform" && tenantRoute {
+		slug = "default"
+		explicit = true
+	}
+	if explicit && tenantRoute {
+		scope, err := ResolveTenantScope(slug, user)
+		if err != nil {
+			abortWithWebMessage(c, http.StatusForbidden, "TENANT_ACCESS_DENIED", common.NewMessage("Tenant access denied"))
+			return
+		}
+		c.Set("tenant_scope", scope)
+	}
+	if c.Query("scope") == "platform" && user.Role != common.RoleRootUser {
+		abortWithWebMessage(c, http.StatusForbidden, "TENANT_ACCESS_DENIED", common.NewMessage("Tenant access denied"))
+		return
+	}
 	if user.Role < minRole {
 		abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
 		return

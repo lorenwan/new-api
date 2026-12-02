@@ -34,6 +34,8 @@ export interface AuthUser {
   display_name?: string
   email?: string
   role: number
+  platform_root?: boolean
+  tenant_slug?: string
   status?: number
   group?: string
   quota?: number
@@ -114,7 +116,26 @@ export const useAuthStore = create<AuthState>()((set) => ({
         ...state,
         auth: {
           ...state.auth,
-          user: bundle.user,
+          user:
+            state.auth.user?.tenant_slug &&
+            state.auth.session?.sid === bundle.session.sid &&
+            state.auth.user.id === bundle.user.id
+              ? {
+                  ...bundle.user,
+                  tenant_slug: state.auth.user.tenant_slug,
+                  role: state.auth.user.role,
+                  group: state.auth.user.group,
+                  quota: state.auth.user.quota,
+                  used_quota: state.auth.user.used_quota,
+                  request_count: state.auth.user.request_count,
+                  aff_count: state.auth.user.aff_count,
+                  aff_quota: state.auth.user.aff_quota,
+                  aff_history_quota: state.auth.user.aff_history_quota,
+                  inviter_id: state.auth.user.inviter_id,
+                  stripe_customer: state.auth.user.stripe_customer,
+                  permissions: state.auth.user.permissions,
+                }
+              : bundle.user,
           accessToken: bundle.access_token,
           accessExpiresAt: bundle.access_expires_at,
           session: bundle.session,

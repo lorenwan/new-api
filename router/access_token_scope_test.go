@@ -148,7 +148,9 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 
 func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 	setupRelayRouterTestDB(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.PerfMetric{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.PerfMetric{}, &model.Tenant{}, &model.TenantMembership{}))
+	tenant := model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&tenant).Error)
 	engine := gin.New()
 	SetApiRouter(engine)
 	for _, tc := range []struct {
@@ -165,6 +167,7 @@ func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 			if tc.role != 0 {
 				user := model.User{Username: tc.name, AffCode: tc.name, Role: tc.role, Group: "default", Status: common.UserStatusEnabled}
 				require.NoError(t, model.DB.Create(&user).Error)
+				require.NoError(t, model.DB.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: user.Id, Role: user.Role, Group: user.Group, Status: common.UserStatusEnabled}).Error)
 				suffix, err := common.GenerateRandomCharsKey(43)
 				require.NoError(t, err)
 				raw := model.AccessTokenPrefix + suffix

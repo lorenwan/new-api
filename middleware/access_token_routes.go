@@ -42,6 +42,13 @@ func accessTokenScopeRule(scope string) accessTokenRouteRule {
 // DeclareAccessTokenPermissionRoute when they are registered.
 var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	// router/api-router.go: top level
+	"GET /api/tenants/:id":                accessTokenSessionRule,
+	"GET /api/user/:id/tenants":           accessTokenSessionRule,
+	"GET /api/tenants":                    accessTokenSessionRule,
+	"PUT /api/tenants/:id/users/:user_id": accessTokenSessionRule,
+	"GET /api/user/self/tenants":          accessTokenSessionRule,
+	"PATCH /api/tenants/:id":              accessTokenSessionRule,
+	"POST /api/tenants":                   accessTokenSessionRule,
 	"GET /api/models":                     accessTokenScopeRule("profile:read"),
 	"GET /api/status/test":                accessTokenScopeRule("log:read"),
 	"GET /api/pricing":                    accessTokenAnyRule,

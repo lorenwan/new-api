@@ -473,11 +473,38 @@ func GetSelf(c *gin.Context) {
 		return
 	}
 	responseData := buildSelfUserData(user)
+	if value, ok := c.Get("tenant_scope"); ok {
+		scope := value.(middleware.TenantScope)
+		responseData["tenant_slug"] = scope.Tenant.Slug
+		responseData["role"] = scope.Role
+		responseData["group"] = scope.Group
+		userRole = scope.Role
+		if scope.Tenant.Slug != "default" {
+			var account model.TenantUserAccount
+			err := model.DB.Where("tenant_id = ? AND user_id = ?", scope.Tenant.ID, id).First(&account).Error
+			if err != nil && !(errors.Is(err, gorm.ErrRecordNotFound) && user.Role == common.RoleRootUser) {
+				common.ApiError(c, err)
+				return
+			}
+			responseData["quota"] = account.Quota
+			responseData["used_quota"] = account.UsedQuota
+			responseData["request_count"] = account.RequestCount
+			responseData["aff_count"] = account.AffCount
+			responseData["aff_quota"] = account.AffQuota
+			responseData["aff_history_quota"] = account.AffHistoryQuota
+			responseData["inviter_id"] = account.InviterID
+			responseData["stripe_customer"] = ""
+		}
+	}
 	// The authenticated role is loaded from GetUserCache. It should equal the
 	// row role, but use it for capabilities so GetSelf and login/refresh remain
 	// consistent with the authorization decision made for this request.
 	permissions := calculateUserPermissions(userRole)
-	permissions["admin_permissions"] = authz.Capabilities(id, userRole)
+	if value, ok := c.Get("tenant_scope"); ok && value.(middleware.TenantScope).Tenant.Slug != "default" {
+		permissions["admin_permissions"] = authz.Capabilities(0, userRole)
+	} else {
+		permissions["admin_permissions"] = authz.Capabilities(id, userRole)
+	}
 	responseData["permissions"] = permissions
 
 	c.JSON(http.StatusOK, gin.H{
@@ -501,6 +528,7 @@ func buildSelfUserData(user *model.User) map[string]any {
 		"display_name":      user.DisplayName,
 		"has_password":      user.HasPassword,
 		"role":              user.Role,
+		"platform_root":     user.Role == common.RoleRootUser,
 		"status":            user.Status,
 		"email":             user.Email,
 		"github_id":         user.GitHubId,

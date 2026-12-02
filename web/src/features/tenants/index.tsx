@@ -1,0 +1,305 @@
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+/*
+Copyright (C) 2023-2026 QuantumNous
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as
+published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+For commercial licensing, please contact support@quantumnous.com
+*/
+import { useState, type FormEvent } from 'react'
+import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
+
+import { Main } from '@/components/layout/components/main'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { api } from '@/lib/http-client'
+import { getRoleLabelKey, ROLE } from '@/lib/roles'
+import {
+  getServerErrorMessage,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
+import type { Tenant } from '@/lib/tenant'
+
+type Result<T> = { success: boolean; data: T; message?: string }
+
+type Membership = {
+  tenant_id: number
+  role: number
+  group: string
+  membership_status: number
+}
+
+export function TenantManagement() {
+  const { t } = useTranslation()
+  const queryClient = useQueryClient()
+  const [page, setPage] = useState(1)
+  const [selected, setSelected] = useState<Tenant>()
+  const [userID, setUserID] = useState('')
+  const [memberships, setMemberships] = useState<{
+    userID: string
+    entries: Membership[]
+  }>()
+  const [saving, setSaving] = useState(false)
+  const tenants = useQuery({
+    queryKey: ['platform', 'tenants', page],
+    queryFn: async () => {
+      const { data } = await api.get<
+        Result<{ items: Tenant[]; total: number; page_size: number }>
+      >('/api/tenants', {
+        params: { p: page },
+      })
+      return requireServerSuccess(data).data
+    },
+  })
+
+  async function submit(
+    event: FormEvent<HTMLFormElement>,
+    action: (form: FormData) => Promise<void>
+  ) {
+    event.preventDefault()
+    setSaving(true)
+    try {
+      await action(new FormData(event.currentTarget))
+    } catch (error) {
+      toast.error(getServerErrorMessage(error))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function saveTenant(form: FormData) {
+    const name = String(form.get('name'))
+    if (selected) {
+      const status = Number(form.get('status'))
+      const { data } = await api.patch<Result<Tenant>>(
+        `/api/tenants/${selected.id}`,
+        { name, status }
+      )
+      setSelected(requireServerSuccess(data).data)
+    } else {
+      const { data } = await api.post<Result<Tenant>>('/api/tenants', {
+        name,
+        slug: form.get('slug'),
+      })
+      setSelected(requireServerSuccess(data).data)
+    }
+    await queryClient.invalidateQueries({ queryKey: ['platform', 'tenants'] })
+    toast.success(t('Saved successfully'))
+  }
+
+  async function loadMemberships(id: string) {
+    const { data } = await api.get<Result<Membership[]>>(
+      `/api/user/${id}/tenants`
+    )
+    setMemberships({ userID: id, entries: requireServerSuccess(data).data })
+  }
+
+  async function assignUser(form: FormData) {
+    if (!selected) return
+    const { data } = await api.put<Result<null>>(
+      `/api/tenants/${selected.id}/users/${userID}`,
+      {
+        role: Number(form.get('role')),
+        group: form.get('group'),
+        status: Number(form.get('status')),
+      }
+    )
+    requireServerSuccess(data)
+    await loadMemberships(userID)
+    toast.success(t('Saved successfully'))
+  }
+
+  const entries =
+    memberships?.userID === userID ? memberships.entries : undefined
+  const membership = entries?.find((entry) => entry.tenant_id === selected?.id)
+
+  return (
+    <Main className='space-y-5'>
+      <h1 className='text-2xl font-semibold'>{t('Manage tenants')}</h1>
+      {tenants.isPending && <p>{t('Loading...')}</p>}
+      {tenants.error && (
+        <p role='alert'>{getServerErrorMessage(tenants.error)}</p>
+      )}
+      <div className='flex flex-wrap gap-2'>
+        <Button
+          variant='outline'
+          disabled={saving}
+          onClick={() => setSelected(undefined)}
+        >
+          {t('Add tenant')}
+        </Button>
+        {tenants.data?.items.map((tenant) => (
+          <Button
+            key={tenant.id}
+            disabled={saving}
+            variant={tenant.id === selected?.id ? 'secondary' : 'ghost'}
+            onClick={() => setSelected(tenant)}
+          >
+            {tenant.name}
+          </Button>
+        ))}
+      </div>
+      {tenants.data && tenants.data.total > tenants.data.page_size && (
+        <div className='flex gap-2'>
+          <Button
+            variant='outline'
+            disabled={page === 1}
+            onClick={() => setPage(page - 1)}
+          >
+            {t('Previous')}
+          </Button>
+          <Button
+            variant='outline'
+            disabled={page * tenants.data.page_size >= tenants.data.total}
+            onClick={() => setPage(page + 1)}
+          >
+            {t('Next')}
+          </Button>
+        </div>
+      )}
+      <form
+        key={selected?.id ?? 'new'}
+        className='max-w-md space-y-3'
+        onSubmit={(event) => void submit(event, saveTenant)}
+      >
+        <div className='space-y-1'>
+          <Label htmlFor='tenant-name'>{t('Name')}</Label>
+          <Input
+            id='tenant-name'
+            name='name'
+            maxLength={255}
+            defaultValue={selected?.name}
+            required
+          />
+        </div>
+        <div className='space-y-1'>
+          <Label htmlFor='tenant-slug'>{t('Tenant slug')}</Label>
+          <Input
+            id='tenant-slug'
+            name='slug'
+            maxLength={64}
+            pattern='[a-z0-9]+(?:-[a-z0-9]+)*'
+            defaultValue={selected?.slug}
+            disabled={!!selected}
+            required
+          />
+        </div>
+        {selected && <Status initial={selected.status} id='tenant-status' />}
+        <Button type='submit' disabled={saving}>
+          {t('Save')}
+        </Button>
+      </form>
+      {selected && (
+        <section className='max-w-md space-y-3'>
+          <h2 className='text-lg font-medium'>{t('Assign user to tenant')}</h2>
+          <form
+            className='space-y-3'
+            onSubmit={(event) =>
+              void submit(event, () => loadMemberships(userID))
+            }
+          >
+            <div className='space-y-1'>
+              <Label htmlFor='tenant-user-id'>{t('User ID')}</Label>
+              <Input
+                id='tenant-user-id'
+                type='number'
+                min='1'
+                step='1'
+                required
+                value={userID}
+                onChange={(event) => {
+                  setUserID(event.target.value)
+                  setMemberships(undefined)
+                }}
+              />
+            </div>
+            <Button type='submit' variant='outline' disabled={saving}>
+              {t('Search')}
+            </Button>
+          </form>
+          {entries && (
+            <form
+              key={`${selected.id}:${userID}`}
+              className='space-y-3'
+              onSubmit={(event) => void submit(event, assignUser)}
+            >
+              <div className='space-y-1'>
+                <Label htmlFor='tenant-user-role'>{t('Role')}</Label>
+                <Select
+                  name='role'
+                  defaultValue={String(membership?.role ?? ROLE.USER)}
+                >
+                  <SelectTrigger id='tenant-user-role'>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {[ROLE.USER, ROLE.ADMIN, ROLE.SUPER_ADMIN].map((role) => (
+                      <SelectItem key={role} value={String(role)}>
+                        {t(getRoleLabelKey(role))}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className='space-y-1'>
+                <Label htmlFor='tenant-user-group'>{t('Group')}</Label>
+                <Input
+                  id='tenant-user-group'
+                  name='group'
+                  maxLength={64}
+                  defaultValue={membership?.group ?? 'default'}
+                  required
+                />
+              </div>
+              <Status
+                initial={membership?.membership_status ?? 1}
+                id='tenant-user-status'
+              />
+              <Button type='submit' disabled={saving}>
+                {t('Save')}
+              </Button>
+            </form>
+          )}
+        </section>
+      )}
+    </Main>
+  )
+}
+
+function Status({ initial, id }: { initial: number; id: string }) {
+  const { t } = useTranslation()
+  return (
+    <div className='space-y-1'>
+      <Label htmlFor={id}>{t('Status')}</Label>
+      <Select name='status' defaultValue={String(initial)}>
+        <SelectTrigger id={id}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value='1'>{t('Enabled')}</SelectItem>
+          <SelectItem value='2'>{t('Disabled')}</SelectItem>
+        </SelectContent>
+      </Select>
+    </div>
+  )
+}
