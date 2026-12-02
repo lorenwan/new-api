@@ -1,4 +1,3 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query'
 /*
 Copyright (C) 2023-2026 QuantumNous
 
@@ -17,10 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Main } from '@/components/layout/components/main'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -32,6 +33,10 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import {
+  SecureVerificationDialog,
+  useSecureVerification,
+} from '@/features/auth/secure-verification'
 import { api } from '@/lib/http-client'
 import { getRoleLabelKey, ROLE } from '@/lib/roles'
 import {
@@ -60,6 +65,8 @@ export function TenantManagement() {
     entries: Membership[]
   }>()
   const [saving, setSaving] = useState(false)
+  const [removeOpen, setRemoveOpen] = useState(false)
+  const verification = useSecureVerification()
   const tenants = useQuery({
     queryKey: ['platform', 'tenants', page],
     queryFn: async () => {
@@ -131,7 +138,49 @@ export function TenantManagement() {
 
   const entries =
     memberships?.userID === userID ? memberships.entries : undefined
-  const membership = entries?.find((entry) => entry.tenant_id === selected?.id)
+  const membership = entries?.find(
+    (entry) => entry.tenant_id === selected?.id && entry.membership_status !== 3
+  )
+  const removed = entries?.some(
+    (entry) => entry.tenant_id === selected?.id && entry.membership_status === 3
+  )
+
+  async function removeUser() {
+    if (!selected || !membership) return
+    const tenantId = selected.id
+    const targetUserID = userID
+    setSaving(true)
+    try {
+      const proof = await verification.requestVerification({
+        scope: 'admin.user.delete',
+        context: { user_id: Number(targetUserID), tenant_id: tenantId },
+        title: t('Remove user from tenant'),
+        description: t(
+          'Confirm your identity before accessing this sensitive action.'
+        ),
+      })
+      if (!proof) return
+      const { data } = await api.delete<Result<null>>(
+        `/api/tenants/${tenantId}/users/${targetUserID}`,
+        {
+          headers: { 'X-Security-Proof': proof.proof_token },
+          singleUseAuthorization: true,
+        }
+      )
+      requireServerSuccess(data)
+      setRemoveOpen(false)
+      await Promise.all([
+        loadMemberships(targetUserID),
+        queryClient.invalidateQueries({ queryKey: ['platform', 'tenants'] }),
+        queryClient.invalidateQueries({ queryKey: ['tenants'] }),
+      ])
+      toast.success(t('Saved successfully'))
+    } catch (error) {
+      toast.error(getServerErrorMessage(error))
+    } finally {
+      setSaving(false)
+    }
+  }
 
   return (
     <Main className='space-y-5'>
@@ -226,6 +275,7 @@ export function TenantManagement() {
                 min='1'
                 step='1'
                 required
+                disabled={saving}
                 value={userID}
                 onChange={(event) => {
                   setUserID(event.target.value)
@@ -239,7 +289,7 @@ export function TenantManagement() {
           </form>
           {entries && (
             <form
-              key={`${selected.id}:${userID}`}
+              key={`${selected.id}:${userID}:${membership?.membership_status ?? 3}`}
               className='space-y-3'
               onSubmit={(event) => void submit(event, assignUser)}
             >
@@ -275,13 +325,48 @@ export function TenantManagement() {
                 initial={membership?.membership_status ?? 1}
                 id='tenant-user-status'
               />
-              <Button type='submit' disabled={saving}>
-                {t('Save')}
-              </Button>
+              {removed && <p>{t('Removed')}</p>}
+              <div className='flex gap-2'>
+                <Button type='submit' disabled={saving}>
+                  {t('Save')}
+                </Button>
+                {membership && (
+                  <Button
+                    type='button'
+                    variant='destructive'
+                    disabled={saving}
+                    onClick={() => setRemoveOpen(true)}
+                  >
+                    {t('Remove')}
+                  </Button>
+                )}
+              </div>
             </form>
           )}
         </section>
       )}
+      <ConfirmDialog
+        open={removeOpen && !verification.isActive}
+        onOpenChange={setRemoveOpen}
+        title={t('Remove user from tenant')}
+        desc={
+          <>
+            <p>
+              {selected?.name} · {t('User ID')}: {userID}
+            </p>
+            <p>
+              {t(
+                'The account and history are preserved. Tenant API keys will be revoked.'
+              )}
+            </p>
+          </>
+        }
+        confirmText={t('Remove')}
+        destructive
+        isLoading={saving}
+        handleConfirm={removeUser}
+      />
+      <SecureVerificationDialog {...verification.dialogProps} />
     </Main>
   )
 }

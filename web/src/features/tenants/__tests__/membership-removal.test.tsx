@@ -1,0 +1,118 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, expect, it, vi } from 'vitest'
+
+import { api } from '@/lib/http-client'
+
+import { TenantManagement } from '../index'
+
+afterEach(() => vi.restoreAllMocks())
+
+it('verifies the tenant and user before removal and refreshes membership', async () => {
+  let removed = false
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/tenants')
+      {return {
+        data: {
+          success: true,
+          data: {
+            items: [{ id: 4, slug: 'acme', name: 'Acme', status: 1 }],
+            total: 1,
+            page_size: 10,
+          },
+        },
+      }}
+    if (url === '/api/user/7/tenants')
+      {return {
+        data: {
+          success: true,
+          data: [
+            {
+              tenant_id: 4,
+              role: 1,
+              group: 'default',
+              membership_status: removed ? 3 : 1,
+            },
+          ],
+        },
+      }}
+    if (url === '/api/verify/methods')
+      {return {
+        data: {
+          success: true,
+          data: {
+            scope: 'admin.user.delete',
+            methods: [{ method: 'session', available: true }],
+            oauth_providers: [],
+            password_encryption_enabled: false,
+          },
+        },
+      }}
+    throw new Error(`Unexpected GET ${url}`)
+  })
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        proof_token: 'proof',
+        scope: 'admin.user.delete',
+        method: 'session',
+        expires_at: Math.floor(Date.now() / 1000) + 60,
+      },
+    },
+  })
+  const del = vi.spyOn(api, 'delete').mockImplementation(async () => {
+    removed = true
+    return { data: { success: true } }
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={client}>
+      <TenantManagement />
+    </QueryClientProvider>
+  )
+
+  await user.click(await screen.findByRole('button', { name: 'Acme' }))
+  await user.type(screen.getByLabelText('User ID'), '7')
+  await user.click(screen.getByRole('button', { name: 'Search' }))
+  await user.click(await screen.findByRole('button', { name: 'Remove' }))
+  const dialog = screen.getByRole('alertdialog')
+  expect(
+    within(dialog).getByText(
+      'The account and history are preserved. Tenant API keys will be revoked.'
+    )
+  ).toBeInTheDocument()
+  await user.click(within(dialog).getByRole('button', { name: 'Remove' }))
+
+  await waitFor(() =>
+    expect(del).toHaveBeenCalledWith(
+      '/api/tenants/4/users/7',
+      expect.objectContaining({
+        headers: { 'X-Security-Proof': 'proof' },
+        singleUseAuthorization: true,
+      })
+    )
+  )
+  expect(get).toHaveBeenCalledWith(
+    '/api/verify/methods',
+    expect.objectContaining({
+      params: { scope: 'admin.user.delete', tenant_id: 4 },
+    })
+  )
+  expect(post).toHaveBeenCalledWith(
+    '/api/verify',
+    expect.objectContaining({
+      scope: 'admin.user.delete',
+      context: { user_id: 7, tenant_id: 4 },
+    }),
+    expect.anything()
+  )
+  expect(await screen.findByText('Removed')).toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: 'Remove' })
+  ).not.toBeInTheDocument()
+})
