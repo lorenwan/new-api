@@ -27,7 +27,6 @@ import { AuthenticatedLayout } from '@/components/layout'
 import { TenantSwitcher } from '@/components/tenant-switcher'
 import { GeneralError } from '@/features/errors/general-error'
 import { resolveAuthentication } from '@/lib/auth-session'
-import { ROLE } from '@/lib/roles'
 import { getTenantSelf, getTenants, type Tenant } from '@/lib/tenant'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -45,6 +44,7 @@ function switchTenant(slug: string) {
   if (target.pathname.replace(/\/$/, '') === '/users/tenants') {
     target.pathname = '/dashboard'
   }
+  target.searchParams.delete('scope')
   target.searchParams.set('tenant', slug)
   window.location.assign(target)
 }
@@ -109,13 +109,21 @@ export const Route = createFileRoute('/_authenticated')({
     }
 
     const tenants = await getTenants()
-    const platformRoot =
-      auth.user.platform_root ?? auth.user.role === ROLE.SUPER_ADMIN
+    const platformRoot = auth.user.platform_root === true
     const target = new URL(location.href, window.location.origin)
     if (
       target.pathname.replace(/\/$/, '') === '/users/tenants' &&
       platformRoot
     ) {
+      return { tenants, platformRoot, selectedTenant: undefined }
+    }
+    if (
+      target.pathname.replace(/\/$/, '') === '/users' &&
+      target.searchParams.get('scope') === 'platform'
+    ) {
+      if (!platformRoot || target.searchParams.has('tenant')) {
+        throw new TenantSelectionError(tenants, platformRoot)
+      }
       return { tenants, platformRoot, selectedTenant: undefined }
     }
     const explicit = target.searchParams.get('tenant')

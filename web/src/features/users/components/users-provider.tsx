@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { getRouteApi } from '@tanstack/react-router'
 import React, { useCallback, useMemo, useState } from 'react'
 
 import {
@@ -24,9 +25,13 @@ import {
 } from '@/features/auth/secure-verification'
 import useDialogState from '@/hooks/use-dialog'
 
+import type { UserScope } from '../api'
 import type { User, UsersDialogType } from '../types'
 
+const route = getRouteApi('/_authenticated')
+
 type UsersContextType = {
+  scope: UserScope
   open: UsersDialogType | null
   setOpen: (str: UsersDialogType | null) => void
   currentRow: User | null
@@ -44,6 +49,7 @@ type UsersContextType = {
 const UsersContext = React.createContext<UsersContextType | null>(null)
 
 export function UsersProvider({ children }: { children: React.ReactNode }) {
+  const { selectedTenant } = route.useRouteContext()
   const [open, setOpen] = useDialogState<UsersDialogType>(null)
   const [currentRow, setCurrentRow] = useState<User | null>(null)
   const [refreshTrigger, setRefreshTrigger] = useState(0)
@@ -60,6 +66,9 @@ export function UsersProvider({ children }: { children: React.ReactNode }) {
 
   const value = useMemo(
     () => ({
+      scope: selectedTenant
+        ? { tenant: selectedTenant }
+        : { scope: 'platform' as const },
       open,
       setOpen,
       currentRow,
@@ -70,6 +79,7 @@ export function UsersProvider({ children }: { children: React.ReactNode }) {
       verificationActive,
     }),
     [
+      selectedTenant,
       open,
       setOpen,
       currentRow,

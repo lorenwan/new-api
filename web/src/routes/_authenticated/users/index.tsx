@@ -24,6 +24,7 @@ import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 const usersSearchSchema = z.object({
+  scope: z.literal('platform').optional(),
   page: z.number().optional().catch(1),
   pageSize: z.number().optional().catch(undefined),
   filter: z.string().optional().catch(''),
@@ -42,7 +43,12 @@ export const Route = createFileRoute('/_authenticated/users/')({
   beforeLoad: () => {
     const { auth } = useAuthStore.getState()
 
-    if (!auth.user || auth.user.role < ROLE.ADMIN) {
+    const platform =
+      new URL(window.location.href).searchParams.get('scope') === 'platform'
+    if (
+      !auth.user ||
+      (platform ? !auth.user.platform_root : auth.user.role < ROLE.ADMIN)
+    ) {
       throw redirect({
         to: '/403',
       })

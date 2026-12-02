@@ -43,7 +43,6 @@ import {
   isUserDeleted,
 } from '../constants'
 import type { User } from '../types'
-import { DataTableRowActions } from './data-table-row-actions'
 import { UserQuotaCell } from './user-quota-cell'
 
 export function useUsersColumns(): ColumnDef<User>[] {
@@ -288,12 +287,6 @@ export function useUsersColumns(): ColumnDef<User>[] {
         size: 260,
         minSize: 240,
         meta: { mobileHidden: true },
-      },
-      {
-        id: 'actions',
-        header: () => t('Actions'),
-        cell: ({ row }) => <DataTableRowActions row={row} />,
-        meta: { pinned: 'right' as const },
       },
     ],
     // formatQuota reads the currency configuration from the store.

@@ -50,6 +50,7 @@ import type { AdminUserManageAction } from '@/features/auth/secure-verification'
 import { UserSubscriptionsDialog } from '@/features/subscriptions/components/dialogs/user-subscriptions-dialog'
 import { handleServerError } from '@/lib/handle-server-error'
 import { AuthOperationError } from '@/lib/secure-verification'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { manageUser, resetUserPasskey, resetUserTwoFA } from '../api'
 import {
@@ -83,7 +84,9 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     triggerRefresh,
     requestVerification,
     verificationActive,
+    scope,
   } = useUsers()
+  const tenantId = useAuthStore((state) => state.auth.user?.tenant_id)
   const [resetPasskeyOpen, setResetPasskeyOpen] = useState(false)
   const [resetTwoFAOpen, setResetTwoFAOpen] = useState(false)
   const [bindingDialogOpen, setBindingDialogOpen] = useState(false)
@@ -103,7 +106,11 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     try {
       const proof = await requestVerification({
         scope: 'admin.user.manage',
-        context: { user_id: user.id, action },
+        context: {
+          user_id: user.id,
+          action,
+          ...('tenant' in scope ? { tenant_id: tenantId } : {}),
+        },
         title: t(MANAGE_ACTION_TITLES[action]),
         description: t(
           'Confirm your identity before changing the account {{username}}.',
@@ -111,7 +118,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         ),
       })
       if (!proof) return
-      const result = await manageUser(user.id, action, proof.proof_token)
+      const result = await manageUser(user.id, action, proof.proof_token, scope)
       if (result.success) {
         toast.success(t(getUserActionMessage(action)))
         triggerRefresh()

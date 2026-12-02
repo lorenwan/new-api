@@ -114,7 +114,7 @@ export function UsersMutateDrawer({
 }: UsersMutateDrawerProps) {
   const { t } = useTranslation()
   const isUpdate = !!currentRow
-  const { triggerRefresh, requestVerification } = useUsers()
+  const { triggerRefresh, requestVerification, scope } = useUsers()
   const currentUser = useAuthStore((s) => s.auth.user)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [quotaDialogOpen, setQuotaDialogOpen] = useState(false)
@@ -124,8 +124,8 @@ export function UsersMutateDrawer({
 
   // Fetch groups
   const { data: groupsData } = useQuery({
-    queryKey: ['groups'],
-    queryFn: async () => requireServerSuccess(await getGroups()),
+    queryKey: ['groups', scope],
+    queryFn: async () => requireServerSuccess(await getGroups(scope)),
     staleTime: 5 * 60 * 1000,
   })
 
@@ -147,7 +147,7 @@ export function UsersMutateDrawer({
   useEffect(() => {
     if (open && isUpdate && currentRow) {
       // For update, fetch fresh data
-      getUser(currentRow.id)
+      getUser(currentRow.id, scope)
         .then((result) => {
           if (result.success && result.data) {
             loadedPermissions.current = result.data.admin_permissions
@@ -161,7 +161,7 @@ export function UsersMutateDrawer({
       // For create, reset to defaults
       form.reset(USER_FORM_DEFAULT_VALUES)
     }
-  }, [open, isUpdate, currentRow, form, t])
+  }, [open, isUpdate, currentRow, form, t, scope])
 
   const { meta: currencyMeta } = getCurrencyDisplay()
   const currencyLabel = getCurrencyLabel()
@@ -210,7 +210,12 @@ export function UsersMutateDrawer({
         if (payload.password || payload.admin_permissions) {
           const proof = await requestVerification({
             scope: 'admin.user.update',
-            context: { user_id: currentRow.id },
+            context: {
+              user_id: currentRow.id,
+              ...('tenant' in scope
+                ? { tenant_id: currentUser?.tenant_id }
+                : {}),
+            },
             title: t('Verify to update user credentials'),
             description: t(
               'Confirm your identity before changing the account {{username}}.',
@@ -223,7 +228,10 @@ export function UsersMutateDrawer({
       } else if ((payload.role ?? 0) >= ROLE.ADMIN) {
         const proof = await requestVerification({
           scope: 'admin.user.create',
-          context: { role: payload.role ?? ROLE.ADMIN },
+          context: {
+            role: payload.role ?? ROLE.ADMIN,
+            ...('tenant' in scope ? { tenant_id: currentUser?.tenant_id } : {}),
+          },
           title: t('Verify to create administrator'),
           description: t(
             'Confirm your identity before creating an administrator account.'
@@ -235,9 +243,10 @@ export function UsersMutateDrawer({
       const result = isUpdate
         ? await updateUser(
             payload as typeof payload & { id: number },
-            proofToken
+            proofToken,
+            scope
           )
-        : await createUser(payload, proofToken)
+        : await createUser(payload, proofToken, scope)
 
       if (result.success) {
         toast.success(
@@ -263,7 +272,7 @@ export function UsersMutateDrawer({
   const refreshUserData = async () => {
     if (!currentRow) return
     try {
-      const result = requireServerSuccess(await getUser(currentRow.id))
+      const result = requireServerSuccess(await getUser(currentRow.id, scope))
       if (result.success && result.data) {
         loadedPermissions.current = result.data.admin_permissions
         form.reset(transformUserToFormDefaults(result.data))
