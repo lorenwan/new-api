@@ -320,3 +320,23 @@ func TestTaskPluginBindIsRootOnlyUntilGranted(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, Can(2, common.RoleAdminUser, TaskPluginBind))
 }
+
+func TestTenantPermissionsAreIsolated(t *testing.T) {
+	db := newAuthzTestDB(t)
+	require.NoError(t, Init(db))
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return SetTenantUserPermissionsInTx(tx, 1, 42, PermissionsMap{ResourceChannel: {ActionSensitiveWrite: true}})
+	}))
+	require.NoError(t, ReloadPolicy())
+	assert.True(t, CanInTenant(1, 42, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, CanInTenant(2, 42, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, Can(42, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.True(t, TenantCapabilities(1, 42, common.RoleAdminUser)[ResourceChannel][ActionSensitiveWrite])
+	assert.Empty(t, ExplicitTenantUserOverrides(2, 42))
+	assert.True(t, ExplicitTenantUserOverrides(1, 42)[ResourceChannel][ActionSensitiveWrite])
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return ClearTenantUserPermissionsInTx(tx, 2, 42)
+	}))
+	require.NoError(t, ReloadPolicy())
+	assert.True(t, CanInTenant(1, 42, common.RoleAdminUser, ChannelSensitiveWrite))
+}

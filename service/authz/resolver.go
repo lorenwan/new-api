@@ -8,6 +8,15 @@ import "github.com/casbin/casbin/v2"
 // short-circuits to allow. Otherwise a per-user override wins, then the union of
 // the subject's role baselines applies.
 func Can(userID int, systemRole int, permission Permission) bool {
+	return canForSubject(UserSubject(userID), userID, systemRole, permission)
+}
+
+// CanInTenant resolves overrides only within the selected tenant.
+func CanInTenant(tenantID, userID, systemRole int, permission Permission) bool {
+	return canForSubject(TenantUserSubject(tenantID, userID), userID, systemRole, permission)
+}
+
+func canForSubject(subject string, userID, systemRole int, permission Permission) bool {
 	roles := resolveSubjectRoles(userID, systemRole)
 	if len(roles) == 0 {
 		return false
@@ -23,7 +32,7 @@ func Can(userID int, systemRole int, permission Permission) bool {
 	if e == nil {
 		return false
 	}
-	if effect, ok := explicitSubjectEffect(e, UserSubject(userID), permission); ok {
+	if effect, ok := explicitSubjectEffect(e, subject, permission); ok {
 		return effect == EffectAllow
 	}
 	for _, role := range roles {
@@ -36,11 +45,20 @@ func Can(userID int, systemRole int, permission Permission) bool {
 
 // Capabilities returns the full resource/action matrix the subject is allowed.
 func Capabilities(userID int, systemRole int) PermissionsMap {
+	return capabilitiesForSubject(UserSubject(userID), userID, systemRole)
+}
+
+// TenantCapabilities returns the permissions applicable to one tenant.
+func TenantCapabilities(tenantID, userID, systemRole int) PermissionsMap {
+	return capabilitiesForSubject(TenantUserSubject(tenantID, userID), userID, systemRole)
+}
+
+func capabilitiesForSubject(subject string, userID, systemRole int) PermissionsMap {
 	result := make(PermissionsMap, len(registry))
 	for _, resource := range registry {
 		actions := make(map[string]bool, len(resource.Actions))
 		for _, action := range resource.Actions {
-			actions[action.Action] = Can(userID, systemRole, Permission{
+			actions[action.Action] = canForSubject(subject, userID, systemRole, Permission{
 				Resource: resource.Resource,
 				Action:   action.Action,
 			})
