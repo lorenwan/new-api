@@ -17,6 +17,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var commonGroupCol string
@@ -343,6 +344,9 @@ func migrateDB() error {
 		&Channel{},
 		&Token{},
 		&User{},
+		&Tenant{},
+		&TenantMembership{},
+		&TenantUserAccount{},
 		&UserSession{},
 		&AuthFlow{},
 		&ExternalIdentityClaim{},
@@ -378,6 +382,9 @@ func migrateDB() error {
 		&UserAccessToken{},
 	)
 	if err != nil {
+		return err
+	}
+	if err := DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}).Error; err != nil {
 		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {

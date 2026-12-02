@@ -31,6 +31,7 @@ import { AppSidebar } from './app-sidebar'
 
 type AuthenticatedLayoutProps = {
   children?: React.ReactNode
+  tenantSwitcher?: React.ReactNode
 }
 
 export function AuthenticatedLayout(props: AuthenticatedLayoutProps) {
@@ -44,7 +45,7 @@ export function AuthenticatedLayout(props: AuthenticatedLayoutProps) {
       <SearchProvider>
         <SidebarProvider defaultOpen={defaultOpen} className='flex-col'>
           <SkipToMain />
-          <AppHeader />
+          <AppHeader tenantSwitcher={props.tenantSwitcher} />
           <div className='flex min-h-0 w-full flex-1'>
             <AppSidebar />
             <SidebarInset

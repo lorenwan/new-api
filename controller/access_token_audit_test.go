@@ -40,7 +40,7 @@ func setupAccessTokenAudit(t *testing.T) (*model.User, string) {
 	require.NoError(t, err)
 	require.NoError(t, i18n.Init())
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Log{}, &model.AuditLog{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.UserAccessToken{}, &model.Option{},
-		&model.AuthFlow{}, &model.TwoFA{}, &model.TwoFABackupCode{}, &model.PasskeyCredential{}, &model.UserOAuthBinding{}))
+		&model.AuthFlow{}, &model.TwoFA{}, &model.TwoFABackupCode{}, &model.PasskeyCredential{}, &model.UserOAuthBinding{}, &model.Tenant{}, &model.TenantMembership{}))
 	model.DB, model.LOG_DB = db, db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
 	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
@@ -57,6 +57,9 @@ func setupAccessTokenAudit(t *testing.T) (*model.User, string) {
 	token := "legacy-opaque-token"
 	user := &model.User{Username: "audit-owner", Password: "placeholder", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, Group: "default", AccessToken: &token, AuthVersion: 1, AffCode: "audit-owner"}
 	require.NoError(t, db.Create(user).Error)
+	tenant := model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&tenant).Error)
+	require.NoError(t, db.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: user.Id, Role: user.Role, Group: user.Group, Status: common.UserStatusEnabled}).Error)
 	return user, token
 }
 
@@ -217,6 +220,9 @@ func TestAccessTokenLifecycleAndLateRequests(t *testing.T) {
 	// A token id only resolves among the caller's own tokens.
 	other := &model.User{Username: "audit-other", Password: "placeholder", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "audit-other"}
 	require.NoError(t, model.DB.Create(other).Error)
+	var tenant model.Tenant
+	require.NoError(t, model.DB.Where("slug = ?", "default").First(&tenant).Error)
+	require.NoError(t, model.DB.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: other.Id, Role: other.Role, Group: other.Group, Status: common.UserStatusEnabled}).Error)
 	otherRaw, otherToken := createScopedAccessToken(t, other.Id, 0, "profile:read")
 	otherProof := issueAccessTokenRevokeProof(t, identity, service.AccessTokenRevokeContext{TokenID: otherToken.Id})
 	response = accessTokenRequest(router, "DELETE", fmt.Sprintf("/api/user/access_tokens/%d", otherToken.Id), browser, otherProof, "")

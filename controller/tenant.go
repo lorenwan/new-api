@@ -1,0 +1,212 @@
+package controller
+
+import (
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+var tenantSlugPattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
+
+func CreateTenant(c *gin.Context) {
+	var input struct {
+		Slug string `json:"slug"`
+		Name string `json:"name"`
+	}
+	if err := c.ShouldBindJSON(&input); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
+		return
+	}
+	input.Name = strings.TrimSpace(input.Name)
+	if len(input.Slug) > 64 || !tenantSlugPattern.MatchString(input.Slug) || input.Name == "" || len(input.Name) > 255 {
+		common.ApiErrorT(c, "Invalid tenant name or slug")
+		return
+	}
+	tenant := model.Tenant{Slug: input.Slug, Name: input.Name, Status: common.UserStatusEnabled}
+	if err := model.DB.Create(&tenant).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, tenant)
+}
+
+func ListTenants(c *gin.Context) {
+	page := common.GetPageQuery(c)
+	var total int64
+	if err := model.DB.Model(&model.Tenant{}).Count(&total).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	var tenants []model.Tenant
+	if err := model.DB.Order("id").Offset(page.GetStartIdx()).Limit(page.GetPageSize()).Find(&tenants).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	page.SetTotal(int(total))
+	page.SetItems(tenants)
+	common.ApiSuccess(c, page)
+}
+
+func GetTenant(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		common.ApiErrorT(c, "Invalid tenant ID")
+		return
+	}
+	var tenant model.Tenant
+	if err := model.DB.First(&tenant, id).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, tenant)
+}
+
+func ListUserTenants(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		common.ApiErrorT(c, "Invalid user ID")
+		return
+	}
+	var user model.User
+	if err := model.DB.Select("id").First(&user, id).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	memberships := make([]model.TenantMembership, 0)
+	if err := model.DB.Where("user_id = ?", id).Order("tenant_id").Find(&memberships).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, memberships)
+}
+
+func UpdateTenant(c *gin.Context) {
+	var input struct {
+		Name   *string `json:"name"`
+		Status *int    `json:"status"`
+	}
+	if err := c.ShouldBindJSON(&input); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
+		return
+	}
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		common.ApiErrorT(c, "Invalid tenant ID")
+		return
+	}
+	updates := make(map[string]any)
+	if input.Name != nil {
+		name := strings.TrimSpace(*input.Name)
+		if name == "" || len(name) > 255 {
+			common.ApiErrorT(c, "Invalid tenant name or slug")
+			return
+		}
+		updates["name"] = name
+	}
+	if input.Status != nil {
+		if *input.Status != common.UserStatusEnabled && *input.Status != common.UserStatusDisabled {
+			common.ApiErrorT(c, "Invalid tenant status")
+			return
+		}
+		updates["status"] = *input.Status
+	}
+	if len(updates) > 0 {
+		if err := model.DB.Model(&model.Tenant{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+	var tenant model.Tenant
+	if err := model.DB.First(&tenant, id).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, tenant)
+}
+
+func AssignTenantUser(c *gin.Context) {
+	tenantID, err := strconv.Atoi(c.Param("id"))
+	if err != nil || tenantID <= 0 {
+		common.ApiErrorT(c, "Invalid tenant ID")
+		return
+	}
+	userID, err := strconv.Atoi(c.Param("user_id"))
+	if err != nil || userID <= 0 {
+		common.ApiErrorT(c, "Invalid user ID")
+		return
+	}
+	var input struct {
+		Role   int    `json:"role"`
+		Group  string `json:"group"`
+		Status int    `json:"status"`
+	}
+	if err := c.ShouldBindJSON(&input); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, err)
+		return
+	}
+	if !common.IsValidateRole(input.Role) || input.Role == common.RoleGuestUser || strings.TrimSpace(input.Group) == "" || len(input.Group) > 64 || (input.Status != common.UserStatusEnabled && input.Status != common.UserStatusDisabled) {
+		common.ApiErrorT(c, "Invalid tenant membership")
+		return
+	}
+	err = model.DB.Transaction(func(tx *gorm.DB) error {
+		var tenant model.Tenant
+		if err := tx.First(&tenant, tenantID).Error; err != nil {
+			return err
+		}
+		var user model.User
+		if err := tx.First(&user, userID).Error; err != nil {
+			return err
+		}
+		membership := model.TenantMembership{TenantID: tenantID, UserID: userID, Role: input.Role, Group: input.Group, Status: input.Status}
+		if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "tenant_id"}, {Name: "user_id"}}, DoUpdates: clause.AssignmentColumns([]string{"role", "group", "status", "updated_at"})}).Create(&membership).Error; err != nil {
+			return err
+		}
+		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&model.TenantUserAccount{TenantID: tenantID, UserID: userID}).Error
+	})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, nil)
+}
+
+func ListSelfTenants(c *gin.Context) {
+	type tenantView struct {
+		model.Tenant
+		Role      int  `json:"role"`
+		IsDefault bool `json:"is_default"`
+	}
+	var rows []struct {
+		model.Tenant
+		Role int
+	}
+	if c.GetInt("role") == common.RoleRootUser {
+		var tenants []model.Tenant
+		if err := model.DB.Where("status = ?", common.UserStatusEnabled).Order("id").Find(&tenants).Error; err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		views := make([]tenantView, 0, len(tenants))
+		for _, tenant := range tenants {
+			views = append(views, tenantView{Tenant: tenant, Role: common.RoleRootUser, IsDefault: tenant.Slug == "default"})
+		}
+		common.ApiSuccess(c, views)
+		return
+	}
+	if err := model.DB.Table("tenants").Select("tenants.*, tenant_memberships.role").Joins("JOIN tenant_memberships ON tenant_memberships.tenant_id = tenants.id").Where("tenant_memberships.user_id = ? AND tenant_memberships.status = ? AND tenants.status = ?", c.GetInt("id"), common.UserStatusEnabled, common.UserStatusEnabled).Order("tenants.id").Scan(&rows).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	views := make([]tenantView, 0, len(rows))
+	for _, row := range rows {
+		views = append(views, tenantView{Tenant: row.Tenant, Role: row.Role, IsDefault: row.Slug == "default"})
+	}
+	common.ApiSuccess(c, views)
+}

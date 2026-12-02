@@ -55,13 +55,72 @@ export const api = axios.create({
   },
 })
 
+function captureTenant(
+  url: string | undefined,
+  config: ApiRequestConfig
+): void {
+  if (!url || typeof window === 'undefined') return
+  const path = url.split('?')[0]
+  const globalPaths = [
+    '/api/tenants',
+    '/api/user/self/tenants',
+    '/api/user/auth/',
+    '/api/user/login',
+    '/api/user/register',
+    '/api/user/sessions',
+    '/api/user/self/sessions',
+    '/api/user/access_tokens',
+    '/api/user/self/access_tokens',
+    '/api/user/passkey',
+    '/api/user/2fa',
+    '/api/user/oauth',
+    '/api/oauth/',
+    '/api/verify',
+    '/api/setup',
+    '/api/status',
+    '/api/user/setting',
+  ]
+  if (globalPaths.some((prefix) => path.startsWith(prefix))) return
+  if (/^\/api\/user\/\d+\/tenants$/.test(path)) return
+  if (path === '/api/user/self' && config.method?.toLowerCase() !== 'get') {
+    return
+  }
+  if (!path.startsWith('/api/') && !path.startsWith('/pg/')) return
+  const tenant = new URLSearchParams(window.location.search).get('tenant')
+  if (!tenant) return
+  const params = new URLSearchParams(url.split('?')[1])
+  if (params.has('tenant') || params.get('scope') === 'platform') return
+  if (config.params instanceof URLSearchParams) {
+    if (
+      !config.params.has('tenant') &&
+      config.params.get('scope') !== 'platform'
+    ) {
+      config.params = new URLSearchParams(config.params)
+      config.params.set('tenant', tenant)
+    }
+  } else {
+    const current = config.params as Record<string, unknown> | undefined
+    if (
+      !(current && Object.hasOwn(current, 'tenant')) &&
+      current?.scope !== 'platform'
+    ) {
+      config.params = { ...current, tenant }
+    }
+  }
+}
+
 const inFlightGet = new Map<string, Promise<unknown>>()
 const originalGet = api.get.bind(api)
 
 api.get = ((url: string, config: ApiRequestConfig = {}) => {
+  config = { ...config, method: 'get' }
+  captureTenant(url, config)
   if (config.disableDuplicate) return originalGet(url, config)
 
-  const params = config.params ? JSON.stringify(config.params) : '{}'
+  const params =
+    config.params instanceof URLSearchParams
+      ? config.params.toString()
+      : JSON.stringify(config.params ?? {})
   const sessionSID = useAuthStore.getState().auth.session?.sid || 'anonymous'
   const key = `${sessionSID}:${url}?${params}`
   const existingRequest = inFlightGet.get(key)
@@ -145,6 +204,7 @@ api.interceptors.response.use(
 )
 
 api.interceptors.request.use(async (config) => {
+  captureTenant(config.url, config)
   if (config.singleUseAuthorization || config.headers.has('X-Security-Proof')) {
     // Refresh before spending a proof/flow, never by replaying its request.
     config.skipAuthRefresh = true

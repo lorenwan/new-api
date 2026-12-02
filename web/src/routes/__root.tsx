@@ -22,6 +22,7 @@ import {
   createRootRouteWithContext,
   Outlet,
   redirect,
+  retainSearchParams,
   useNavigate,
 } from '@tanstack/react-router'
 import { TanStackRouterDevtools } from '@tanstack/react-router-devtools'
@@ -113,6 +114,10 @@ let setupStatusChecked = false
 export const Route = createRootRouteWithContext<{
   queryClient: QueryClient
 }>()({
+  validateSearch: (search: Record<string, unknown>): { tenant?: string } => ({
+    tenant: typeof search.tenant === 'string' ? search.tenant : undefined,
+  }),
+  search: { middlewares: [retainSearchParams(['tenant'])] },
   // 应用初始化与路由解析前统一校验会话
   beforeLoad: async ({ location }) => {
     const legacyTarget = resolveLegacyRoute(location.href)

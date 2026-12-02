@@ -1,0 +1,64 @@
+package model
+
+import (
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"gorm.io/gorm"
+)
+
+// Tenant is an organization that owns gateway resources.
+type Tenant struct {
+	ID        int       `json:"id" gorm:"primaryKey"`
+	Slug      string    `json:"slug" gorm:"size:64;uniqueIndex;not null"`
+	Name      string    `json:"name" gorm:"size:255;not null"`
+	Status    int       `json:"status" gorm:"not null"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type TenantMembership struct {
+	TenantID  int       `json:"tenant_id" gorm:"primaryKey;index:idx_tenant_member_group,priority:1;index:idx_user_tenant_status,priority:3"`
+	UserID    int       `json:"user_id" gorm:"primaryKey;index:idx_user_tenant_status,priority:1"`
+	Role      int       `json:"role" gorm:"not null"`
+	Group     string    `json:"group" gorm:"size:64;index:idx_tenant_member_group,priority:2"`
+	Status    int       `json:"membership_status" gorm:"not null;index:idx_user_tenant_status,priority:2"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+type TenantUserAccount struct {
+	TenantID          int `gorm:"primaryKey"`
+	UserID            int `gorm:"primaryKey"`
+	Quota             int
+	UsedQuota         int
+	RequestCount      int
+	BillingPreference string
+	AffCount          int
+	AffQuota          int
+	AffHistoryQuota   int
+	InviterID         int
+}
+
+func createDefaultTenantAccount(tx *gorm.DB, user *User) error {
+	var tenant Tenant
+	if err := tx.Where("slug = ?", "default").First(&tenant).Error; err != nil {
+		return err
+	}
+	membership := TenantMembership{TenantID: tenant.ID, UserID: user.Id, Role: user.Role, Group: user.Group, Status: common.UserStatusEnabled}
+	if err := tx.Create(&membership).Error; err != nil {
+		return err
+	}
+	account := TenantUserAccount{TenantID: tenant.ID, UserID: user.Id, Quota: user.Quota, UsedQuota: user.UsedQuota, RequestCount: user.RequestCount, AffCount: user.AffCount, AffQuota: user.AffQuota, AffHistoryQuota: user.AffHistoryQuota, InviterID: user.InviterId}
+	return tx.Create(&account).Error
+}
+
+// CreateUserInDefaultTenant stores a prepared bootstrap user and its membership together.
+func CreateUserInDefaultTenant(user *User) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(user).Error; err != nil {
+			return err
+		}
+		return createDefaultTenantAccount(tx, user)
+	})
+}
