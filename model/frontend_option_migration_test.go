@@ -402,6 +402,29 @@ func TestDefaultTenantOptionConcurrentWritesConverge(t *testing.T) {
 	assert.Equal(t, legacy, row.Value)
 }
 
+// Two concurrent default-tenant saves commit in order, but their post-commit
+// runtime refreshes can run in the opposite order. The publish must converge
+// on the last committed value: a late refresh of the first commit may not
+// revert the in-process runtime to the older value.
+func TestDefaultTenantOptionPublishConvergesOnLastCommittedValue(t *testing.T) {
+	db := useFrontendOptionMigrationDB(t)
+	require.NoError(t, db.AutoMigrate(&Tenant{}, &Option{}, &TenantOption{}))
+	defaultTenant := Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&defaultTenant).Error)
+	previousMap := common.OptionMap
+	t.Cleanup(func() { common.OptionMap = previousMap })
+	common.OptionMap = map[string]string{}
+
+	require.NoError(t, UpdateTenantOption(defaultTenant.ID, "Notice", "first"))
+	require.NoError(t, UpdateTenantOption(defaultTenant.ID, "Notice", "second"))
+	require.Equal(t, "second", common.OptionMap["Notice"])
+
+	// The first committer's refresh runs after the second commit landed —
+	// exactly the interleaving two concurrent saves can produce.
+	require.NoError(t, publishDefaultTenantOption("Notice", "first"))
+	assert.Equal(t, "second", common.OptionMap["Notice"], "the runtime must end on the last committed value")
+}
+
 // The JSON shape validation rejects numbers, booleans and null where the
 // configuration field expects an array, and arrays where it expects an object.
 func TestTenantOptionArrayValidationRejectsScalarPayloads(t *testing.T) {

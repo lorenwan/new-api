@@ -3,6 +3,7 @@ package model
 import (
 	"fmt"
 	"maps"
+	"sync"
 	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
@@ -129,6 +130,26 @@ func UpdateTenantOption(tenantID int, key, value string) error {
 	}
 	if !refreshRuntime {
 		return nil
+	}
+	return publishDefaultTenantOption(key, value)
+}
+
+// defaultTenantOptionPublishMutex serializes the post-commit runtime refreshes
+// of default-tenant settings, so their publish steps cannot interleave.
+var defaultTenantOptionPublishMutex sync.Mutex
+
+// publishDefaultTenantOption refreshes the in-process runtime for one
+// default-tenant setting after its dual write committed. Two concurrent saves
+// commit in either order relative to their refreshes, so the publish re-reads
+// the committed legacy row under a lock: whichever save publishes last, the
+// runtime ends on the newest committed value instead of reverting to an
+// older one.
+func publishDefaultTenantOption(key, value string) error {
+	defaultTenantOptionPublishMutex.Lock()
+	defer defaultTenantOptionPublishMutex.Unlock()
+	var option Option
+	if err := DB.Where(&Option{Key: key}).First(&option).Error; err == nil {
+		value = option.Value
 	}
 	BumpSyncTopic(SyncTopicOptions)
 	return updateOptionMap(key, value)
