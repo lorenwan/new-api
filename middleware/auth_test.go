@@ -716,3 +716,82 @@ func TestTenantSettingsRequireTenantRoot(t *testing.T) {
 	assert.Equal(t, fmt.Sprint(tenantA.ID), audit.Other.AuditInfo.Params["tenant_id"])
 	assert.Equal(t, user.Id, audit.UserId)
 }
+
+// RequirePermission must enforce the tenant permission matrix of the request's
+// resolved tenant: explicit tenant overrides (grant and deny) apply to console
+// routes, overrides written for other tenants stay invisible, and a request
+// without a tenant scope keeps reading the global policy.
+func TestRequirePermissionAppliesTenantOverrides(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	gin.SetMode(gin.TestMode)
+	wasMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() { common.IsMasterNode = wasMaster })
+	require.NoError(t, model.DB.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, authz.Init(model.DB))
+
+	operator := model.User{Username: "channel-operator", Password: "password", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1}
+	require.NoError(t, model.DB.Create(&operator).Error)
+	var defaultTenant model.Tenant
+	require.NoError(t, model.DB.Where("slug = ?", "default").First(&defaultTenant).Error)
+	tenantB := model.Tenant{Slug: "override-b", Name: "B", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&tenantB).Error)
+	tenants := []model.Tenant{defaultTenant, tenantB}
+	for _, tenant := range tenants {
+		require.NoError(t, model.DB.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: operator.Id, Role: common.RoleAdminUser, Group: "default", Status: common.UserStatusEnabled}).Error)
+	}
+	bundle, err := service.CreateLoginSession(operator.Id, "password", "127.0.0.1", "tenant-permission-test")
+	require.NoError(t, err)
+
+	ok := func(c *gin.Context) { c.Status(http.StatusNoContent) }
+	router := gin.New()
+	router.GET("/api/channel/", AdminAuth(), RequirePermission(authz.ChannelRead), ok)
+	router.POST("/api/channel/", AdminAuth(), RequirePermission(authz.ChannelSensitiveWrite), ok)
+	request := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		return response
+	}
+
+	// Baseline: the admin role reads channels but cannot run sensitive writes.
+	assert.Equal(t, http.StatusNoContent, request(http.MethodGet, "/api/channel/").Code)
+	assert.Equal(t, http.StatusForbidden, request(http.MethodPost, "/api/channel/").Code)
+
+	// A grant written for the resolved tenant applies immediately, without a
+	// policy reload.
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		return authz.SetTenantUserPermissionsInTx(tx, tenants[0].ID, operator.Id, authz.PermissionsMap{
+			authz.ResourceChannel: {authz.ActionSensitiveWrite: true},
+		})
+	}))
+	assert.Equal(t, http.StatusNoContent, request(http.MethodPost, "/api/channel/").Code)
+
+	// A deny written for the resolved tenant wins over the role baseline.
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		return authz.SetTenantUserPermissionsInTx(tx, tenants[0].ID, operator.Id, authz.PermissionsMap{
+			authz.ResourceChannel: {authz.ActionRead: false, authz.ActionSensitiveWrite: true},
+		})
+	}))
+	assert.Equal(t, http.StatusForbidden, request(http.MethodGet, "/api/channel/").Code)
+	assert.Equal(t, http.StatusNoContent, request(http.MethodPost, "/api/channel/").Code)
+
+	// Overrides recorded for another tenant never leak into this request.
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		return authz.SetTenantUserPermissionsInTx(tx, tenants[1].ID, operator.Id, authz.PermissionsMap{
+			authz.ResourceChannel: {authz.ActionRead: true},
+		})
+	}))
+	assert.Equal(t, http.StatusForbidden, request(http.MethodGet, "/api/channel/").Code)
+
+	// A request without a tenant scope keeps the global policy: the default
+	// tenant's deny does not apply.
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/channel/", nil)
+	c.Set("id", operator.Id)
+	c.Set("role", common.RoleAdminUser)
+	RequirePermission(authz.ChannelRead)(c)
+	assert.False(t, c.IsAborted())
+}

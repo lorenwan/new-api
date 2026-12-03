@@ -16,7 +16,10 @@ func Can(userID int, systemRole int, permission Permission) bool {
 	return canForSubject(UserSubject(userID), userID, systemRole, permission)
 }
 
-// CanInTenant resolves overrides only within the selected tenant.
+// CanInTenant resolves the permission for acting inside one tenant. An
+// explicit per-user override decides first, then the tenant's own override,
+// then the role baseline; a deny at any level wins over an allow, so a
+// platform-level revocation stays effective inside every tenant.
 func CanInTenant(tenantID, userID, systemRole int, permission Permission) bool {
 	roles := resolveSubjectRoles(userID, systemRole)
 	if slices.ContainsFunc(roles, isSuperuserRole) {
@@ -25,18 +28,25 @@ func CanInTenant(tenantID, userID, systemRole int, permission Permission) bool {
 	if len(roles) == 0 || !isKnownPermission(permission) {
 		return false
 	}
+	e := currentEnforcer()
+	if e == nil {
+		return false
+	}
+	globalEffect, hasGlobal := explicitSubjectEffect(e, UserSubject(userID), permission)
+	if hasGlobal && globalEffect == EffectDeny {
+		return false
+	}
 	overrides, err := tenantOverrides(TenantUserSubject(tenantID, userID), &permission)
 	if err != nil {
 		return false
 	}
 	if actions, ok := overrides[permission.Resource]; ok {
-		if allowed, ok := actions[permission.Action]; ok {
+		if allowed, set := actions[permission.Action]; set {
 			return allowed
 		}
 	}
-	e := currentEnforcer()
-	if e == nil {
-		return false
+	if hasGlobal {
+		return globalEffect == EffectAllow
 	}
 	for _, role := range roles {
 		if roleBaselineAllows(e, role, permission) {

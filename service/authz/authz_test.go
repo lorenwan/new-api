@@ -355,3 +355,24 @@ func TestTenantPermissionRevocationDoesNotWaitForPolicyReload(t *testing.T) {
 	assert.False(t, TenantCapabilities(1, 42, common.RoleAdminUser)[ResourceChannel][ActionSensitiveWrite])
 	assert.Empty(t, ExplicitTenantUserOverrides(1, 42))
 }
+
+func TestCanInTenantAppliesGlobalUserOverridesInsideTenantScope(t *testing.T) {
+	db := newAuthzTestDB(t)
+	require.NoError(t, Init(db))
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return SetTenantUserPermissionsInTx(tx, 1, 42, PermissionsMap{ResourceChannel: {ActionSensitiveWrite: true}})
+	}))
+	require.NoError(t, ReloadPolicy())
+	// A platform-level revoke of a baseline permission denies the action in
+	// every tenant, while the tenant grant for another action still applies.
+	require.NoError(t, SetUserPermissions(42, PermissionsMap{ResourceChannel: {ActionRead: false}}))
+	assert.False(t, Can(42, common.RoleAdminUser, ChannelRead))
+	assert.False(t, CanInTenant(1, 42, common.RoleAdminUser, ChannelRead))
+	assert.True(t, CanInTenant(1, 42, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, CanInTenant(2, 42, common.RoleAdminUser, ChannelRead))
+	// A platform-level grant of a baseline-denied permission also carries into
+	// the tenants the user acts in.
+	require.NoError(t, SetUserPermissions(43, PermissionsMap{ResourceChannel: {ActionSensitiveWrite: true}}))
+	assert.True(t, CanInTenant(1, 43, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, CanInTenant(1, 43, common.RoleAdminUser, ChannelSecretView))
+}

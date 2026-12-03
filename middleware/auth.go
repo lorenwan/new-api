@@ -454,7 +454,18 @@ func RequirePermission(permission authz.Permission) func(c *gin.Context) {
 	return func(c *gin.Context) {
 		role := c.GetInt("role")
 		userID := c.GetInt("id")
-		if authz.Can(userID, role, permission) {
+		// Console routes resolve one tenant per request: the permission is
+		// checked against that tenant's explicit overrides (deny wins over
+		// allow) combined with the role baseline. Requests without a tenant
+		// scope, such as the platform scope, keep the global policy.
+		allowed := false
+		if raw, ok := c.Get("tenant_scope"); ok {
+			scope := raw.(TenantScope)
+			allowed = authz.CanInTenant(scope.Tenant.ID, userID, role, permission)
+		} else {
+			allowed = authz.Can(userID, role, permission)
+		}
+		if allowed {
 			c.Next()
 			return
 		}
