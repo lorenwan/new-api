@@ -142,7 +142,7 @@ func TestTenantScopeDoesNotGrantDefaultResources(t *testing.T) {
 	require.NoError(t, err)
 	engine := gin.New()
 	SetApiRouter(engine)
-	req := httptest.NewRequest(http.MethodGet, "/api/pricing?tenant=acme", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/user/aff?tenant=acme", nil)
 	req.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
 	recorder := httptest.NewRecorder()
 	engine.ServeHTTP(recorder, req)
