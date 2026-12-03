@@ -315,7 +315,7 @@ func waitPerfCounters(t *testing.T, wantRequests int64) (requests, successes int
 	t.Helper()
 	require.Eventually(t, func() bool {
 		requests, successes = 0, 0
-		keys, err := common.RDB.Keys(context.Background(), "perf:ws-billing:*").Result()
+		keys, err := common.RDB.Keys(context.Background(), "perf:tenant:*:ws-billing:*").Result()
 		if err != nil {
 			return false
 		}
@@ -490,7 +490,7 @@ func TestResponsesInterruptedStreamHealth(t *testing.T) {
 			fixture.closeAndWait(t)
 			assertResponsesWSAccounting(t, fixture, []int{1000})
 			if scenario == "sse client cancel" {
-				keys, err := common.RDB.Keys(context.Background(), "perf:ws-billing:*").Result()
+				keys, err := common.RDB.Keys(context.Background(), "perf:tenant:*:ws-billing:*").Result()
 				require.NoError(t, err)
 				assert.Empty(t, keys, "client cancellation must not affect model health")
 				return
@@ -746,7 +746,7 @@ func TestResponsesWebSocketDisconnectSettlesDeliveredOutputOnce(t *testing.T) {
 	assert.Equal(t, "hello", delta["delta"])
 	fixture.closeAndWait(t)
 	assertResponsesWSAccounting(t, fixture, []int{1})
-	keys, err := common.RDB.Keys(context.Background(), "perf:ws-billing:*").Result()
+	keys, err := common.RDB.Keys(context.Background(), "perf:tenant:*:ws-billing:*").Result()
 	require.NoError(t, err)
 	assert.Empty(t, keys, "client cancellation must not affect model health")
 }
@@ -1048,7 +1048,7 @@ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 				assert.Equal(t, http.StatusOK, response.StatusCode)
 			}
 			if tc.ignored {
-				keys, err := common.RDB.Keys(context.Background(), "perf:ws-billing:*").Result()
+				keys, err := common.RDB.Keys(context.Background(), "perf:tenant:*:ws-billing:*").Result()
 				require.NoError(t, err)
 				assert.Empty(t, keys)
 				return
@@ -1420,7 +1420,7 @@ func TestResponsesWebSocketPreRoutingRejectionsFollowHealthClassification(t *tes
 			fixture.closeAndWait(t)
 			assertResponsesWSAccounting(t, fixture, nil)
 			if !tc.sampled {
-				keys, err := common.RDB.Keys(context.Background(), "perf:ws-billing:*").Result()
+				keys, err := common.RDB.Keys(context.Background(), "perf:tenant:*:ws-billing:*").Result()
 				require.NoError(t, err)
 				assert.Empty(t, keys, "a business rejection must not affect model health")
 				return
