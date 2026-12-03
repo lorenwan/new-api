@@ -70,7 +70,7 @@ function sidebarFor(admin?: object, user?: object, canConfigure = true) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
-  client.setQueryData(['status'], {
+  client.setQueryData(['status', 'default'], {
     SidebarModulesAdmin: admin ? JSON.stringify(admin) : '',
   })
   useAuthStore.getState().auth.setUser({
@@ -242,7 +242,7 @@ describe('model pricing badge', () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
-    client.setQueryData(['status'], { SidebarModulesAdmin: '' })
+    client.setQueryData(['status', 'default'], { SidebarModulesAdmin: '' })
     useAuthStore.getState().auth.setUser({ id: 1, username: 'root', role })
     const router = createRouter({
       routeTree: createRootRoute({ component: BadgedEntries }),
@@ -329,7 +329,7 @@ describe('tenant settings navigation', () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
-    client.setQueryData(['status'], { SidebarModulesAdmin: '' })
+    client.setQueryData(['status', 'default'], { SidebarModulesAdmin: '' })
     useAuthStore.getState().auth.setUser({
       id: 1,
       username: 'root',
