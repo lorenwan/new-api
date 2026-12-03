@@ -56,8 +56,16 @@ func channelPriorityRevision(items []ChannelPriority) string {
 }
 
 func GetChannelPriorityOrder() (ChannelPriorityOrder, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetChannelPriorityOrderForTenant(tenantID, isDefault)
+}
+
+func GetChannelPriorityOrderForTenant(tenantID int, isDefault bool) (ChannelPriorityOrder, error) {
 	result := ChannelPriorityOrder{Items: []ChannelPriority{}, Changes: []ChannelPriorityChange{}}
-	err := DB.Model(&Channel{}).Select("id", "priority").Order("id").Find(&result.Items).Error
+	err := applyTenantFilter(DB.Model(&Channel{}), "", tenantID, isDefault).
+		Select("id", "priority").
+		Order("id").
+		Find(&result.Items).Error
 	result.Revision = channelPriorityRevision(result.Items)
 	return result, err
 }
@@ -66,9 +74,16 @@ func GetChannelPriorityOrder() (ChannelPriorityOrder, error) {
 // abilities. A snapshot check also protects preview/commit and undo from stale
 // clients; row locks serialize concurrent reorders on MySQL and PostgreSQL.
 func ReorderChannelPriority(move ChannelPriorityMove) (ChannelPriorityOrder, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return ReorderChannelPriorityForTenant(tenantID, isDefault, move)
+}
+
+func ReorderChannelPriorityForTenant(tenantID int, isDefault bool, move ChannelPriorityMove) (ChannelPriorityOrder, error) {
 	result := ChannelPriorityOrder{Items: []ChannelPriority{}, Changes: []ChannelPriorityChange{}}
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		query := tx.Model(&Channel{}).Select("id", "priority").Order("id")
+		query := applyTenantFilter(tx.Model(&Channel{}), "", tenantID, isDefault).
+			Select("id", "priority").
+			Order("id")
 		if !move.Preview {
 			query = lockForUpdate(query)
 		}
@@ -92,10 +107,10 @@ func ReorderChannelPriority(move ChannelPriorityMove) (ChannelPriorityOrder, err
 			if move.Preview {
 				continue
 			}
-			if err := tx.Model(&Channel{}).Where("id = ?", change.ID).Update("priority", change.Priority).Error; err != nil {
+			if err := applyTenantFilter(tx.Model(&Channel{}), "", tenantID, isDefault).Where("id = ?", change.ID).Update("priority", change.Priority).Error; err != nil {
 				return err
 			}
-			if err := tx.Model(&Ability{}).Where("channel_id = ?", change.ID).Update("priority", change.Priority).Error; err != nil {
+			if err := applyTenantFilter(tx.Model(&Ability{}), "", tenantID, isDefault).Where("channel_id = ?", change.ID).Update("priority", change.Priority).Error; err != nil {
 				return err
 			}
 		}

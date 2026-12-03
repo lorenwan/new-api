@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { getCurrentTenantKey } from '@/lib/tenant'
 import type { GetModelsParams, SearchModelsParams } from '../types'
 
 /**
@@ -23,13 +24,15 @@ import type { GetModelsParams, SearchModelsParams } from '../types'
  */
 export const modelsQueryKeys = {
   all: ['models'] as const,
-  lists: () => [...modelsQueryKeys.all, 'list'] as const,
+  lists: () => [...modelsQueryKeys.all, getCurrentTenantKey(), 'list'] as const,
   list: (filters: GetModelsParams | SearchModelsParams) =>
     [...modelsQueryKeys.lists(), filters] as const,
-  detail: (id: number) => [...modelsQueryKeys.all, 'detail', id] as const,
-  missing: () => [...modelsQueryKeys.all, 'missing'] as const,
+  detail: (id: number) =>
+    [...modelsQueryKeys.all, getCurrentTenantKey(), 'detail', id] as const,
+  missing: () =>
+    [...modelsQueryKeys.all, getCurrentTenantKey(), 'missing'] as const,
   squareUsage: (days: number) =>
-    [...modelsQueryKeys.all, 'square-usage', days] as const,
+    [...modelsQueryKeys.all, getCurrentTenantKey(), 'square-usage', days] as const,
 }
 
 /**
@@ -37,10 +40,11 @@ export const modelsQueryKeys = {
  */
 export const vendorsQueryKeys = {
   all: ['vendors'] as const,
-  lists: () => [...vendorsQueryKeys.all, 'list'] as const,
+  lists: () => [...vendorsQueryKeys.all, getCurrentTenantKey(), 'list'] as const,
   list: (filters?: Record<string, unknown>) =>
     [...vendorsQueryKeys.lists(), filters] as const,
-  detail: (id: number) => [...vendorsQueryKeys.all, 'detail', id] as const,
+  detail: (id: number) =>
+    [...vendorsQueryKeys.all, getCurrentTenantKey(), 'detail', id] as const,
 }
 
 /**
@@ -48,7 +52,8 @@ export const vendorsQueryKeys = {
  */
 export const prefillGroupsQueryKeys = {
   all: ['prefill-groups'] as const,
-  lists: () => [...prefillGroupsQueryKeys.all, 'list'] as const,
+  lists: () =>
+    [...prefillGroupsQueryKeys.all, getCurrentTenantKey(), 'list'] as const,
   list: (type?: string) => [...prefillGroupsQueryKeys.lists(), type] as const,
 }
 

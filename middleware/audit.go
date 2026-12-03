@@ -156,6 +156,11 @@ func finishAdminAudit(c *gin.Context, writer *auditResponseWriter) {
 
 	// op.params 为语言无关参数，供前端 i18n 渲染；generic 时携带 method/route。
 	opParams := map[string]any{}
+	if raw, ok := c.Get("tenant_scope"); ok {
+		scope := raw.(TenantScope)
+		opParams["target_tenant_id"] = scope.Tenant.ID
+		opParams["target_tenant_slug"] = scope.Tenant.Slug
+	}
 	if action == "generic" {
 		opParams["method"] = method
 		opParams["route"] = route

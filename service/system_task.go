@@ -200,7 +200,17 @@ func StartLogCleanupTask(targetTimestamp int64) (*model.SystemTask, error) {
 // bool is true only when a new pending row was created; false means an active
 // task of the same type already exists and was returned.
 func EnqueueSystemTask(taskType string, payload any) (*model.SystemTask, bool, error) {
-	activeTask, err := model.GetActiveSystemTask(taskType)
+	return EnqueueSystemTaskForTenant(0, false, taskType, payload)
+}
+
+func EnqueueSystemTaskForTenant(tenantID int, isDefault bool, taskType string, payload any) (*model.SystemTask, bool, error) {
+	lookupActive := func() (*model.SystemTask, error) {
+		if tenantID > 0 {
+			return model.GetActiveSystemTaskForTenant(tenantID, isDefault, taskType)
+		}
+		return model.GetActiveSystemTask(taskType)
+	}
+	activeTask, err := lookupActive()
 	if err != nil {
 		return nil, false, err
 	}
@@ -208,9 +218,9 @@ func EnqueueSystemTask(taskType string, payload any) (*model.SystemTask, bool, e
 		return activeTask, false, nil
 	}
 
-	task, err := model.CreateSystemTask(taskType, payload, nil)
+	task, err := model.CreateSystemTaskForTenant(tenantID, taskType, payload, nil)
 	if err != nil {
-		activeTask, activeErr := model.GetActiveSystemTask(taskType)
+		activeTask, activeErr := lookupActive()
 		if activeErr == nil && activeTask != nil {
 			return activeTask, false, nil
 		}
@@ -250,6 +260,7 @@ func runSystemTaskClaimPass(runnerID string) {
 		dispatchHandler := handler
 		dispatchTask := claimedTask
 		gopool.Go(func() {
+			defer notifySystemTaskRunner()
 			runWithLeaseHeartbeat(dispatchTask, runnerID, func(ctx context.Context) {
 				dispatchHandler.Run(ctx, dispatchTask, runnerID)
 			})

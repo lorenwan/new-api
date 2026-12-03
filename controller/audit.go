@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 
 	"github.com/gin-gonic/gin"
@@ -150,6 +151,15 @@ func recordManageAudit(c *gin.Context, action string, params map[string]any) {
 func recordManageAuditFor(c *gin.Context, targetUserId int, action string, params map[string]any) {
 	if params == nil {
 		params = map[string]any{}
+	}
+	if raw, ok := c.Get("tenant_scope"); ok {
+		scope := raw.(middleware.TenantScope)
+		if _, has := params["target_tenant_id"]; !has {
+			params["target_tenant_id"] = scope.Tenant.ID
+		}
+		if _, has := params["target_tenant_slug"]; !has {
+			params["target_tenant_slug"] = scope.Tenant.Slug
+		}
 	}
 	operatorUserId := c.GetInt("id")
 	if _, ok := params["target_user_id"]; !ok && targetUserId > 0 && targetUserId != operatorUserId {

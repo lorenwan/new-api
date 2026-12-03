@@ -42,6 +42,7 @@ import {
   getChannelBalanceTask,
   type ChannelBalanceTask,
 } from '../api'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { CHANNEL_STATUS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
 import type { ChannelTestResponse, CopyChannelParams } from '../types'
 
@@ -52,11 +53,13 @@ import type { ChannelTestResponse, CopyChannelParams } from '../types'
 export const channelsQueryKeys = {
   all: ['channels'] as const,
   defaultBaseURLs: () =>
-    [...channelsQueryKeys.all, 'default_base_urls'] as const,
-  lists: () => [...channelsQueryKeys.all, 'list'] as const,
+    [...channelsQueryKeys.all, getCurrentTenantKey(), 'default_base_urls'] as const,
+  lists: () =>
+    [...channelsQueryKeys.all, getCurrentTenantKey(), 'list'] as const,
   list: (params: Record<string, unknown>) =>
     [...channelsQueryKeys.lists(), params] as const,
-  details: () => [...channelsQueryKeys.all, 'detail'] as const,
+  details: () =>
+    [...channelsQueryKeys.all, getCurrentTenantKey(), 'detail'] as const,
   detail: (id: number) => [...channelsQueryKeys.details(), id] as const,
   pluginCredentials: (id: number) =>
     [...channelsQueryKeys.detail(id), 'plugin_credentials'] as const,

@@ -64,7 +64,8 @@ func fetchCodexChannelWhamData(
 		return
 	}
 
-	ch, err := model.GetChannelById(channelId, true)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	ch, err := model.GetChannelByIdForTenant(tenantID, isDefault, channelId, true)
 	if err != nil {
 		common.ApiError(c, err)
 		return

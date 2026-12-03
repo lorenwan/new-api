@@ -64,7 +64,7 @@ func authHelper(c *gin.Context, minRole int) {
 	}
 	slug, explicit := c.GetQuery("tenant")
 	tenantRoute := requiresTenantScope(c) || (explicit && isTenantSettingsRoute(c))
-	if explicit && tenantRoute && slug != "default" && (useAccessToken || (!isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && !isTenantWalletRoute(c))) {
+	if explicit && tenantRoute && slug != "default" && (useAccessToken || (!isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && !isTenantWalletRoute(c) && !isTenantCatalogRoute(c))) {
 		abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
 		return
 	}
@@ -95,7 +95,7 @@ func authHelper(c *gin.Context, minRole int) {
 	}
 	effectiveRole := user.Role
 	if scope, ok := c.Get("tenant_scope"); ok {
-		if isTenantUserManagementRoute(c) || isTenantSettingsRoute(c) {
+		if isTenantUserManagementRoute(c) || isTenantSettingsRoute(c) || isTenantCatalogRoute(c) {
 			effectiveRole = scope.(TenantScope).Role
 		} else {
 			effectiveRole = min(effectiveRole, scope.(TenantScope).Role)

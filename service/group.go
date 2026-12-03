@@ -109,10 +109,15 @@ func GetRequestAutoGroups(c *gin.Context, userGroup string) []string {
 
 // GetGroupsEnabledModels 按 groups 顺序获取各分组启用的模型并去重
 func GetGroupsEnabledModels(groups []string) []string {
+	tenantID, isDefault := model.ResolveTenantFilterTarget(model.DB, 0)
+	return GetGroupsEnabledModelsForTenant(tenantID, isDefault, groups)
+}
+
+func GetGroupsEnabledModelsForTenant(tenantID int, isDefault bool, groups []string) []string {
 	seen := make(map[string]struct{})
 	models := make([]string, 0)
 	for _, group := range groups {
-		for _, modelName := range model.GetGroupEnabledModels(group) {
+		for _, modelName := range model.GetTenantGroupEnabledModels(tenantID, isDefault, group) {
 			if _, ok := seen[modelName]; !ok {
 				seen[modelName] = struct{}{}
 				models = append(models, modelName)

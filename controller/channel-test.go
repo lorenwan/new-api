@@ -888,14 +888,15 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 }
 
 func TestChannel(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	channelId, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	channel, err := model.CacheGetChannel(channelId)
+	channel, err := model.CacheGetChannelForTenant(tenantID, isDefault, channelId)
 	if err != nil {
-		channel, err = model.GetChannelById(channelId, true)
+		channel, err = model.GetChannelByIdForTenant(tenantID, isDefault, channelId, true)
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -1137,12 +1138,18 @@ func performChannelTests(ctx context.Context, channels []*model.Channel, testUse
 // is set, the administrators who receive channel notices are notified on
 // completion. Cross-instance execution is guarded by the system task per-type
 // lock, so no process-local guard is needed.
-func runChannelTestTask(ctx context.Context, mode string, notify bool, report func(processed, total int)) (channelTestSummary, error) {
+func runChannelTestTask(ctx context.Context, taskTenantID int, mode string, notify bool, report func(processed, total int)) (channelTestSummary, error) {
 	testUserID, err := resolveChannelTestUserID(nil)
 	if err != nil {
 		return channelTestSummary{}, err
 	}
-	channels, err := model.GetAllChannels(0, 0, true, false)
+	var channels []*model.Channel
+	if taskTenantID > 0 {
+		tid, isDefault := model.ResolveTenantFilterTarget(model.DB, taskTenantID)
+		channels, err = model.GetAllChannelsForTenant(tid, isDefault, 0, 0, true, false)
+	} else {
+		channels, err = model.GetAllChannels(0, 0, true, false)
+	}
 	if err != nil {
 		return channelTestSummary{}, err
 	}
@@ -1182,7 +1189,8 @@ func selectChannelsForAutomaticTest(channels []*model.Channel, mode string) []*m
 // test loop inline. If any channel_test task is already active, the manual run is
 // rejected so the caller does not mistake a scheduled run for this manual one.
 func TestAllChannels(c *gin.Context) {
-	task, created, err := service.EnqueueSystemTask(model.SystemTaskTypeChannelTest, channelTestTaskPayload{
+	tenantID, isDefault := resolveCatalogTenant(c)
+	task, created, err := service.EnqueueSystemTaskForTenant(tenantID, isDefault, model.SystemTaskTypeChannelTest, channelTestTaskPayload{
 		Mode:   operation_setting.ChannelTestModeScheduledAll,
 		Notify: true,
 	})

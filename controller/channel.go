@@ -177,8 +177,8 @@ func applyChannelStatusFilter(query *gorm.DB, statusFilter int) *gorm.DB {
 	return query
 }
 
-func buildChannelListQuery(group string, statusFilter int, typeFilter int) *gorm.DB {
-	query := model.DB.Model(&model.Channel{})
+func buildChannelListQuery(tenantID int, isDefault bool, group string, statusFilter int, typeFilter int) *gorm.DB {
+	query := model.ApplyChannelTenantFilter(model.DB.Model(&model.Channel{}), tenantID, isDefault)
 	query = model.ApplyChannelGroupFilter(query, group)
 	query = applyChannelStatusFilter(query, statusFilter)
 	if typeFilter >= 0 {
@@ -221,6 +221,7 @@ func GetChannelDefaultBaseURLs(c *gin.Context) {
 }
 
 func GetAllChannels(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	pageInfo := common.GetPageQuery(c)
 	channelData := make([]*model.Channel, 0)
 	idSort, _ := strconv.ParseBool(c.Query("id_sort"))
@@ -242,13 +243,13 @@ func GetAllChannels(c *gin.Context) {
 	var total int64
 
 	if enableTagMode {
-		tags, err := model.GetPaginatedChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+		tags, err := model.GetPaginatedChannelTags(buildChannelListQuery(tenantID, isDefault, groupFilter, statusFilter, typeFilter), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 		if err != nil {
 			common.SysError(common.LogText("failed to get paginated tags: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to fetch tags. Please try again later")
 			return
 		}
-		total, err = model.CountChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter))
+		total, err = model.CountChannelTags(buildChannelListQuery(tenantID, isDefault, groupFilter, statusFilter, typeFilter))
 		if err != nil {
 			common.SysError(common.LogText("failed to count tags: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to count tags. Please try again later")
@@ -259,7 +260,7 @@ func GetAllChannels(c *gin.Context) {
 				continue
 			}
 			var tagChannels []*model.Channel
-			err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter).Where("tag = ?", *tag)).
+			err := sortOptions.Apply(buildChannelListQuery(tenantID, isDefault, groupFilter, statusFilter, typeFilter).Where("tag = ?", *tag)).
 				Omit("key").
 				Find(&tagChannels).Error
 			if err != nil {
@@ -270,13 +271,13 @@ func GetAllChannels(c *gin.Context) {
 			channelData = append(channelData, tagChannels...)
 		}
 	} else {
-		if err := buildChannelListQuery(groupFilter, statusFilter, typeFilter).Count(&total).Error; err != nil {
+		if err := buildChannelListQuery(tenantID, isDefault, groupFilter, statusFilter, typeFilter).Count(&total).Error; err != nil {
 			common.SysError(common.LogText("failed to count channels: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to count channels. Please try again later")
 			return
 		}
 
-		err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter)).
+		err := sortOptions.Apply(buildChannelListQuery(tenantID, isDefault, groupFilter, statusFilter, typeFilter)).
 			Limit(pageInfo.GetPageSize()).
 			Offset(pageInfo.GetStartIdx()).
 			Omit("key").
@@ -292,7 +293,7 @@ func GetAllChannels(c *gin.Context) {
 		clearChannelInfo(datum)
 	}
 
-	countQuery := buildChannelListQuery(groupFilter, statusFilter, -1)
+	countQuery := buildChannelListQuery(tenantID, isDefault, groupFilter, statusFilter, -1)
 	var results []struct {
 		Type  int64
 		Count int64
@@ -351,13 +352,14 @@ func applyFetchModelsHeaderOverrides(channel *model.Channel, key string, headers
 }
 
 func FetchUpstreamModels(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 
-	channel, err := model.GetChannelById(id, true)
+	channel, err := model.GetChannelByIdForTenant(tenantID, isDefault, id, true)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -377,7 +379,8 @@ func FetchUpstreamModels(c *gin.Context) {
 }
 
 func FixChannelsAbilities(c *gin.Context) {
-	success, fails, err := model.FixAbility()
+	tenantID, isDefault := resolveCatalogTenant(c)
+	success, fails, err := model.FixTenantAbility(tenantID, isDefault)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -393,6 +396,7 @@ func FixChannelsAbilities(c *gin.Context) {
 }
 
 func SearchChannels(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	keyword := c.Query("keyword")
 	group := c.Query("group")
 	modelKeyword := c.Query("model")
@@ -403,7 +407,7 @@ func SearchChannels(c *gin.Context) {
 	enableTagMode, _ := strconv.ParseBool(c.Query("tag_mode"))
 	channelData := make([]*model.Channel, 0)
 	if enableTagMode {
-		tags, err := model.SearchTags(keyword, group, modelKeyword, idSort)
+		tags, err := model.SearchTagsForTenant(tenantID, isDefault, keyword, group, modelKeyword, idSort)
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -411,7 +415,7 @@ func SearchChannels(c *gin.Context) {
 		for _, tag := range tags {
 			if tag != nil && *tag != "" {
 				var tagChannels []*model.Channel
-				err := sortOptions.Apply(buildChannelListQuery(group, -1, -1).Where("tag = ?", *tag)).
+				err := sortOptions.Apply(buildChannelListQuery(tenantID, isDefault, group, -1, -1).Where("tag = ?", *tag)).
 					Omit("key").
 					Find(&tagChannels).Error
 				if err != nil {
@@ -422,7 +426,7 @@ func SearchChannels(c *gin.Context) {
 			}
 		}
 	} else {
-		channels, err := model.SearchChannels(keyword, group, modelKeyword, idSort, sortOptions)
+		channels, err := model.SearchChannelsForTenant(tenantID, isDefault, keyword, group, modelKeyword, idSort, sortOptions)
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -500,12 +504,13 @@ func SearchChannels(c *gin.Context) {
 }
 
 func GetChannel(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	channel, err := model.GetChannelById(id, false)
+	channel, err := model.GetChannelByIdForTenant(tenantID, isDefault, id, false)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -524,6 +529,7 @@ func GetChannel(c *gin.Context) {
 // GetChannelKey 获取渠道密钥（需要通过安全验证中间件）
 // 此函数依赖 SecureVerificationRequired 中间件，确保用户已通过安全验证
 func GetChannelKey(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	channelId, err := strconv.Atoi(c.Param("id"))
 	if err != nil || channelId <= 0 {
 		common.ApiErrorT(c, "Invalid channel ID")
@@ -531,7 +537,7 @@ func GetChannelKey(c *gin.Context) {
 	}
 
 	// 获取渠道信息（包含密钥）
-	channel, err := model.GetChannelById(channelId, true)
+	channel, err := model.GetChannelByIdForTenant(tenantID, isDefault, channelId, true)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		common.ApiErrorT(c, "Channel does not exist")
 		return
@@ -746,9 +752,14 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 }
 
 func RefreshCodexChannelCredential(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	channelId, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		common.ApiError(c, fmt.Errorf("invalid channel id: %w", err))
+		return
+	}
+	if _, err := model.GetChannelByIdForTenant(tenantID, isDefault, channelId, false); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 
@@ -830,7 +841,7 @@ func AddChannel(c *gin.Context) {
 	// type-61 channel dedicated to it.
 	if addChannelRequest.Channel != nil &&
 		(addChannelRequest.Channel.Type == constant.ChannelTypeTaskPlugin || len(addChannelRequest.Channel.GetSetting().TaskPluginBindings()) > 0) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+		!canInCurrentTenant(c, authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "task plugin channels require the task_plugin.bind permission",
@@ -859,6 +870,8 @@ func AddChannel(c *gin.Context) {
 		return
 	}
 
+	tenantID := resolveEffectiveCatalogTenantID(c)
+	addChannelRequest.Channel.TenantID = tenantID
 	addChannelRequest.Channel.CreatedTime = common.GetTimestamp()
 	keys := make([]string, 0)
 	inputIndices := make([]int, 0)
@@ -974,18 +987,26 @@ func AddChannel(c *gin.Context) {
 }
 
 func DeleteChannel(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	id, _ := strconv.Atoi(c.Param("id"))
 	channelName := ""
 	channelProxy := ""
 	channelLookupFailed := false
-	existing, err := model.GetChannelById(id, true)
+	existing, err := model.GetChannelByIdForTenant(tenantID, isDefault, id, true)
 	if err == nil && existing != nil {
 		channelName = existing.Name
 		channelProxy = existing.GetSetting().Proxy
 	} else {
+		if _, checkErr := model.EnsureNoForeignChannelsForTenant(model.DB, tenantID, isDefault, []int{id}); checkErr != nil {
+			common.ApiError(c, checkErr)
+			return
+		}
 		channelLookupFailed = true
 	}
 	channel := model.Channel{Id: id}
+	if existing != nil {
+		channel.TenantID = existing.TenantID
+	}
 	err = channel.Delete()
 	if err != nil {
 		common.ApiError(c, err)
@@ -1013,20 +1034,22 @@ func DeleteChannel(c *gin.Context) {
 }
 
 func DeleteDisabledChannel(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	var ids []int
-	if err := model.DB.Model(&model.Channel{}).
+	if err := model.ApplyChannelTenantFilter(model.DB.Model(&model.Channel{}), tenantID, isDefault).
 		Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).
 		Pluck("id", &ids).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	var revoked []*model.Channel
-	if err := model.DB.Where("(status = ? or status = ?) AND type = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled, constant.ChannelTypeTaskPlugin).
+	if err := model.ApplyChannelTenantFilter(model.DB, tenantID, isDefault).
+		Where("(status = ? or status = ?) AND type = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled, constant.ChannelTypeTaskPlugin).
 		Find(&revoked).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	rows, err := model.DeleteDisabledChannel()
+	rows, err := model.DeleteDisabledChannelForTenant(tenantID, isDefault)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1061,19 +1084,20 @@ type ChannelTag struct {
 }
 
 func DisableTagChannels(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	channelTag := ChannelTag{}
 	err := c.ShouldBindJSON(&channelTag)
 	if err != nil || channelTag.Tag == "" {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	channels, err := model.GetChannelsByTag(channelTag.Tag, false, false)
+	channels, err := model.GetChannelsByTagForTenant(tenantID, isDefault, channelTag.Tag, false, false)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	ids := channelIDsFromChannels(channels)
-	err = model.DisableChannelByTag(channelTag.Tag)
+	err = model.DisableChannelByTagForTenant(tenantID, isDefault, channelTag.Tag)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1091,13 +1115,14 @@ func DisableTagChannels(c *gin.Context) {
 }
 
 func EnableTagChannels(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	channelTag := ChannelTag{}
 	err := c.ShouldBindJSON(&channelTag)
 	if err != nil || channelTag.Tag == "" {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	err = model.EnableChannelByTag(channelTag.Tag)
+	err = model.EnableChannelByTagForTenant(tenantID, isDefault, channelTag.Tag)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1114,6 +1139,7 @@ func EnableTagChannels(c *gin.Context) {
 }
 
 func EditTagChannels(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	channelTag := ChannelTag{}
 	err := c.ShouldBindJSON(&channelTag)
 	if err != nil {
@@ -1125,7 +1151,7 @@ func EditTagChannels(c *gin.Context) {
 		return
 	}
 	if (channelTag.ParamOverride != nil || channelTag.HeaderOverride != nil) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		!canInCurrentTenant(c, authz.ChannelSensitiveWrite) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -1145,7 +1171,7 @@ func EditTagChannels(c *gin.Context) {
 		}
 		channelTag.HeaderOverride = common.GetPointer[string](trimmed)
 	}
-	err = model.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride)
+	err = model.EditChannelByTagForTenant(tenantID, isDefault, channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1167,18 +1193,25 @@ type ChannelBatch struct {
 }
 
 func DeleteChannelBatch(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	channelBatch := ChannelBatch{}
 	err := c.ShouldBindJSON(&channelBatch)
 	if err != nil || len(channelBatch.Ids) == 0 {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	var revoked []*model.Channel
-	if err := model.DB.Where("id in (?) AND type = ?", channelBatch.Ids, constant.ChannelTypeTaskPlugin).Find(&revoked).Error; err != nil {
+	ownedChannels, err := model.GetChannelsByIdsForTenant(tenantID, isDefault, channelBatch.Ids)
+	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	deletedCount, err := model.BatchDeleteChannels(channelBatch.Ids)
+	revoked := make([]*model.Channel, 0)
+	for _, ch := range ownedChannels {
+		if ch.Type == constant.ChannelTypeTaskPlugin {
+			revoked = append(revoked, ch)
+		}
+	}
+	deletedCount, err := model.BatchDeleteChannelsForTenant(tenantID, isDefault, channelBatch.Ids)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1237,8 +1270,9 @@ func UpdateChannel(c *gin.Context) {
 	}
 	clearChannelReadOnlyFields(&channel, requestData)
 
+	tenantID, isDefault := resolveCatalogTenant(c)
 	if channel.Type == constant.ChannelTypeTaskPlugin &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+		!canInCurrentTenant(c, authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "task plugin channels require the task_plugin.bind permission",
@@ -1254,11 +1288,12 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	// Preserve existing ChannelInfo to ensure multi-key channels keep correct state even if the client does not send ChannelInfo in the request.
-	originChannel, err := model.GetChannelById(channel.Id, true)
+	originChannel, err := model.GetChannelByIdForTenant(tenantID, isDefault, channel.Id, true)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	channel.TenantID = originChannel.TenantID
 	originProxy := originChannel.GetSetting().Proxy
 	proxyChanged := false
 	_, settingProvided := requestData["setting"]
@@ -1272,7 +1307,7 @@ func UpdateChannel(c *gin.Context) {
 	// administrators without it can still edit the rest of a gateway channel.
 	if settingProvided &&
 		!slices.Equal(channel.GetSetting().TaskPluginBindings(), originChannel.GetSetting().TaskPluginBindings()) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+		!canInCurrentTenant(c, authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "task plugin channels require the task_plugin.bind permission",
@@ -1284,7 +1319,7 @@ func UpdateChannel(c *gin.Context) {
 	channel.ChannelInfo = originChannel.ChannelInfo
 
 	if channelHasSensitiveChanges(&channel, originChannel, requestData) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		!canInCurrentTenant(c, authz.ChannelSensitiveWrite) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -1423,7 +1458,7 @@ func UpdateChannel(c *gin.Context) {
 	// held, the lock a credential refresh also takes to write its result.
 	var keyBefore, keyAfter string
 	if keyChanged {
-		stored, err := model.UpdateChannelLocked(channel.Id, func(stored *model.Channel) error {
+		stored, err := model.UpdateChannelLockedForTenant(tenantID, isDefault, channel.Id, func(stored *model.Channel) error {
 			next, err := nextKey(stored.Key)
 			if err != nil {
 				return err
@@ -1489,6 +1524,7 @@ func UpdateChannel(c *gin.Context) {
 }
 
 func UpdateChannelStatus(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
@@ -1497,6 +1533,10 @@ func UpdateChannelStatus(c *gin.Context) {
 	req := ChannelStatusRequest{}
 	if err := c.ShouldBindJSON(&req); err != nil || !isManageableChannelStatus(req.Status) {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if _, err := model.GetChannelByIdForTenant(tenantID, isDefault, id, false); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 	changed := model.UpdateChannelStatus(id, "", req.Status, "manual operation")
@@ -1519,9 +1559,14 @@ func UpdateChannelStatus(c *gin.Context) {
 }
 
 func BatchUpdateChannelStatus(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	req := ChannelStatusBatchRequest{}
 	if err := c.ShouldBindJSON(&req); err != nil || len(req.Ids) == 0 || !isManageableChannelStatus(req.Status) {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if _, err := model.GetChannelsByIdsForTenant(tenantID, isDefault, req.Ids); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 	changedCount := 0
@@ -1579,9 +1624,14 @@ type fetchModelsRequest struct {
 }
 
 func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Channel, error) {
+	tenantID, isDefault := model.ResolveTenantFilterTarget(model.DB, 0)
+	return buildAdvancedCustomModelPreviewChannelForTenant(tenantID, isDefault, req)
+}
+
+func buildAdvancedCustomModelPreviewChannelForTenant(tenantID int, isDefault bool, req fetchModelsRequest) (*model.Channel, error) {
 	var channel *model.Channel
 	if req.ChannelID > 0 {
-		savedChannel, err := model.GetChannelById(req.ChannelID, true)
+		savedChannel, err := model.GetChannelByIdForTenant(tenantID, isDefault, req.ChannelID, true)
 		if err != nil {
 			return nil, err
 		}
@@ -1702,10 +1752,11 @@ func FetchModels(c *gin.Context) {
 		return
 	}
 
+	tenantID, isDefault := resolveCatalogTenant(c)
 	var channel *model.Channel
 	if req.Type == constant.ChannelTypeAdvancedCustom || req.ChannelID > 0 {
 		var err error
-		channel, err = buildAdvancedCustomModelPreviewChannel(req)
+		channel, err = buildAdvancedCustomModelPreviewChannelForTenant(tenantID, isDefault, req)
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -1749,13 +1800,14 @@ func FetchModels(c *gin.Context) {
 }
 
 func BatchSetChannelTag(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	channelBatch := ChannelBatch{}
 	err := c.ShouldBindJSON(&channelBatch)
 	if err != nil || len(channelBatch.Ids) == 0 {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	err = model.BatchSetChannelTag(channelBatch.Ids, channelBatch.Tag)
+	err = model.BatchSetChannelTagForTenant(tenantID, isDefault, channelBatch.Ids, channelBatch.Tag)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1773,13 +1825,14 @@ func BatchSetChannelTag(c *gin.Context) {
 }
 
 func GetTagModels(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	tag := c.Query("tag")
 	if tag == "" {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Tag cannot be empty"))
 		return
 	}
 
-	channels, err := model.GetChannelsByTag(tag, false, false) // idSort=false, selectAll=false
+	channels, err := model.GetChannelsByTagForTenant(tenantID, isDefault, tag, false, false) // idSort=false, selectAll=false
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,
@@ -1817,6 +1870,7 @@ func GetTagModels(c *gin.Context) {
 //	suffix         - string appended to the original name (default "_copy")
 //	reset_balance  - bool, when true will reset balance & used_quota to 0 (default true)
 func CopyChannel(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "invalid id"})
@@ -1832,14 +1886,14 @@ func CopyChannel(c *gin.Context) {
 	}
 
 	// fetch original channel with key
-	origin, err := model.GetChannelById(id, true)
+	origin, err := model.GetChannelByIdForTenant(tenantID, isDefault, id, true)
 	if err != nil {
 		common.SysError(common.LogText("failed to get channel by id: %s", err.Error()))
 		common.ApiErrorT(c, "Failed to fetch channel. Please try again later")
 		return
 	}
 	if (origin.Type == constant.ChannelTypeTaskPlugin || len(origin.GetSetting().TaskPluginBindings()) > 0) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+		!canInCurrentTenant(c, authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "task plugin channels require the task_plugin.bind permission"})
 		return
 	}
@@ -1847,6 +1901,7 @@ func CopyChannel(c *gin.Context) {
 	// clone channel
 	clone := *origin // shallow copy is sufficient as we will overwrite primitives
 	clone.Id = 0     // let DB auto-generate
+	clone.TenantID = tenantID
 	clone.CreatedTime = common.GetTimestamp()
 	clone.Name = origin.Name + suffix
 	clone.TestTime = 0
@@ -1912,6 +1967,7 @@ type KeyStatus struct {
 
 // ManageMultiKeys handles multi-key management operations
 func ManageMultiKeys(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	request := MultiKeyManageRequest{}
 	err := c.ShouldBindJSON(&request)
 	if err != nil {
@@ -1925,7 +1981,7 @@ func ManageMultiKeys(c *gin.Context) {
 	lock.Lock()
 	defer lock.Unlock()
 
-	channel, err := model.GetChannelById(request.ChannelId, true)
+	channel, err := model.GetChannelByIdForTenant(tenantID, isDefault, request.ChannelId, true)
 	if err != nil {
 		common.ApiErrorT(c, "Channel does not exist")
 		return
@@ -1936,7 +1992,7 @@ func ManageMultiKeys(c *gin.Context) {
 		return
 	}
 	if multiKeyActionRequiresSensitiveWrite(request.Action) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		!canInCurrentTenant(c, authz.ChannelSensitiveWrite) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -2211,7 +2267,7 @@ func ManageMultiKeys(c *gin.Context) {
 		// refresh may have replaced a credential since channel was read.
 		var keyBefore string
 		shouldCloseWebSocket := false
-		stored, err := model.UpdateChannelLocked(channel.Id, func(stored *model.Channel) error {
+		stored, err := model.UpdateChannelLockedForTenant(tenantID, isDefault, channel.Id, func(stored *model.Channel) error {
 			if keyIndex < 0 || keyIndex >= stored.ChannelInfo.MultiKeySize {
 				return common.NewMessage("Key index out of range")
 			}
@@ -2282,7 +2338,7 @@ func ManageMultiKeys(c *gin.Context) {
 		var keyBefore string
 		var deletedCount int
 		shouldCloseWebSocket := false
-		stored, err := model.UpdateChannelLocked(channel.Id, func(stored *model.Channel) error {
+		stored, err := model.UpdateChannelLockedForTenant(tenantID, isDefault, channel.Id, func(stored *model.Channel) error {
 			keyBefore = stored.Key
 			keys := stored.GetKeys()
 			var remainingKeys []string
@@ -2382,7 +2438,8 @@ func OllamaPullModel(c *gin.Context) {
 	}
 
 	// 获取渠道信息
-	channel, err := model.GetChannelById(req.ChannelID, true)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	channel, err := model.GetChannelByIdForTenant(tenantID, isDefault, req.ChannelID, true)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{
 			"success": false,
@@ -2445,7 +2502,8 @@ func OllamaPullModelStream(c *gin.Context) {
 	}
 
 	// 获取渠道信息
-	channel, err := model.GetChannelById(req.ChannelID, true)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	channel, err := model.GetChannelByIdForTenant(tenantID, isDefault, req.ChannelID, true)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{
 			"success": false,
@@ -2527,7 +2585,8 @@ func OllamaDeleteModel(c *gin.Context) {
 	}
 
 	// 获取渠道信息
-	channel, err := model.GetChannelById(req.ChannelID, true)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	channel, err := model.GetChannelByIdForTenant(tenantID, isDefault, req.ChannelID, true)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{
 			"success": false,
@@ -2577,7 +2636,8 @@ func OllamaVersion(c *gin.Context) {
 		return
 	}
 
-	channel, err := model.GetChannelById(id, true)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	channel, err := model.GetChannelByIdForTenant(tenantID, isDefault, id, true)
 	if err != nil {
 		c.JSON(http.StatusNotFound, gin.H{
 			"success": false,

@@ -81,12 +81,45 @@ type modelSquareUsage struct {
 // GetModelSquareUsage lists every model of the model square, whichever group
 // can see it, with its usage for the order preview.
 func GetModelSquareUsage(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	days := c.DefaultQuery("days", "7")
 	if err := operation_setting.ValidateModelSquareOption("model_square_setting.sort_days", days); err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
 	}
 	dayCount, _ := strconv.Atoi(days)
+	if !isDefault {
+		models, _, err := model.SearchModelsWithChannelsForTenant(tenantID, isDefault, "", "", "", "", 0, -1)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		vendorList, err := model.GetAllVendorsForTenant(tenantID, isDefault, 0, -1)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		vendors := make(map[int]*model.Vendor, len(vendorList))
+		for _, v := range vendorList {
+			vendors[v.Id] = v
+		}
+		rows := make([]modelSquareUsage, 0, len(models))
+		for _, item := range models {
+			var vendorName, vendorIcon string
+			if v := vendors[item.VendorID]; v != nil {
+				vendorName = v.Name
+				vendorIcon = v.Icon
+			}
+			rows = append(rows, modelSquareUsage{
+				ModelName:  item.ModelName,
+				Icon:       item.Icon,
+				VendorName: vendorName,
+				VendorIcon: vendorIcon,
+			})
+		}
+		common.ApiSuccess(c, rows)
+		return
+	}
 	totals, err := service.GetModelUsageTotals(dayCount)
 	if err != nil {
 		common.ApiError(c, err)

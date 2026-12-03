@@ -676,16 +676,21 @@ func generateDefaultSidebarConfig(userRole int) string {
 }
 
 func GetUserModels(c *gin.Context) {
-	id, err := strconv.Atoi(c.Param("id"))
-	if err != nil {
-		id = c.GetInt("id")
+	tenantID, isDefault := resolveCatalogTenant(c)
+	userGroup := resolveCatalogUserGroup(c)
+	if userGroup == "" {
+		id, err := strconv.Atoi(c.Param("id"))
+		if err != nil {
+			id = c.GetInt("id")
+		}
+		user, err := model.GetUserCache(id)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		userGroup = user.Group
 	}
-	user, err := model.GetUserCache(id)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	groups := service.GetUserUsableGroups(user.Group)
+	groups := service.GetUserUsableGroups(userGroup)
 	group := c.Query("group")
 	var groupsToQuery []string
 	switch {
@@ -693,19 +698,24 @@ func GetUserModels(c *gin.Context) {
 		for g := range groups {
 			groupsToQuery = append(groupsToQuery, g)
 		}
+		if userGroup != "" {
+			if _, ok := groups[userGroup]; !ok {
+				groupsToQuery = append(groupsToQuery, userGroup)
+			}
+		}
 	case group == "auto":
 		if _, ok := groups[group]; ok {
-			groupsToQuery = service.GetUserAutoGroup(user.Group)
+			groupsToQuery = service.GetUserAutoGroup(userGroup)
 		}
 	default:
-		if _, ok := groups[group]; ok {
+		if _, ok := groups[group]; ok || group == userGroup {
 			groupsToQuery = []string{group}
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    service.GetGroupsEnabledModels(groupsToQuery),
+		"data":    service.GetGroupsEnabledModelsForTenant(tenantID, isDefault, groupsToQuery),
 	})
 }
 

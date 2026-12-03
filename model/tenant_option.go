@@ -185,6 +185,16 @@ func upsertTenantOptionRow(db *gorm.DB, tenantID int, key, value string) error {
 }
 
 func defaultTenantID(db *gorm.DB) (int, error) {
+	if db == nil {
+		return 0, gorm.ErrRecordNotFound
+	}
+	if db.Dialector != nil && db.Dialector.Name() == "postgres" && db.Statement != nil {
+		if _, isTx := db.Statement.ConnPool.(gorm.TxCommitter); isTx {
+			if !db.Migrator().HasTable(&Tenant{}) {
+				return 0, gorm.ErrRecordNotFound
+			}
+		}
+	}
 	var tenant Tenant
 	if err := db.Where("slug = ?", "default").First(&tenant).Error; err != nil {
 		return 0, err

@@ -2,15 +2,22 @@ package model
 
 // GetMissingModels returns model names that are referenced in the system
 func GetMissingModels() ([]string, error) {
-	// 1. 获取所有已启用模型（去重）
-	models := GetEnabledModels()
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetMissingModelsForTenant(tenantID, isDefault)
+}
+
+func GetMissingModelsForTenant(tenantID int, isDefault bool) ([]string, error) {
+	// 1. 获取当前租户所有已启用模型（去重）
+	models := GetTenantEnabledModels(tenantID, isDefault)
 	if len(models) == 0 {
 		return []string{}, nil
 	}
 
-	// 2. 查询已有的元数据模型名
+	// 2. 查询当前租户已有的元数据模型名
 	var existing []string
-	if err := DB.Model(&Model{}).Where("model_name IN ?", models).Pluck("model_name", &existing).Error; err != nil {
+	if err := applyTenantFilter(DB.Model(&Model{}), "", tenantID, isDefault).
+		Where("model_name IN ?", models).
+		Pluck("model_name", &existing).Error; err != nil {
 		return nil, err
 	}
 

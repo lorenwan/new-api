@@ -142,11 +142,17 @@ func TestTenantScopeDoesNotGrantDefaultResources(t *testing.T) {
 	require.NoError(t, err)
 	engine := gin.New()
 	SetApiRouter(engine)
-	req := httptest.NewRequest(http.MethodGet, "/api/user/self/groups?tenant=acme", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/pricing?tenant=acme", nil)
 	req.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
 	recorder := httptest.NewRecorder()
 	engine.ServeHTTP(recorder, req)
 	assert.Equal(t, http.StatusForbidden, recorder.Code)
+
+	adminReq := httptest.NewRequest(http.MethodGet, "/api/channel/?tenant=acme", nil)
+	adminReq.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+	adminRec := httptest.NewRecorder()
+	engine.ServeHTTP(adminRec, adminReq)
+	assert.Equal(t, http.StatusForbidden, adminRec.Code)
 }
 
 func TestDisabledDefaultMembershipRejectsExplicitTenant(t *testing.T) {

@@ -31,6 +31,11 @@ export type Tenant = {
 
 type Response<T> = { success: boolean; data: T; message?: string }
 
+export function getCurrentTenantKey(): string {
+  if (typeof window === 'undefined') return 'default'
+  return new URLSearchParams(window.location.search).get('tenant') || 'default'
+}
+
 export async function getTenants(): Promise<Tenant[]> {
   const response = await api.get<Response<Tenant[]>>('/api/user/self/tenants')
   return requireServerSuccess(response.data).data

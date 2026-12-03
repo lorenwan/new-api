@@ -14,7 +14,7 @@ import (
 func RejectUnmigratedTenantRoutes() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		tenant, hasTenant := c.GetQuery("tenant")
-		if hasTenant && (isGlobalUserSecurityRoute(c) || c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && !isTenantWalletRoute(c) && c.FullPath() != "/api/notice" && c.FullPath() != "/api/status" && tenant != "default")) {
+		if hasTenant && (isGlobalUserSecurityRoute(c) || c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && !isTenantWalletRoute(c) && !isTenantCatalogRoute(c) && c.FullPath() != "/api/notice" && c.FullPath() != "/api/status" && tenant != "default")) {
 			abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
 			return
 		}
@@ -69,7 +69,32 @@ func requiresTenantScope(c *gin.Context) bool {
 			return true
 		}
 	}
+	if strings.HasPrefix(path, "/api/system-task/") && path != "/api/system-task/log-cleanup" {
+		return true
+	}
 	return strings.HasPrefix(path, "/api/user/topup") || strings.HasPrefix(path, "/api/user/stripe/") || strings.HasPrefix(path, "/api/user/creem/") || strings.HasPrefix(path, "/api/user/waffo/") || strings.HasPrefix(path, "/api/user/waffo-pancake/") || path == "/api/user/pay" || path == "/api/user/amount"
+}
+
+func isTenantCatalogRoute(c *gin.Context) bool {
+	path := c.FullPath()
+	for _, prefix := range []string{"/api/channel/", "/api/group/", "/api/prefill_group/", "/api/vendors/", "/api/models/"} {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	switch path {
+	case "/api/models",
+		"/api/user/groups",
+		"/api/user/self/groups",
+		"/api/user/models",
+		"/api/system-task/list",
+		"/api/system-task/current",
+		"/api/system-task/:task_id",
+		"/api/system-task/history":
+		return true
+	default:
+		return false
+	}
 }
 
 func isTenantSelfRoute(c *gin.Context) bool {

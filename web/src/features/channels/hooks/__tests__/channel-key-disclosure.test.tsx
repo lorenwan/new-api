@@ -22,6 +22,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 
 import { SecureVerificationDialog } from '@/features/auth/secure-verification'
 import { api } from '@/lib/api'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { useChannelKeyDisclosure } from '../use-channel-key-disclosure'
 
@@ -150,4 +151,95 @@ it('cancels a pending verification when the selected channel changes', async () 
   })
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   expect(post.mock.calls.map(([url]) => url)).toEqual(['/api/verify'])
+})
+
+it('includes active tenant_id in channel.key.read verification context', async () => {
+  const previousUser = useAuthStore.getState().auth.user
+  useAuthStore.setState((state) => ({
+    auth: {
+      ...state.auth,
+      user: {
+        id: 1,
+        username: 'acme-root',
+        display_name: 'Acme Root',
+        role: 100,
+        status: 1,
+        group: 'default',
+        quota: 0,
+        used_quota: 0,
+        request_count: 0,
+        aff_count: 0,
+        aff_quota: 0,
+        aff_history_quota: 0,
+        inviter_id: 0,
+        tenant_id: 7,
+        tenant_slug: 'acme',
+      },
+    },
+  }))
+  try {
+    const get = vi.spyOn(api, 'get').mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          scope: 'channel.key.read',
+          methods: [{ method: '2fa', available: true }],
+          oauth_providers: [],
+          password_encryption_enabled: false,
+        },
+      },
+    })
+    const post = vi.spyOn(api, 'post').mockImplementation((url) => {
+      if (url === '/api/verify') {
+        return Promise.resolve({
+          data: {
+            success: true,
+            data: {
+              proof_token: 'tenant-proof',
+              method: '2fa',
+              scope: 'channel.key.read',
+              expires_at: Math.floor(Date.now() / 1000) + 60,
+            },
+          },
+        })
+      }
+      if (url === '/api/channel/123/key') {
+        return Promise.resolve({
+          data: { success: true, data: { key: 'sk-tenant-7' } },
+        })
+      }
+      throw new Error(`Unexpected POST ${url}`)
+    })
+    const user = userEvent.setup()
+    render(<Harness open channelId={123} />)
+    await user.click(screen.getByRole('button', { name: 'Reveal' }))
+    await waitFor(() => expect(get).toHaveBeenCalled())
+    const [, config] = get.mock.calls[0]
+    expect(config?.params).toMatchObject({
+      scope: 'channel.key.read',
+      tenant_id: 7,
+    })
+    await user.type(
+      await screen.findByLabelText('Authenticator code or backup code'),
+      '123456'
+    )
+    await user.click(screen.getByRole('button', { name: 'Verify' }))
+    await waitFor(() =>
+      expect(screen.getByLabelText('Channel key')).toHaveTextContent(
+        'sk-tenant-7'
+      )
+    )
+    expect(post).toHaveBeenCalledWith(
+      '/api/verify',
+      expect.objectContaining({
+        scope: 'channel.key.read',
+        context: { channel_id: 123, tenant_id: 7 },
+      }),
+      expect.anything()
+    )
+  } finally {
+    useAuthStore.setState((state) => ({
+      auth: { ...state.auth, user: previousUser },
+    }))
+  }
 })

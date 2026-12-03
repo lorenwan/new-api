@@ -2,6 +2,7 @@ package controller
 
 import (
 	"net/http"
+	"sort"
 
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
@@ -12,10 +13,23 @@ import (
 )
 
 func GetGroups(c *gin.Context) {
-	groupNames := make([]string, 0)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	groupSet := make(map[string]struct{})
 	for groupName := range ratio_setting.GetGroupRatioCopy() {
+		groupSet[groupName] = struct{}{}
+	}
+	if channelGroups, err := model.GetTenantChannelGroups(tenantID, isDefault); err == nil {
+		for _, groupName := range channelGroups {
+			if groupName != "" {
+				groupSet[groupName] = struct{}{}
+			}
+		}
+	}
+	groupNames := make([]string, 0, len(groupSet))
+	for groupName := range groupSet {
 		groupNames = append(groupNames, groupName)
 	}
+	sort.Strings(groupNames)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -24,19 +38,38 @@ func GetGroups(c *gin.Context) {
 }
 
 func GetUserGroups(c *gin.Context) {
+	tenantID, isDefault, err := resolvePublicTenant(c)
+	if err != nil {
+		return
+	}
 	usableGroups := make(map[string]map[string]any)
-	userGroup := ""
+	userGroup := resolveCatalogUserGroup(c)
 	// /api/user/groups is public, so anonymous requests have no user id and use the public groups
-	if userId := c.GetInt("id"); userId > 0 {
-		userGroup, _ = model.GetUserGroup(userId, false)
+	if userGroup == "" && isDefault {
+		if userId := c.GetInt("id"); userId > 0 {
+			userGroup, _ = model.GetUserGroup(userId, false)
+		}
 	}
 	userUsableGroups := service.GetUserUsableGroups(userGroup)
-	for groupName, _ := range ratio_setting.GetGroupRatioCopy() {
+	for groupName := range ratio_setting.GetGroupRatioCopy() {
 		// UserUsableGroups contains the groups that the user can use
 		if desc, ok := userUsableGroups[groupName]; ok {
 			usableGroups[groupName] = map[string]any{
 				"ratio": service.GetUserGroupRatio(userGroup, groupName),
 				"desc":  desc,
+			}
+		}
+	}
+	if channelGroups, chErr := model.GetTenantChannelGroups(tenantID, isDefault); chErr == nil {
+		for _, groupName := range channelGroups {
+			if _, exists := usableGroups[groupName]; exists {
+				continue
+			}
+			if desc, ok := userUsableGroups[groupName]; ok {
+				usableGroups[groupName] = map[string]any{
+					"ratio": service.GetUserGroupRatio(userGroup, groupName),
+					"desc":  desc,
+				}
 			}
 		}
 	}

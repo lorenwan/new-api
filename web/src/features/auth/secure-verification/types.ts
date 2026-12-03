@@ -51,7 +51,7 @@ export type SecurityProofScope =
 export type AdminUserManageAction = 'disable' | 'enable' | 'promote' | 'demote'
 
 export type VerificationOperation =
-  | { scope: 'channel.key.read'; context: { channel_id: number } }
+  | { scope: 'channel.key.read'; context: { channel_id: number; tenant_id?: number } }
   | {
       scope: 'account.binding.bind'
       context: { provider: string; email?: string; code?: string }

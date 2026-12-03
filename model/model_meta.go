@@ -34,7 +34,8 @@ type BoundChannel struct {
 
 type Model struct {
 	Id                 int            `json:"id"`
-	ModelName          string         `json:"model_name" gorm:"size:128;not null;uniqueIndex:uk_model_name_delete_at,priority:1"`
+	TenantID           int            `json:"tenant_id,omitempty" gorm:"not null;default:0;uniqueIndex:uk_tenant_model_name_delete_at,priority:1"`
+	ModelName          string         `json:"model_name" gorm:"size:128;not null;uniqueIndex:uk_tenant_model_name_delete_at,priority:2"`
 	Description        string         `json:"description,omitempty" gorm:"type:text"`
 	Icon               string         `json:"icon,omitempty" gorm:"type:varchar(128)"`
 	Tags               string         `json:"tags,omitempty" gorm:"type:varchar(255)"`
@@ -45,7 +46,7 @@ type Model struct {
 	SyncOfficial       int            `json:"sync_official" gorm:"default:1"`
 	CreatedTime        int64          `json:"created_time" gorm:"bigint"`
 	UpdatedTime        int64          `json:"updated_time" gorm:"bigint"`
-	DeletedAt          gorm.DeletedAt `json:"-" gorm:"index;uniqueIndex:uk_model_name_delete_at,priority:2"`
+	DeletedAt          gorm.DeletedAt `json:"-" gorm:"index;uniqueIndex:uk_tenant_model_name_delete_at,priority:3"`
 
 	BoundChannels []BoundChannel `json:"bound_channels,omitempty" gorm:"-"`
 	EnableGroups  []string       `json:"enable_groups,omitempty" gorm:"-"`
@@ -174,8 +175,13 @@ func FillModelSquareStates(rows []*Model, configured map[string][]int, connectio
 
 // GetConfiguredModelChannels includes disabled channels and reads no credentials.
 func GetConfiguredModelChannels() (map[string][]int, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetConfiguredModelChannelsForTenant(tenantID, isDefault)
+}
+
+func GetConfiguredModelChannelsForTenant(tenantID int, isDefault bool) (map[string][]int, error) {
 	var channels []Channel
-	if err := DB.Select("id", "models").Find(&channels).Error; err != nil {
+	if err := applyTenantFilter(DB, "", tenantID, isDefault).Select("id", "models").Find(&channels).Error; err != nil {
 		return nil, err
 	}
 	configured := make(map[string][]int)
@@ -190,19 +196,24 @@ func GetConfiguredModelChannels() (map[string][]int, error) {
 // SearchModelsWithChannels augments metadata with concrete configured names.
 // Synthetic rows never persist and never affect the public pricing catalog.
 func SearchModelsWithChannels(keyword, vendor, status, syncOfficial string, offset, limit int) ([]*Model, int64, error) {
-	records, _, err := SearchModels(keyword, vendor, status, syncOfficial, 0, -1)
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return SearchModelsWithChannelsForTenant(tenantID, isDefault, keyword, vendor, status, syncOfficial, offset, limit)
+}
+
+func SearchModelsWithChannelsForTenant(tenantID int, isDefault bool, keyword, vendor, status, syncOfficial string, offset, limit int) ([]*Model, int64, error) {
+	records, _, err := SearchModelsForTenant(tenantID, isDefault, keyword, vendor, status, syncOfficial, 0, -1)
 	if err != nil {
 		return nil, 0, err
 	}
 	_, filterStatus := parseModelStatusFilter(status)
 	_, filterSync := parseModelSyncFilter(syncOfficial)
 	if !filterStatus && !filterSync && (vendor == "" || vendor == "0") {
-		configured, err := GetConfiguredModelChannels()
+		configured, err := GetConfiguredModelChannelsForTenant(tenantID, isDefault)
 		if err != nil {
 			return nil, 0, err
 		}
 		var exactNames []string
-		if err := DB.Model(&Model{}).Where("name_rule = ?", NameRuleExact).Pluck("model_name", &exactNames).Error; err != nil {
+		if err := applyTenantFilter(DB.Model(&Model{}), "", tenantID, isDefault).Where("name_rule = ?", NameRuleExact).Pluck("model_name", &exactNames).Error; err != nil {
 			return nil, 0, err
 		}
 		for _, name := range exactNames {
@@ -233,9 +244,19 @@ func SearchModelsWithChannels(keyword, vendor, status, syncOfficial string, offs
 	return records[offset:end], int64(total), nil
 }
 
+func GetModelByIDForTenant(tenantID int, isDefault bool, id int) (*Model, error) {
+	var record Model
+	if err := applyTenantFilter(DB, "", tenantID, isDefault).First(&record, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+	return &record, nil
+}
+
 func (mi *Model) Insert() error {
 	return metadataTransaction(func(tx *gorm.DB) error {
-		if err := validateModelVendor(tx, mi.VendorID); err != nil {
+		mi.TenantID = resolveEffectiveTenantID(tx, mi.TenantID)
+		tenantID, isDefault := resolveTenantFilterTarget(tx, mi.TenantID)
+		if err := validateModelVendorForTenant(tx, tenantID, isDefault, mi.VendorID); err != nil {
 			return err
 		}
 		now := common.GetTimestamp()
@@ -250,17 +271,28 @@ func (mi *Model) Insert() error {
 }
 
 func IsModelNameDuplicated(id int, name string) (bool, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return IsModelNameDuplicatedForTenant(tenantID, isDefault, id, name)
+}
+
+func IsModelNameDuplicatedForTenant(tenantID int, isDefault bool, id int, name string) (bool, error) {
 	if name == "" {
 		return false, nil
 	}
 	var cnt int64
-	err := DB.Model(&Model{}).Where("model_name = ? AND id <> ?", name, id).Count(&cnt).Error
+	err := applyTenantFilter(DB.Model(&Model{}), "", tenantID, isDefault).Where("model_name = ? AND id <> ?", name, id).Count(&cnt).Error
 	return cnt > 0, err
 }
 
 func (mi *Model) Update() error {
 	return metadataTransaction(func(tx *gorm.DB) error {
-		if err := validateModelVendor(tx, mi.VendorID); err != nil {
+		var saved Model
+		if err := tx.First(&saved, "id = ?", mi.Id).Error; err != nil {
+			return err
+		}
+		mi.TenantID = saved.TenantID
+		tenantID, isDefault := resolveTenantFilterTarget(tx, saved.TenantID)
+		if err := validateModelVendorForTenant(tx, tenantID, isDefault, mi.VendorID); err != nil {
 			return err
 		}
 		mi.UpdatedTime = common.GetTimestamp()
@@ -270,7 +302,8 @@ func (mi *Model) Update() error {
 }
 
 func (mi *Model) Delete() error {
-	_, err := DeleteModelMetadata([]int{mi.Id}, false, false)
+	tenantID, isDefault := resolveTenantFilterTarget(DB, mi.TenantID)
+	_, err := DeleteModelMetadataForTenant(tenantID, isDefault, []int{mi.Id}, false, false)
 	return err
 }
 
@@ -283,6 +316,11 @@ type ModelDeleteResult struct {
 // Channel removal requires exact-match metadata records. Pricing removal
 // clears the selected names without expanding metadata matching rules.
 func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (ModelDeleteResult, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return DeleteModelMetadataForTenant(tenantID, isDefault, ids, removeFromChannels, removePricing)
+}
+
+func DeleteModelMetadataForTenant(tenantID int, isDefault bool, ids []int, removeFromChannels, removePricing bool) (ModelDeleteResult, error) {
 	result := ModelDeleteResult{}
 	if len(ids) == 0 || len(ids) > 1000 {
 		return result, errors.New("select between 1 and 1000 models")
@@ -302,7 +340,7 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 	names := make(map[string]struct{}, len(modelIDs))
 	deleteRecords := func(tx *gorm.DB) error {
 		var records []Model
-		if err := lockForUpdate(tx).Where("id IN ?", modelIDs).Order("id").Find(&records).Error; err != nil {
+		if err := applyTenantFilter(lockForUpdate(tx), "", tenantID, isDefault).Where("id IN ?", modelIDs).Order("id").Find(&records).Error; err != nil {
 			return err
 		}
 		if len(records) != len(modelIDs) {
@@ -318,7 +356,10 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 			var channels []Channel
 			// Read only routing fields. Lock channels in a consistent order, then
 			// update models and abilities in the same transaction as metadata.
-			if err := lockForUpdate(tx).Select("id", "models", "status", "group", "priority", "weight", "tag").Order("id").Find(&channels).Error; err != nil {
+			if err := applyTenantFilter(lockForUpdate(tx), "", tenantID, isDefault).
+				Select("id", "tenant_id", "models", "status", "group", "priority", "weight", "tag").
+				Order("id").
+				Find(&channels).Error; err != nil {
 				return err
 			}
 			for _, channel := range channels {
@@ -342,14 +383,14 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 				result.UpdatedChannels++
 			}
 		}
-		if err := tx.Where("id IN ?", modelIDs).Delete(&Model{}).Error; err != nil {
+		if err := applyTenantFilter(tx, "", tenantID, isDefault).Where("id IN ?", modelIDs).Delete(&Model{}).Error; err != nil {
 			return err
 		}
 		result.DeletedCount = len(records)
 		return nil
 	}
 	var err error
-	if removePricing {
+	if removePricing && isDefault {
 		// Use the pricing mutation path so both option persistence and runtime
 		// publication stay serialized with ordinary pricing saves. All database
 		// writes share one transaction; runtime prices publish only after commit.
@@ -388,11 +429,16 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 }
 
 func GetVendorModelCounts() (map[int64]int64, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetVendorModelCountsForTenant(tenantID, isDefault)
+}
+
+func GetVendorModelCountsForTenant(tenantID int, isDefault bool) (map[int64]int64, error) {
 	var stats []struct {
 		VendorID int64
 		Count    int64
 	}
-	if err := DB.Model(&Model{}).
+	if err := applyTenantFilter(DB.Model(&Model{}), "", tenantID, isDefault).
 		Select("vendor_id as vendor_id, count(*) as count").
 		Group("vendor_id").
 		Scan(&stats).Error; err != nil {
@@ -410,6 +456,11 @@ func GetAllModels(offset int, limit int) ([]*Model, error) {
 	return models, err
 }
 
+func GetAllModelsForTenant(tenantID int, isDefault bool, offset int, limit int) ([]*Model, error) {
+	models, _, err := SearchModelsForTenant(tenantID, isDefault, "", "", "", "", offset, limit)
+	return models, err
+}
+
 // ModelConnection describes an enabled route independently of catalog visibility or price.
 type ModelConnection struct {
 	AbilityWithChannel
@@ -417,8 +468,15 @@ type ModelConnection struct {
 }
 
 func GetModelConnections() ([]ModelConnection, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetModelConnectionsForTenant(tenantID, isDefault)
+}
+
+func GetModelConnectionsForTenant(tenantID int, isDefault bool) ([]ModelConnection, error) {
 	var connections []ModelConnection
-	err := DB.Table("abilities").
+	query := applyTenantFilter(DB.Table("abilities"), "abilities", tenantID, isDefault)
+	query = applyTenantFilter(query, "channels", tenantID, isDefault)
+	err := query.
 		Select("abilities.*, channels.type as channel_type, channels.name as channel_name").
 		Joins("JOIN channels ON abilities.channel_id = channels.id").
 		Where("abilities.enabled = ? AND channels.status = ?", true, common.ChannelStatusEnabled).
@@ -445,6 +503,11 @@ func normalizeLookupValues(values []string) []string {
 }
 
 func GetPreferredModelOwnerChannelTypes(modelNames []string, groups []string) (map[string]int, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetPreferredModelOwnerChannelTypesForTenant(tenantID, isDefault, modelNames, groups)
+}
+
+func GetPreferredModelOwnerChannelTypesForTenant(tenantID int, isDefault bool, modelNames []string, groups []string) (map[string]int, error) {
 	result := make(map[string]int)
 	modelNames = normalizeLookupValues(modelNames)
 	if len(modelNames) == 0 {
@@ -457,7 +520,8 @@ func GetPreferredModelOwnerChannelTypes(modelNames []string, groups []string) (m
 	}
 	var rows []row
 
-	query := DB.Table("abilities").
+	query := applyTenantFilter(DB.Table("abilities"), "abilities", tenantID, isDefault)
+	query = applyTenantFilter(query, "channels", tenantID, isDefault).
 		Select("abilities.model as model, channels.type as channel_type").
 		Joins("JOIN channels ON abilities.channel_id = channels.id").
 		Where("abilities.model IN ? AND abilities.enabled = ? AND channels.status = ?", modelNames, true, common.ChannelStatusEnabled).
@@ -484,17 +548,23 @@ func GetPreferredModelOwnerChannelTypes(modelNames []string, groups []string) (m
 }
 
 func SearchModels(keyword string, vendor string, status string, syncOfficial string, offset int, limit int) ([]*Model, int64, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return SearchModelsForTenant(tenantID, isDefault, keyword, vendor, status, syncOfficial, offset, limit)
+}
+
+func SearchModelsForTenant(tenantID int, isDefault bool, keyword string, vendor string, status string, syncOfficial string, offset int, limit int) ([]*Model, int64, error) {
 	var models []*Model
-	db := DB.Model(&Model{})
+	db := applyTenantFilter(DB.Model(&Model{}), "models", tenantID, isDefault)
 	if keyword != "" {
 		like := "%" + keyword + "%"
-		db = db.Where("model_name LIKE ? OR description LIKE ? OR tags LIKE ?", like, like, like)
+		db = db.Where("(models.model_name LIKE ? OR models.description LIKE ? OR models.tags LIKE ?)", like, like, like)
 	}
 	if vendor != "" {
 		if vid, err := strconv.Atoi(vendor); err == nil {
 			db = db.Where("models.vendor_id = ?", vid)
 		} else {
-			db = db.Joins("JOIN vendors ON vendors.id = models.vendor_id").Where("vendors.name LIKE ?", "%"+vendor+"%")
+			db = applyTenantFilter(db.Joins("JOIN vendors ON vendors.id = models.vendor_id"), "vendors", tenantID, isDefault).
+				Where("vendors.name LIKE ?", "%"+vendor+"%")
 		}
 	}
 	if statusValue, ok := parseModelStatusFilter(status); ok {

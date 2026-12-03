@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -37,6 +38,7 @@ var ErrSystemTaskLockLost = errors.New("system task lock lost")
 // reading older rows; every node asks it every few seconds.
 type SystemTask struct {
 	ID        int64            `json:"id" gorm:"primary_key;index:,composite:type_id,priority:2"`
+	TenantID  int              `json:"tenant_id,omitempty" gorm:"not null;default:0;index"`
 	TaskID    string           `json:"task_id" gorm:"type:varchar(64);uniqueIndex"`
 	Type      string           `json:"type" gorm:"type:varchar(64);index:,composite:type_id,priority:1"`
 	Status    SystemTaskStatus `json:"status" gorm:"type:varchar(32);index"`
@@ -60,6 +62,7 @@ type SystemTaskLock struct {
 
 type SystemTaskResponse struct {
 	ID        int64            `json:"id"`
+	TenantID  int              `json:"tenant_id,omitempty"`
 	TaskID    string           `json:"task_id"`
 	Type      string           `json:"type"`
 	Status    SystemTaskStatus `json:"status"`
@@ -99,7 +102,18 @@ func GenerateSystemTaskID() (string, error) {
 	return "systask_" + key, nil
 }
 
+func SystemTaskActiveKey(taskType string, tenantID int) string {
+	if tenantID <= 0 {
+		return taskType
+	}
+	return fmt.Sprintf("%s:t:%d", taskType, tenantID)
+}
+
 func CreateSystemTask(taskType string, payload any, state any) (*SystemTask, error) {
+	return CreateSystemTaskForTenant(0, taskType, payload, state)
+}
+
+func CreateSystemTaskForTenant(tenantID int, taskType string, payload any, state any) (*SystemTask, error) {
 	taskID, err := GenerateSystemTaskID()
 	if err != nil {
 		return nil, err
@@ -113,11 +127,13 @@ func CreateSystemTask(taskType string, payload any, state any) (*SystemTask, err
 		return nil, err
 	}
 
+	activeKey := SystemTaskActiveKey(taskType, tenantID)
 	task := &SystemTask{
+		TenantID:  max(tenantID, 0),
 		TaskID:    taskID,
 		Type:      taskType,
 		Status:    SystemTaskStatusPending,
-		ActiveKey: &taskType,
+		ActiveKey: &activeKey,
 		Payload:   payloadText,
 		State:     stateText,
 	}
@@ -139,9 +155,35 @@ func GetSystemTaskByTaskID(taskID string) (*SystemTask, error) {
 	return &task, nil
 }
 
+func GetSystemTaskByTaskIDForTenant(tenantID int, isDefault bool, taskID string) (*SystemTask, error) {
+	var task SystemTask
+	if err := applyTenantFilter(DB, "", tenantID, isDefault).Where("task_id = ?", taskID).First(&task).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &task, nil
+}
+
 func GetActiveSystemTask(taskType string) (*SystemTask, error) {
 	var task SystemTask
 	err := DB.Where("type = ? AND status IN ?", taskType, activeSystemTaskStatuses()).
+		Order("id desc").
+		First(&task).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &task, nil
+}
+
+func GetActiveSystemTaskForTenant(tenantID int, isDefault bool, taskType string) (*SystemTask, error) {
+	var task SystemTask
+	err := applyTenantFilter(DB, "", tenantID, isDefault).
+		Where("type = ? AND status IN ?", taskType, activeSystemTaskStatuses()).
 		Order("id desc").
 		First(&task).Error
 	if err != nil {
@@ -194,13 +236,19 @@ func FindEarliestPendingSystemTasks(taskTypes []string) (map[string]*SystemTask,
 }
 
 type SystemTaskFilter struct {
-	Scope  string           `form:"scope" binding:"omitempty,oneof=active history"`
-	Type   string           `form:"type" binding:"max=64"`
-	Status SystemTaskStatus `form:"status" binding:"omitempty,oneof=pending running succeeded failed"`
+	Scope       string           `form:"scope" binding:"omitempty,oneof=active history"`
+	Type        string           `form:"type" binding:"max=64"`
+	Status      SystemTaskStatus `form:"status" binding:"omitempty,oneof=pending running succeeded failed"`
+	TenantID    int              `form:"-"`
+	IsDefault   bool             `form:"-"`
+	ScopeTenant bool             `form:"-"`
 }
 
 func (filter SystemTaskFilter) query() *gorm.DB {
 	query := DB.Model(&SystemTask{})
+	if filter.ScopeTenant {
+		query = applyTenantFilter(query, "", filter.TenantID, filter.IsDefault)
+	}
 	switch filter.Scope {
 	case "active":
 		query = query.Where("status IN ?", activeSystemTaskStatuses())
@@ -235,7 +283,11 @@ func ListSystemTasks(filter SystemTaskFilter, offset, limit int) ([]*SystemTask,
 // created after this cleanup's snapshot are never removed.
 func DeleteSystemTaskHistory(filter SystemTaskFilter) (int64, error) {
 	var latestIDs []int64
-	if err := DB.Model(&SystemTask{}).Select("MAX(id)").Group("type").Pluck("MAX(id)", &latestIDs).Error; err != nil {
+	latestQuery := DB.Model(&SystemTask{}).Select("MAX(id)").Group("type, tenant_id")
+	if filter.ScopeTenant {
+		latestQuery = applyTenantFilter(latestQuery, "", filter.TenantID, filter.IsDefault)
+	}
+	if err := latestQuery.Pluck("MAX(id)", &latestIDs).Error; err != nil {
 		return 0, err
 	}
 	if len(latestIDs) == 0 {
@@ -265,10 +317,26 @@ func GetLatestSystemTask(taskType string) (*SystemTask, error) {
 	return &task, nil
 }
 
+func GetLatestSystemTaskForTenant(tenantID int, isDefault bool, taskType string) (*SystemTask, error) {
+	var task SystemTask
+	err := applyTenantFilter(DB, "", tenantID, isDefault).Where("type = ?", taskType).Order("id desc").First(&task).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &task, nil
+}
+
 // GetLatestSystemTaskIDs returns the id of the newest row of each type that
 // has one. Every type is its own MAX(id) subquery, which each database answers
 // from the (type, id) index without reading older rows.
 func GetLatestSystemTaskIDs(taskTypes []string) (map[string]int64, error) {
+	return getLatestSystemTaskIDsScoped(0, false, false, taskTypes)
+}
+
+func getLatestSystemTaskIDsScoped(tenantID int, isDefault, scoped bool, taskTypes []string) (map[string]int64, error) {
 	ids := make(map[string]int64, len(taskTypes))
 	if len(taskTypes) == 0 {
 		return ids, nil
@@ -277,7 +345,11 @@ func GetLatestSystemTaskIDs(taskTypes []string) (map[string]int64, error) {
 	subQueries := make([]any, len(taskTypes))
 	for i, taskType := range taskTypes {
 		columns[i] = "(?)"
-		subQueries[i] = DB.Model(&SystemTask{}).Select("MAX(id)").Where("type = ?", taskType)
+		sub := DB.Model(&SystemTask{}).Select("MAX(id)").Where("type = ?", taskType)
+		if scoped {
+			sub = applyTenantFilter(sub, "", tenantID, isDefault)
+		}
+		subQueries[i] = sub
 	}
 	rows, err := DB.Raw("SELECT "+strings.Join(columns, ", "), subQueries...).Rows()
 	if err != nil {
@@ -306,8 +378,16 @@ func GetLatestSystemTaskIDs(taskTypes []string) (map[string]int64, error) {
 }
 
 func GetLatestSystemTasks(taskTypes []string) (map[string]*SystemTask, error) {
+	return getLatestSystemTasksScoped(0, false, false, taskTypes)
+}
+
+func GetLatestSystemTasksForTenant(tenantID int, isDefault bool, taskTypes []string) (map[string]*SystemTask, error) {
+	return getLatestSystemTasksScoped(tenantID, isDefault, true, taskTypes)
+}
+
+func getLatestSystemTasksScoped(tenantID int, isDefault, scoped bool, taskTypes []string) (map[string]*SystemTask, error) {
 	tasksByType := map[string]*SystemTask{}
-	latestIDs, err := GetLatestSystemTaskIDs(taskTypes)
+	latestIDs, err := getLatestSystemTaskIDsScoped(tenantID, isDefault, scoped, taskTypes)
 	if err != nil || len(latestIDs) == 0 {
 		return tasksByType, err
 	}
@@ -572,6 +652,7 @@ func (task *SystemTask) DecodeState(v any) error {
 func (task *SystemTask) ToResponse() SystemTaskResponse {
 	return SystemTaskResponse{
 		ID:        task.ID,
+		TenantID:  task.TenantID,
 		TaskID:    task.TaskID,
 		Type:      task.Type,
 		Status:    task.Status,

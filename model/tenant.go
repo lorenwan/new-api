@@ -110,3 +110,55 @@ func RemoveTenantMemberWithTx(tx *gorm.DB, tenantID, userID int) error {
 	}
 	return tx.Model(&membership).Update("status", TenantMembershipRemoved).Error
 }
+
+func applyTenantFilter(query *gorm.DB, table string, tenantID int, isDefault bool) *gorm.DB {
+	col := "tenant_id"
+	if table != "" {
+		col = table + ".tenant_id"
+	}
+	if isDefault {
+		return query.Where("("+col+" = ? OR "+col+" = 0)", tenantID)
+	}
+	return query.Where(col+" = ?", tenantID)
+}
+
+func matchesTenantID(recordTenantID, targetTenantID int, isDefault bool) bool {
+	return recordTenantID == targetTenantID || (isDefault && recordTenantID == 0)
+}
+
+func resolveEffectiveTenantID(db *gorm.DB, tenantID int) int {
+	if tenantID > 0 {
+		return tenantID
+	}
+	if db == nil {
+		db = DB
+	}
+	if db == nil {
+		return 0
+	}
+	if defID, err := defaultTenantID(db); err == nil && defID > 0 {
+		return defID
+	}
+	return 0
+}
+
+func ResolveTenantFilterTarget(db *gorm.DB, tenantID int) (int, bool) {
+	return resolveTenantFilterTarget(db, tenantID)
+}
+
+func resolveTenantFilterTarget(db *gorm.DB, tenantID int) (int, bool) {
+	if db == nil {
+		db = DB
+	}
+	if db == nil {
+		return max(tenantID, 0), tenantID <= 0
+	}
+	defID, err := defaultTenantID(db)
+	if tenantID <= 0 {
+		if err == nil && defID > 0 {
+			return defID, true
+		}
+		return 0, true
+	}
+	return tenantID, err == nil && tenantID == defID
+}
