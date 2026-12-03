@@ -37,8 +37,10 @@ import { UsersProvider } from '../users-provider'
 import { UsersTable } from '../users-table'
 
 const clients: QueryClient[] = []
+// The users page always sends an explicit scope: ?scope=platform for the
+// platform view, ?tenant=<slug> for a tenant view.
 const premiumSearchUrl =
-  '/api/user/search?keyword=&group=premium&p=1&page_size=20'
+  '/api/user/search?keyword=&group=premium&p=1&page_size=20&scope=platform'
 
 beforeEach(() => {
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
@@ -125,7 +127,7 @@ it('searches only the selected user group and lists all users again after the fi
   const user = userEvent.setup()
   const { get, router } = await renderUsers()
   expect(get).toHaveBeenCalledWith('/api/user/', {
-    params: { p: 1, page_size: 20 },
+    params: { p: 1, page_size: 20, scope: 'platform' },
   })
 
   await user.click(getGroupFilterTrigger())
@@ -139,7 +141,7 @@ it('searches only the selected user group and lists all users again after the fi
 
   await waitFor(() =>
     expect(get).toHaveBeenLastCalledWith('/api/user/', {
-      params: { p: 1, page_size: 20 },
+      params: { p: 1, page_size: 20, scope: 'platform' },
     })
   )
   expect(router.state.location.search).not.toHaveProperty('group')

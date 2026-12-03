@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -24,7 +25,16 @@ func GetVerificationMethods(c *gin.Context) {
 		writeAccountStatusError(c, http.StatusUnauthorized, "The current sign-in method does not support security verification")
 		return
 	}
-	requirements, err := service.GetVerificationRequirements(identity, c.Query("scope"))
+	tenantID := 0
+	if value, explicit := c.GetQuery("tenant_id"); explicit {
+		var err error
+		tenantID, err = strconv.Atoi(value)
+		if err != nil || tenantID <= 0 {
+			writeSecurityOperationError(c, service.ErrVerificationContextInvalid)
+			return
+		}
+	}
+	requirements, err := service.GetVerificationRequirements(identity, c.Query("scope"), tenantID)
 	if err != nil {
 		writeSecurityOperationError(c, err)
 		return
@@ -170,6 +180,10 @@ func UniversalVerify(c *gin.Context) {
 		writeSecurityOperationError(c, err)
 		return
 	}
-	recordUserSecurityAudit(c, identity.UserID, "user.security_verify", map[string]any{"method": proof.Method, "scope": proof.Scope})
+	audit := map[string]any{"method": proof.Method, "scope": proof.Scope}
+	if proof.TenantID > 0 {
+		audit["tenant_id"] = proof.TenantID
+	}
+	recordUserSecurityAudit(c, identity.UserID, "user.security_verify", audit)
 	common.ApiSuccess(c, proof)
 }

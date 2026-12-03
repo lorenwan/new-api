@@ -97,7 +97,7 @@ import {
   transformFormDataToPayload,
   transformUserToFormDefaults,
 } from '../lib'
-import type { User } from '../types'
+import type { User, UserFormData } from '../types'
 import { UserQuotaDialog } from './user-quota-dialog'
 import { useUsers } from './users-provider'
 
@@ -114,7 +114,8 @@ export function UsersMutateDrawer({
 }: UsersMutateDrawerProps) {
   const { t } = useTranslation()
   const isUpdate = !!currentRow
-  const { triggerRefresh, requestVerification } = useUsers()
+  const { triggerRefresh, requestVerification, scope } = useUsers()
+  const tenantMode = 'tenant' in scope
   const currentUser = useAuthStore((s) => s.auth.user)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [quotaDialogOpen, setQuotaDialogOpen] = useState(false)
@@ -124,8 +125,8 @@ export function UsersMutateDrawer({
 
   // Fetch groups
   const { data: groupsData } = useQuery({
-    queryKey: ['groups'],
-    queryFn: async () => requireServerSuccess(await getGroups()),
+    queryKey: ['groups', scope],
+    queryFn: async () => requireServerSuccess(await getGroups(tenantMode ? scope : undefined)),
     staleTime: 5 * 60 * 1000,
   })
 
@@ -147,7 +148,7 @@ export function UsersMutateDrawer({
   useEffect(() => {
     if (open && isUpdate && currentRow) {
       // For update, fetch fresh data
-      getUser(currentRow.id)
+      getUser(currentRow.id, scope)
         .then((result) => {
           if (result.success && result.data) {
             loadedPermissions.current = result.data.admin_permissions
@@ -161,7 +162,7 @@ export function UsersMutateDrawer({
       // For create, reset to defaults
       form.reset(USER_FORM_DEFAULT_VALUES)
     }
-  }, [open, isUpdate, currentRow, form, t])
+  }, [open, isUpdate, currentRow, form, t, scope])
 
   const { meta: currencyMeta } = getCurrencyDisplay()
   const currencyLabel = getCurrencyLabel()
@@ -169,7 +170,7 @@ export function UsersMutateDrawer({
 
   const currentQuotaRaw = form.watch('quota_dollars') || 0
   const selectedRole = form.watch('role')
-  const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN
+  const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN && (!tenantMode || isUpdate)
   const targetIsAdmin = (selectedRole ?? currentRow?.role ?? 0) >= ROLE.ADMIN
 
   const onSubmit = async (data: UserFormValues) => {
@@ -185,11 +186,15 @@ export function UsersMutateDrawer({
 
     setIsSubmitting(true)
     try {
-      const payload = transformFormDataToPayload(
+      const formPayload = transformFormDataToPayload(
         data,
         currentRow?.id,
         permissionCatalog
       )
+      const payload = tenantMode && isUpdate
+        ? { id: currentRow.id, group: data.group, admin_permissions: formPayload.admin_permissions }
+        : { ...formPayload, ...(tenantMode ? { group: data.group } : {}) }
+      if (tenantMode && !isUpdate) delete payload.admin_permissions
       if (
         isUpdate &&
         payload.admin_permissions &&
@@ -203,14 +208,15 @@ export function UsersMutateDrawer({
       ) {
         delete payload.admin_permissions
       }
+      if (tenantMode && (!currentUser?.tenant_id || currentUser.tenant_slug !== scope.tenant)) return
       // Resetting a password, rewriting admin permissions, or creating an
       // administrator changes who can sign in or what they may do.
       let proofToken: string | undefined
       if (isUpdate && currentRow) {
-        if (payload.password || payload.admin_permissions) {
+        if ((!tenantMode && 'password' in payload && payload.password) || payload.admin_permissions) {
           const proof = await requestVerification({
             scope: 'admin.user.update',
-            context: { user_id: currentRow.id },
+            context: { user_id: currentRow.id, ...(tenantMode ? { tenant_id: currentUser?.tenant_id } : {}) },
             title: t('Verify to update user credentials'),
             description: t(
               'Confirm your identity before changing the account {{username}}.',
@@ -220,10 +226,10 @@ export function UsersMutateDrawer({
           if (!proof) return
           proofToken = proof.proof_token
         }
-      } else if ((payload.role ?? 0) >= ROLE.ADMIN) {
+      } else if ((formPayload.role ?? 0) >= ROLE.ADMIN) {
         const proof = await requestVerification({
           scope: 'admin.user.create',
-          context: { role: payload.role ?? ROLE.ADMIN },
+          context: { role: formPayload.role ?? ROLE.ADMIN, ...(tenantMode ? { tenant_id: currentUser?.tenant_id } : {}) },
           title: t('Verify to create administrator'),
           description: t(
             'Confirm your identity before creating an administrator account.'
@@ -235,9 +241,10 @@ export function UsersMutateDrawer({
       const result = isUpdate
         ? await updateUser(
             payload as typeof payload & { id: number },
-            proofToken
+            proofToken,
+            scope
           )
-        : await createUser(payload, proofToken)
+        : await createUser(payload as UserFormData, proofToken, scope)
 
       if (result.success) {
         toast.success(
@@ -263,7 +270,7 @@ export function UsersMutateDrawer({
   const refreshUserData = async () => {
     if (!currentRow) return
     try {
-      const result = requireServerSuccess(await getUser(currentRow.id))
+      const result = requireServerSuccess(await getUser(currentRow.id, scope))
       if (result.success && result.data) {
         loadedPermissions.current = result.data.admin_permissions
         form.reset(transformUserToFormDefaults(result.data))
@@ -369,6 +376,7 @@ export function UsersMutateDrawer({
                   />
                 )}
 
+                {(!tenantMode || !isUpdate) && (<>
                 <FormField
                   control={form.control}
                   name='display_name'
@@ -422,12 +430,13 @@ export function UsersMutateDrawer({
                     </FormItem>
                   )}
                 />
+                </>)}
               </SideDrawerSection>
 
               {/* Group & Quota Settings (Update only) */}
-              {isUpdate && (
+              {(isUpdate || tenantMode) && (
                 <SideDrawerSection>
-                  <h3 className='text-sm font-medium'>{t('Group & Quota')}</h3>
+                  <h3 className='text-sm font-medium'>{t(tenantMode ? 'Group' : 'Group & Quota')}</h3>
 
                   <FormField
                     control={form.control}
@@ -452,6 +461,7 @@ export function UsersMutateDrawer({
                     )}
                   />
 
+                  {!tenantMode && (<>
                   <FormField
                     control={form.control}
                     name='quota_dollars'
@@ -510,6 +520,7 @@ export function UsersMutateDrawer({
                       </FormItem>
                     )}
                   />
+                  </>)}
                 </SideDrawerSection>
               )}
 
@@ -564,7 +575,7 @@ export function UsersMutateDrawer({
                 )}
 
               {/* Binding Information (Read-only) */}
-              {isUpdate && (
+              {isUpdate && !tenantMode && (
                 <SideDrawerSection>
                   <h3 className='text-sm font-medium'>
                     {t('Binding Information')}
@@ -607,7 +618,7 @@ export function UsersMutateDrawer({
       </Sheet>
 
       {/* Adjust Quota Dialog */}
-      {currentRow && (
+      {currentRow && !tenantMode && (
         <UserQuotaDialog
           open={quotaDialogOpen}
           onOpenChange={setQuotaDialogOpen}

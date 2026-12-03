@@ -336,6 +336,10 @@ func Register(c *gin.Context) {
 }
 
 func GetAllUsers(c *gin.Context) {
+	if value, ok := c.Get("tenant_scope"); ok {
+		listTenantUsers(c, value.(middleware.TenantScope), false)
+		return
+	}
 	pageInfo := common.GetPageQuery(c)
 	sortOptions := model.NewUserSortOptions(c.Query("sort_by"), c.Query("sort_order"))
 	users, total, err := model.GetAllUsers(pageInfo, sortOptions)
@@ -352,6 +356,10 @@ func GetAllUsers(c *gin.Context) {
 }
 
 func SearchUsers(c *gin.Context) {
+	if value, ok := c.Get("tenant_scope"); ok {
+		listTenantUsers(c, value.(middleware.TenantScope), true)
+		return
+	}
 	keyword := c.Query("keyword")
 	group := c.Query("group")
 	var role *int
@@ -388,6 +396,10 @@ func GetUser(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		common.ApiError(c, err)
+		return
+	}
+	if value, ok := c.Get("tenant_scope"); ok {
+		getTenantUser(c, value.(middleware.TenantScope), id)
 		return
 	}
 	user, err := model.GetUserById(id, false)
@@ -476,6 +488,7 @@ func GetSelf(c *gin.Context) {
 	if value, ok := c.Get("tenant_scope"); ok {
 		scope := value.(middleware.TenantScope)
 		responseData["tenant_slug"] = scope.Tenant.Slug
+		responseData["tenant_id"] = scope.Tenant.ID
 		responseData["role"] = scope.Role
 		responseData["group"] = scope.Group
 		userRole = scope.Role
@@ -500,8 +513,8 @@ func GetSelf(c *gin.Context) {
 	// row role, but use it for capabilities so GetSelf and login/refresh remain
 	// consistent with the authorization decision made for this request.
 	permissions := calculateUserPermissions(userRole)
-	if value, ok := c.Get("tenant_scope"); ok && value.(middleware.TenantScope).Tenant.Slug != "default" {
-		permissions["admin_permissions"] = authz.Capabilities(0, userRole)
+	if value, ok := c.Get("tenant_scope"); ok {
+		permissions["admin_permissions"] = authz.TenantCapabilities(value.(middleware.TenantScope).Tenant.ID, id, userRole)
 	} else {
 		permissions["admin_permissions"] = authz.Capabilities(id, userRole)
 	}
@@ -678,6 +691,10 @@ func GetUserModels(c *gin.Context) {
 }
 
 func UpdateUser(c *gin.Context) {
+	if value, ok := c.Get("tenant_scope"); ok {
+		updateTenantUser(c, value.(middleware.TenantScope))
+		return
+	}
 	var updatedUser model.User
 	err := common.DecodeJson(c.Request.Body, &updatedUser)
 	if err != nil || updatedUser.Id == 0 {
@@ -960,6 +977,10 @@ func DeleteUser(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if value, ok := c.Get("tenant_scope"); ok {
+		removeTenantUser(c, value.(middleware.TenantScope), id)
+		return
+	}
 	originUser, err := model.GetUserById(id, false)
 	if err != nil {
 		common.ApiError(c, err)
@@ -1026,6 +1047,10 @@ func DeleteSelf(c *gin.Context) {
 }
 
 func CreateUser(c *gin.Context) {
+	if value, ok := c.Get("tenant_scope"); ok {
+		createTenantUser(c, value.(middleware.TenantScope))
+		return
+	}
 	var user model.User
 	err := common.DecodeJson(c.Request.Body, &user)
 	user.Username = strings.TrimSpace(user.Username)
@@ -1122,9 +1147,12 @@ type ManageRequest struct {
 func ManageUser(c *gin.Context) {
 	var req ManageRequest
 	err := common.DecodeJson(c.Request.Body, &req)
-
 	if err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if value, ok := c.Get("tenant_scope"); ok {
+		manageTenantUser(c, value.(middleware.TenantScope), req)
 		return
 	}
 	if req.Action == "add_quota" {

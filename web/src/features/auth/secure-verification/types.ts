@@ -57,18 +57,25 @@ export type VerificationOperation =
       context: { provider: string; email?: string; code?: string }
     }
   | { scope: 'account.binding.unbind'; context: { provider_id: number } }
-  | { scope: 'admin.user.create'; context: { role: number } }
+  | {
+      scope: 'admin.user.create'
+      context: { role: number; tenant_id?: number }
+    }
   | {
       scope:
         | 'admin.user.update'
         | 'admin.user.delete'
         | 'admin.user.passkey.reset'
         | 'admin.user.2fa.disable'
-      context: { user_id: number }
+      context: { user_id: number; tenant_id?: number }
     }
   | {
       scope: 'admin.user.manage'
-      context: { user_id: number; action: AdminUserManageAction }
+      context: {
+        user_id: number
+        action: AdminUserManageAction
+        tenant_id?: number
+      }
     }
   | {
       scope: 'admin.user.binding.clear'

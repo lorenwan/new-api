@@ -168,7 +168,10 @@ export function useSecureVerification() {
             )
           : await checkVerificationMethods(
               current.request.scope,
-              current.controller.signal
+              current.controller.signal,
+              current.request.context && 'tenant_id' in current.request.context
+                ? current.request.context.tenant_id
+                : undefined
             )
       if (pending.current !== current) return
       const initialPassword = current.initialPassword

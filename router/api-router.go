@@ -30,6 +30,7 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/user/:id/tenants", middleware.RootAuth(), controller.ListUserTenants)
 		apiRouter.PATCH("/tenants/:id", middleware.RootAuth(), controller.UpdateTenant)
 		apiRouter.PUT("/tenants/:id/users/:user_id", middleware.RootAuth(), controller.AssignTenantUser)
+		apiRouter.DELETE("/tenants/:id/users/:user_id", middleware.RootAuth(), controller.RemoveTenantUser)
 		apiRouter.GET("/setup", controller.GetSetup)
 		apiRouter.POST("/setup", anonymousRequestBodyLimit, controller.PostSetup)
 		apiRouter.GET("/status", controller.GetStatus)

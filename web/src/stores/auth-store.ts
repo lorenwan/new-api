@@ -36,6 +36,7 @@ export interface AuthUser {
   role: number
   platform_root?: boolean
   tenant_slug?: string
+  tenant_id?: number
   status?: number
   group?: string
   quota?: number
@@ -123,6 +124,7 @@ export const useAuthStore = create<AuthState>()((set) => ({
               ? {
                   ...bundle.user,
                   tenant_slug: state.auth.user.tenant_slug,
+                  tenant_id: state.auth.user.tenant_id,
                   role: state.auth.user.role,
                   group: state.auth.user.group,
                   quota: state.auth.user.quota,

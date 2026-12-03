@@ -65,7 +65,7 @@ function isDisabledUserRow(user: User) {
 export function UsersTable() {
   const { t } = useTranslation()
   const columns = useUsersColumns()
-  const { refreshTrigger } = useUsers()
+  const { refreshTrigger, scope } = useUsers()
   const isMobile = useMediaQuery('(max-width: 640px)')
   const [sorting, setSorting] = useState<SortingState>([])
 
@@ -102,8 +102,11 @@ export function UsersTable() {
       | undefined) ?? []
 
   const { data: groupsData } = useQuery({
-    queryKey: ['groups'],
-    queryFn: async () => requireServerSuccess(await getGroups()),
+    queryKey: ['groups', scope],
+    // Platform view keeps the legacy unscoped group source; tenant views read
+    // the selected tenant's groups.
+    queryFn: async () =>
+      requireServerSuccess(await getGroups('tenant' in scope ? scope : undefined)),
     staleTime: 5 * 60 * 1000,
   })
 
@@ -133,6 +136,7 @@ export function UsersTable() {
   const { data, isLoading, isFetching } = useQuery({
     queryKey: [
       'users',
+      scope,
       pagination.pageIndex + 1,
       pagination.pageSize,
       globalFilter,
@@ -156,14 +160,17 @@ export function UsersTable() {
 
       const result =
         hasFilter || hasColumnFilter
-          ? await searchUsers({
-              ...params,
-              keyword: globalFilter,
-              status: statusFilter[0] ?? '',
-              role: roleFilter[0] ?? '',
-              group: groupFilter[0] ?? '',
-            })
-          : await getUsers(params)
+          ? await searchUsers(
+              {
+                ...params,
+                keyword: globalFilter,
+                status: statusFilter[0] ?? '',
+                role: roleFilter[0] ?? '',
+                group: groupFilter[0] ?? '',
+              },
+              scope
+            )
+          : await getUsers(params, scope)
 
       if (!result.success) {
         throw createServerError(
@@ -177,7 +184,6 @@ export function UsersTable() {
         total: result.data?.total || 0,
       }
     },
-    placeholderData: (previousData) => previousData,
   })
 
   const users = data?.items || []

@@ -13,7 +13,8 @@ import (
 
 type Token struct {
 	Id                 int            `json:"id"`
-	UserId             int            `json:"user_id" gorm:"index"`
+	TenantID           int            `json:"tenant_id,omitempty" gorm:"index:idx_token_tenant_user,priority:1"`
+	UserId             int            `json:"user_id" gorm:"index;index:idx_token_tenant_user,priority:2"`
 	Key                string         `json:"key" gorm:"type:varchar(128);uniqueIndex"`
 	Status             int            `json:"status" gorm:"default:1"`
 	Name               string         `json:"name" gorm:"index" `
@@ -302,6 +303,22 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 		}
 	}
 	return token, nil
+}
+
+// InsertForTenant checks the same membership row the removal transaction locks.
+func (token *Token) InsertForTenant(tenantID int) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var membership TenantMembership
+		err := lockForUpdate(tx).Where("tenant_id = ? AND user_id = ?", tenantID, token.UserId).First(&membership).Error
+		if err != nil {
+			return err
+		}
+		if membership.Status != common.UserStatusEnabled {
+			return common.NewMessage("Tenant access denied")
+		}
+		token.TenantID = tenantID
+		return tx.Create(token).Error
+	})
 }
 
 func (token *Token) Insert() error {

@@ -53,6 +53,7 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 	common.RedisEnabled = false
 	common.SessionSecret = "manage-user-test-secret"
 	common.SetDatabaseTypes(databaseTypes[dialect], databaseTypes[dialect])
+	model.InitColumnVars()
 
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = previousDB, previousLogDB
@@ -467,6 +468,10 @@ func TestManageUserQuotaTargetsAndWalletBounds(t *testing.T) {
 
 func TestManageUserQuotaMiddlewareKeepsOneOperationPerRequest(t *testing.T) {
 	db := setupManageUserTestDB(t)
+	// The middleware binds user-management routes to the default tenant, which
+	// every real installation creates at startup.
+	require.NoError(t, db.AutoMigrate(&model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}))
+	require.NoError(t, db.Create(&model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}).Error)
 	pat := "quota-middleware-test-token"
 	operator := model.User{Id: 9999, Username: "root-operator", Role: common.RoleRootUser, Status: common.UserStatusEnabled, AuthVersion: 1, AccessToken: &pat, Quota: 1000}
 	require.NoError(t, db.Create(&operator).Error)
@@ -723,4 +728,308 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 			assert.Equal(t, tc.want, user.GetSetting())
 		})
 	}
+}
+
+func TestTenantUserListAndDetailAreScoped(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}))
+	require.NoError(t, authz.Init(db))
+	users := []model.User{{Username: "tenant-a", Password: "password", AffCode: "a", Role: common.RoleCommonUser}, {Username: "tenant-b", Password: "password", AffCode: "b", Role: common.RoleCommonUser}}
+	require.NoError(t, db.Create(&users).Error)
+	require.NoError(t, db.Create(&[]model.TenantMembership{{TenantID: 1, UserID: users[0].Id, Role: common.RoleAdminUser, Group: "alpha", Status: common.UserStatusEnabled}, {TenantID: 2, UserID: users[1].Id, Role: common.RoleCommonUser, Group: "beta", Status: common.UserStatusEnabled}}).Error)
+	require.NoError(t, db.Create(&model.TenantUserAccount{TenantID: 1, UserID: users[0].Id, Quota: 123}).Error)
+	call := func(path string, handler gin.HandlerFunc, id string) map[string]any {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodGet, path, nil)
+		c.Set("id", 99)
+		c.Set("role", common.RoleRootUser)
+		c.Set("tenant_scope", middleware.TenantScope{Tenant: model.Tenant{ID: 1}, Role: common.RoleRootUser})
+		if id != "" {
+			c.Params = gin.Params{{Key: "id", Value: id}}
+		}
+		handler(c)
+		var response map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		return response
+	}
+	response := call("/api/user/", GetAllUsers, "")
+	require.Equal(t, true, response["success"])
+	data := response["data"].(map[string]any)
+	assert.EqualValues(t, 1, data["total"])
+	item := data["items"].([]any)[0].(map[string]any)
+	assert.Equal(t, "tenant-a", item["username"])
+	assert.EqualValues(t, common.RoleAdminUser, item["role"])
+	assert.Equal(t, "alpha", item["group"])
+	assert.EqualValues(t, 123, item["quota"])
+	response = call("/api/user/search?keyword=tenant-b", SearchUsers, "")
+	assert.EqualValues(t, 0, response["data"].(map[string]any)["total"])
+	response = call("/api/user/"+strconv.Itoa(users[1].Id), GetUser, strconv.Itoa(users[1].Id))
+	assert.Equal(t, false, response["success"])
+}
+
+func TestTenantUserRoutesAuthorizeMembershipOnEveryRequest(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}))
+	require.NoError(t, authz.Init(db))
+	operator := model.User{Username: "operator", Password: "password", AffCode: "operator", Role: common.RoleCommonUser, Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&operator).Error)
+	tenants := []model.Tenant{{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}, {Slug: "other", Name: "Other", Status: common.UserStatusEnabled}}
+	require.NoError(t, db.Create(&tenants).Error)
+	require.NoError(t, db.Create(&[]model.TenantMembership{{TenantID: tenants[0].ID, UserID: operator.Id, Role: common.RoleAdminUser, Group: "default", Status: common.UserStatusEnabled}, {TenantID: tenants[1].ID, UserID: operator.Id, Role: common.RoleCommonUser, Group: "default", Status: common.UserStatusEnabled}}).Error)
+	_, credential := createAccessTokenTestSession(t, operator.Id, "tenant-user-test")
+	router := gin.New()
+	router.Use(middleware.RejectUnmigratedTenantRoutes())
+	router.GET("/api/user/", middleware.AdminAuth(), GetAllUsers)
+	assert.Equal(t, http.StatusOK, accessTokenRequest(router, http.MethodGet, "/api/user/?tenant=default", credential, "", "").Code)
+	assert.Equal(t, http.StatusForbidden, accessTokenRequest(router, http.MethodGet, "/api/user/?tenant=other", credential, "", "").Code)
+	require.NoError(t, db.Model(&model.TenantMembership{}).Where("tenant_id = ? AND user_id = ?", tenants[0].ID, operator.Id).Update("role", common.RoleCommonUser).Error)
+	assert.Equal(t, http.StatusForbidden, accessTokenRequest(router, http.MethodGet, "/api/user/?tenant=default", credential, "", "").Code)
+}
+
+func TestTenantUserEditChangesOnlyMembership(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}))
+	require.NoError(t, authz.Init(db))
+	user := model.User{Username: "member", Password: "password", AffCode: "member", Role: common.RoleCommonUser, Group: "global"}
+	require.NoError(t, db.Create(&user).Error)
+	require.NoError(t, db.Create(&[]model.TenantMembership{{TenantID: 1, UserID: user.Id, Role: common.RoleCommonUser, Group: "first", Status: common.UserStatusEnabled}, {TenantID: 2, UserID: user.Id, Role: common.RoleCommonUser, Group: "second", Status: common.UserStatusEnabled}}).Error)
+	request := func(body string) map[string]any {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPut, "/api/user/", strings.NewReader(body))
+		c.Set("id", 99)
+		c.Set("platform_role", common.RoleRootUser)
+		c.Set("role", common.RoleAdminUser)
+		c.Set("tenant_scope", middleware.TenantScope{Tenant: model.Tenant{ID: 1}, Role: common.RoleAdminUser})
+		UpdateUser(c)
+		var response map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		return response
+	}
+	assert.Equal(t, true, request(fmt.Sprintf(`{"id":%d,"group":"changed"}`, user.Id))["success"])
+	var memberships []model.TenantMembership
+	require.NoError(t, db.Where("user_id = ?", user.Id).Order("tenant_id").Find(&memberships).Error)
+	assert.Equal(t, "changed", memberships[0].Group)
+	assert.Equal(t, "second", memberships[1].Group)
+	var stored model.User
+	require.NoError(t, db.First(&stored, user.Id).Error)
+	assert.Equal(t, "global", stored.Group)
+	assert.Equal(t, false, request(fmt.Sprintf(`{"id":%d,"group":"changed","password":"new-password"}`, user.Id))["success"])
+}
+
+func TestTenantCreateUserJoinsOnlySelectedTenant(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}))
+	require.NoError(t, authz.Init(db))
+	tenants := []model.Tenant{{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}, {Slug: "other", Name: "Other", Status: common.UserStatusEnabled}}
+	require.NoError(t, db.Create(&tenants).Error)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/user/", strings.NewReader(`{"username":"new-member","password":"member-password","role":1,"group":"other-group"}`))
+	c.Set("id", 99)
+	c.Set("platform_role", common.RoleRootUser)
+	c.Set("role", common.RoleAdminUser)
+	c.Set("tenant_scope", middleware.TenantScope{Tenant: tenants[1], Role: common.RoleAdminUser})
+	CreateUser(c)
+	var response map[string]any
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.Equal(t, true, response["success"], response)
+	var user model.User
+	require.NoError(t, db.Where("username = ?", "new-member").First(&user).Error)
+	assert.Equal(t, common.RoleCommonUser, user.Role)
+	var memberships []model.TenantMembership
+	require.NoError(t, db.Where("user_id = ?", user.Id).Find(&memberships).Error)
+	require.Len(t, memberships, 1)
+	assert.Equal(t, tenants[1].ID, memberships[0].TenantID)
+	assert.Equal(t, "other-group", memberships[0].Group)
+	var accounts []model.TenantUserAccount
+	require.NoError(t, db.Where("user_id = ?", user.Id).Find(&accounts).Error)
+	require.Len(t, accounts, 1)
+	assert.Equal(t, tenants[1].ID, accounts[0].TenantID)
+}
+
+func TestTenantManageUserProofAndStateAreTenantScoped(t *testing.T) {
+	_, identity, user := setupAdminUserTest(t)
+	db := model.DB
+	require.NoError(t, db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, authz.Init(db))
+	tenants := []model.Tenant{{Slug: "a", Name: "A", Status: common.UserStatusEnabled}, {Slug: "b", Name: "B", Status: common.UserStatusEnabled}}
+	require.NoError(t, db.Create(&tenants).Error)
+	for _, tenant := range tenants {
+		require.NoError(t, db.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: user.Id, Role: common.RoleCommonUser, Group: tenant.Slug, Status: common.UserStatusEnabled}).Error)
+	}
+	operation := service.VerificationOperation{Scope: service.VerificationScopeAdminUserManage, Context: []byte(fmt.Sprintf(`{"user_id":%d,"action":"disable","tenant_id":%d}`, user.Id, tenants[0].ID))}
+	proof := issueSecurityEnrollmentProof(t, identity, operation, service.VerificationMethodPassword)
+	call := func(tenant model.Tenant, proof string) map[string]any {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/user/manage", strings.NewReader(fmt.Sprintf(`{"id":%d,"action":"disable"}`, user.Id)))
+		c.Request.Header.Set("X-Security-Proof", proof)
+		c.Set("id", identity.UserID)
+		c.Set("platform_role", common.RoleRootUser)
+		c.Set("role", common.RoleRootUser)
+		c.Set("session_id", identity.SessionID)
+		c.Set("auth_version", identity.UserAuthVersion)
+		c.Set("session_version", identity.SessionVersion)
+		c.Set("tenant_scope", middleware.TenantScope{Tenant: tenant, Role: common.RoleRootUser})
+		ManageUser(c)
+		var response map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		return response
+	}
+	assert.NotEqual(t, true, call(tenants[1], proof)["success"])
+	assert.Equal(t, true, call(tenants[0], proof)["success"])
+	var a, b model.TenantMembership
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[0].ID, user.Id).First(&a).Error)
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[1].ID, user.Id).First(&b).Error)
+	assert.Equal(t, common.UserStatusDisabled, a.Status)
+	assert.Equal(t, common.UserStatusEnabled, b.Status)
+	var stored model.User
+	require.NoError(t, db.First(&stored, user.Id).Error)
+	assert.Equal(t, common.UserStatusEnabled, stored.Status)
+	// Proxy management keeps the real operator, target and action in the audit.
+	var audit model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ?", "user.manage").Last(&audit).Error)
+	assert.Equal(t, identity.UserID, audit.UserId, "the audit belongs to the acting operator")
+	assert.Equal(t, "user.manage", audit.Action)
+	params, err := common.Marshal(audit.Other.Op.Params)
+	require.NoError(t, err)
+	assert.Contains(t, string(params), fmt.Sprintf(`"tenant_id":%d`, tenants[0].ID))
+	assert.Contains(t, string(params), fmt.Sprintf(`"target_user_id":%d`, user.Id))
+	auditJSON, err := common.Marshal(audit)
+	require.NoError(t, err)
+	assert.NotContains(t, string(auditJSON), proof)
+}
+
+func TestLegacyTenantRoutesClampRoleAndRejectTenantGlobalSecurity(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}))
+	user := model.User{Username: "former-admin", Password: "password", AffCode: "former-admin", Role: common.RoleAdminUser, Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&user).Error)
+	tenant := model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&tenant).Error)
+	require.NoError(t, db.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: user.Id, Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default"}).Error)
+	_, credential := createAccessTokenTestSession(t, user.Id, "former-admin-session")
+	router := gin.New()
+	router.Use(middleware.RejectUnmigratedTenantRoutes())
+	router.GET("/api/channel/", middleware.AdminAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.DELETE("/api/user/:id/reset_passkey", middleware.AdminAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	assert.Equal(t, http.StatusForbidden, accessTokenRequest(router, http.MethodGet, "/api/channel/", credential, "", "").Code)
+	assert.Equal(t, http.StatusForbidden, accessTokenRequest(router, http.MethodGet, "/api/channel/?scope=platform", credential, "", "").Code)
+	assert.Equal(t, http.StatusForbidden, accessTokenRequest(router, http.MethodDelete, "/api/user/7/reset_passkey?tenant=default", credential, "", "").Code)
+	assert.Equal(t, http.StatusForbidden, accessTokenRequest(router, http.MethodDelete, "/api/user/7/reset_passkey?scope=platform", credential, "", "").Code)
+}
+
+func TestDefaultTenantUserListKeepsLegacyWalletUntilMigration(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}))
+	user := model.User{Username: "legacy-wallet", Password: "password", AffCode: "legacy-wallet", Role: common.RoleCommonUser, Quota: 777}
+	require.NoError(t, db.Create(&user).Error)
+	require.NoError(t, db.Create(&model.TenantMembership{TenantID: 1, UserID: user.Id, Role: common.RoleCommonUser, Group: "default", Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, db.Create(&model.TenantUserAccount{TenantID: 1, UserID: user.Id, Quota: 12}).Error)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/user/", nil)
+	c.Set("tenant_scope", middleware.TenantScope{Tenant: model.Tenant{ID: 1, Slug: "default"}, Role: common.RoleRootUser})
+	GetAllUsers(c)
+	var response map[string]any
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	item := response["data"].(map[string]any)["items"].([]any)[0].(map[string]any)
+	assert.EqualValues(t, 777, item["quota"])
+}
+
+func TestTenantDeleteRevokesOnlySelectedTenantKeys(t *testing.T) {
+	_, identity, user := setupAdminUserTest(t)
+	db := model.DB
+	require.NoError(t, db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}, &model.Token{}))
+	require.NoError(t, authz.Init(db))
+	tenants := []model.Tenant{{Slug: "a", Name: "A", Status: common.UserStatusEnabled}, {Slug: "b", Name: "B", Status: common.UserStatusEnabled}}
+	require.NoError(t, db.Create(&tenants).Error)
+	for _, tenant := range tenants {
+		require.NoError(t, db.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: user.Id, Role: common.RoleCommonUser, Group: tenant.Slug, Status: common.UserStatusEnabled}).Error)
+	}
+	require.NoError(t, db.Create(&[]model.Token{{TenantID: tenants[0].ID, UserId: user.Id, Key: "tenant-a-key"}, {TenantID: tenants[1].ID, UserId: user.Id, Key: "tenant-b-key"}}).Error)
+	operation := service.VerificationOperation{Scope: service.VerificationScopeAdminUserDelete, Context: []byte(fmt.Sprintf(`{"user_id":%d,"tenant_id":%d}`, user.Id, tenants[0].ID))}
+	proof := issueSecurityEnrollmentProof(t, identity, operation, service.VerificationMethodPassword)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodDelete, "/api/user/"+strconv.Itoa(user.Id), nil)
+	c.Request.Header.Set("X-Security-Proof", proof)
+	c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(user.Id)}}
+	c.Set("id", identity.UserID)
+	c.Set("role", common.RoleRootUser)
+	c.Set("platform_role", common.RoleRootUser)
+	c.Set("session_id", identity.SessionID)
+	c.Set("auth_version", identity.UserAuthVersion)
+	c.Set("session_version", identity.SessionVersion)
+	c.Set("tenant_scope", middleware.TenantScope{Tenant: tenants[0], Role: common.RoleRootUser})
+	DeleteUser(c)
+	var response map[string]any
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.Equal(t, true, response["success"], response)
+	var a, b model.TenantMembership
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[0].ID, user.Id).First(&a).Error)
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[1].ID, user.Id).First(&b).Error)
+	assert.Equal(t, model.TenantMembershipRemoved, a.Status)
+	assert.Equal(t, common.UserStatusEnabled, b.Status)
+	var keys []model.Token
+	require.NoError(t, db.Where("user_id = ?", user.Id).Find(&keys).Error)
+	require.Len(t, keys, 1)
+	assert.Equal(t, "tenant-b-key", keys[0].Key)
+	var stored model.User
+	assert.NoError(t, db.First(&stored, user.Id).Error)
+}
+
+func TestRejoinTenantAppliesNewlyAssignedRoleGroupAndKeepsAccount(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}, &model.Token{}))
+	user := model.User{Username: "rejoin-member", Password: "password", AffCode: "rejoin", Role: common.RoleCommonUser}
+	require.NoError(t, db.Create(&user).Error)
+	tenants := []model.Tenant{{Slug: "rejoin-a", Name: "A", Status: common.UserStatusEnabled}, {Slug: "rejoin-b", Name: "B", Status: common.UserStatusEnabled}}
+	require.NoError(t, db.Create(&tenants).Error)
+	for _, tenant := range tenants {
+		require.NoError(t, db.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: user.Id, Role: common.RoleCommonUser, Group: "seed-group", Status: common.UserStatusEnabled}).Error)
+	}
+	require.NoError(t, db.Create(&model.TenantUserAccount{TenantID: tenants[0].ID, UserID: user.Id, Quota: 88}).Error)
+
+	assign := func(tenant model.Tenant, body string) map[string]any {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/tenants/%d/users/%d", tenant.ID, user.Id), strings.NewReader(body))
+		c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(tenant.ID)}, {Key: "user_id", Value: strconv.Itoa(user.Id)}}
+		AssignTenantUser(c)
+		var response map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		return response
+	}
+
+	// 移出 only detaches the target membership.
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return model.RemoveTenantMemberWithTx(tx, tenants[0].ID, user.Id)
+	}))
+	var removed model.TenantMembership
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[0].ID, user.Id).First(&removed).Error)
+	assert.Equal(t, model.TenantMembershipRemoved, removed.Status)
+
+	// 重新加入 takes the newly assigned role and group and reuses the historical account.
+	require.Equal(t, true, assign(tenants[0], fmt.Sprintf(`{"role":%d,"group":"new-group","status":%d}`, common.RoleAdminUser, common.UserStatusEnabled))["success"])
+	var rejoined model.TenantMembership
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[0].ID, user.Id).First(&rejoined).Error)
+	assert.Equal(t, common.RoleAdminUser, rejoined.Role)
+	assert.Equal(t, "new-group", rejoined.Group)
+	assert.Equal(t, common.UserStatusEnabled, rejoined.Status)
+	var account model.TenantUserAccount
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[0].ID, user.Id).First(&account).Error)
+	assert.Equal(t, 88, account.Quota)
+	var untouched model.TenantMembership
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[1].ID, user.Id).First(&untouched).Error)
+	assert.Equal(t, "seed-group", untouched.Group)
+
+	// Disabling through the assignment changes only the target tenant's state.
+	require.Equal(t, true, assign(tenants[0], fmt.Sprintf(`{"role":%d,"group":"new-group","status":%d}`, common.RoleAdminUser, common.UserStatusDisabled))["success"])
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[0].ID, user.Id).First(&rejoined).Error)
+	assert.Equal(t, common.UserStatusDisabled, rejoined.Status)
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[1].ID, user.Id).First(&untouched).Error)
+	assert.Equal(t, common.UserStatusEnabled, untouched.Status)
 }

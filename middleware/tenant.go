@@ -14,7 +14,7 @@ import (
 func RejectUnmigratedTenantRoutes() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		tenant, hasTenant := c.GetQuery("tenant")
-		if hasTenant && (c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && !isTenantSettingsRoute(c) && c.FullPath() != "/api/notice" && c.FullPath() != "/api/status" && tenant != "default")) {
+		if hasTenant && (isGlobalUserSecurityRoute(c) || c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && c.FullPath() != "/api/notice" && c.FullPath() != "/api/status" && tenant != "default")) {
 			abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
 			return
 		}
@@ -55,6 +55,9 @@ func isGlobalAccountRoute(c *gin.Context) bool {
 
 // Legacy tenant-owned routes bind to the default tenant until migrated.
 func requiresTenantScope(c *gin.Context) bool {
+	if isTenantUserManagementRoute(c) {
+		return true
+	}
 	path := c.FullPath()
 	for _, prefix := range []string{"/api/channel/", "/api/token/", "/api/subscription/", "/api/redemption/", "/api/log/", "/api/data/", "/api/group/", "/api/prefill_group/", "/api/mj/", "/api/task/", "/api/vendors/", "/api/models/", "/api/deployments/", "/pg/"} {
 		if strings.HasPrefix(path, prefix) {
@@ -76,4 +79,30 @@ func isTenantSelfRoute(c *gin.Context) bool {
 // Only the general options endpoint has tenant-aware handlers.
 func isTenantSettingsRoute(c *gin.Context) bool {
 	return c.FullPath() == "/api/option/" && (c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPut)
+}
+
+// Only handlers that enforce object and field ownership may use tenant roles.
+func isTenantUserManagementRoute(c *gin.Context) bool {
+	switch c.FullPath() {
+	case "/api/user/":
+		return c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPost || c.Request.Method == http.MethodPut
+	case "/api/user/search":
+		return c.Request.Method == http.MethodGet
+	case "/api/user/:id":
+		return c.Request.Method == http.MethodGet || c.Request.Method == http.MethodDelete
+	case "/api/user/manage":
+		return c.Request.Method == http.MethodPost
+	default:
+		return false
+	}
+}
+
+// Global identity and account-security operations never accept a tenant selector.
+func isGlobalUserSecurityRoute(c *gin.Context) bool {
+	switch c.FullPath() {
+	case "/api/user/:id/oauth/bindings", "/api/user/:id/oauth/bindings/:provider_id", "/api/user/:id/bindings/:binding_type", "/api/user/:id/reset_passkey", "/api/user/:id/2fa", "/api/user/2fa/stats":
+		return true
+	default:
+		return false
+	}
 }

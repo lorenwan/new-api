@@ -169,6 +169,9 @@ func TestDashboardAuthRejectsRedisRoleTampering(t *testing.T) {
 			legacy := "cache-integrity-legacy"
 			user := createMiddlewarePATUser(t, "cache-integrity", legacy)
 			require.NoError(t, model.DB.Model(user).Update("role", role).Error)
+			// Tenant business authorizes by the membership role, so a role
+			// change must land on the default-tenant membership too.
+			require.NoError(t, model.DB.Model(&model.TenantMembership{}).Where("user_id = ?", user.Id).Update("role", role).Error)
 			bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "cache-integrity-test")
 			require.NoError(t, err)
 			pat, _ := createMiddlewareScopedToken(t, user.Id, 0, "profile:read", "user:read")
@@ -453,6 +456,7 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 	legacy := "middleware-legacy-token"
 	admin := createMiddlewarePATUser(t, "route-rule-admin", legacy)
 	require.NoError(t, model.DB.Model(admin).Update("role", common.RoleAdminUser).Error)
+	require.NoError(t, model.DB.Model(&model.TenantMembership{}).Where("user_id = ?", admin.Id).Update("role", common.RoleAdminUser).Error)
 	profile, _ := createMiddlewareScopedToken(t, admin.Id, 0, "profile:read")
 	channel, _ := createMiddlewareScopedToken(t, admin.Id, time.Now().Unix()+3600, "channel:read")
 	expired, _ := createMiddlewareScopedToken(t, admin.Id, time.Now().Unix()-1, "profile:read")

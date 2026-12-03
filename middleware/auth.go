@@ -64,7 +64,11 @@ func authHelper(c *gin.Context, minRole int) {
 	}
 	slug, explicit := c.GetQuery("tenant")
 	tenantRoute := requiresTenantScope(c) || (explicit && isTenantSettingsRoute(c))
-	if explicit && tenantRoute && slug != "default" && (useAccessToken || (!isTenantSelfRoute(c) && !isTenantSettingsRoute(c))) {
+	if explicit && tenantRoute && slug != "default" && (useAccessToken || (!isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c))) {
+		abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
+		return
+	}
+	if tenantRoute && c.Query("scope") == "platform" && !isTenantUserManagementRoute(c) && !isTenantSelfRoute(c) {
 		abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
 		return
 	}
@@ -84,16 +88,20 @@ func authHelper(c *gin.Context, minRole int) {
 		abortWithWebMessage(c, http.StatusForbidden, "TENANT_ACCESS_DENIED", common.NewMessage("Tenant access denied"))
 		return
 	}
-	role := user.Role
-	if explicit && isTenantSettingsRoute(c) {
-		if useAccessToken {
-			abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
-			return
-		}
-		scope, _ := c.Get("tenant_scope")
-		role = scope.(TenantScope).Role
+	// Dashboard access tokens never manage tenant settings.
+	if explicit && isTenantSettingsRoute(c) && useAccessToken {
+		abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
+		return
 	}
-	if role < minRole {
+	effectiveRole := user.Role
+	if scope, ok := c.Get("tenant_scope"); ok {
+		if isTenantUserManagementRoute(c) || isTenantSettingsRoute(c) {
+			effectiveRole = scope.(TenantScope).Role
+		} else {
+			effectiveRole = min(effectiveRole, scope.(TenantScope).Role)
+		}
+	}
+	if effectiveRole < minRole {
 		abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
 		return
 	}
@@ -109,6 +117,10 @@ func authHelper(c *gin.Context, minRole int) {
 		return
 	}
 	setDashboardAuthContext(c, user, identity, useAccessToken)
+	if tenantRoute {
+		c.Set("platform_role", user.Role)
+		c.Set("role", effectiveRole)
+	}
 	if lookup != nil {
 		setAccessTokenContext(c, lookup)
 	}

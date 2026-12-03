@@ -16,8 +16,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { AxiosRequestConfig } from 'axios'
-
 import type { PermissionCatalog } from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
 import type { CustomOAuthBinding } from '@/lib/oauth'
@@ -36,13 +34,15 @@ import type {
 
 // A step-up proof is single-use, so the request carrying it must never be
 // replayed by the auth-refresh interceptor; it refreshes first instead.
-function securityProofConfig(proofToken?: string): AxiosRequestConfig {
+function securityProofConfig(proofToken?: string) {
   if (!proofToken) return {}
   return {
     headers: { 'X-Security-Proof': proofToken },
     singleUseAuthorization: true,
   }
 }
+
+export type UserScope = { tenant: string } | { scope: 'platform' }
 
 // ============================================================================
 // User Management APIs
@@ -52,7 +52,8 @@ function securityProofConfig(proofToken?: string): AxiosRequestConfig {
  * Get paginated users list
  */
 export async function getUsers(
-  params: GetUsersParams = {}
+  params: GetUsersParams = {},
+  scope?: UserScope
 ): Promise<GetUsersResponse> {
   const { p = 1, page_size = 10, sort_by, sort_order } = params
   const res = await api.get('/api/user/', {
@@ -61,6 +62,7 @@ export async function getUsers(
       page_size,
       sort_by,
       sort_order,
+      ...scope,
     },
   })
   return res.data
@@ -70,7 +72,8 @@ export async function getUsers(
  * Search users by keyword or group
  */
 export async function searchUsers(
-  params: SearchUsersParams
+  params: SearchUsersParams,
+  scope?: UserScope
 ): Promise<GetUsersResponse> {
   const {
     keyword = '',
@@ -91,6 +94,11 @@ export async function searchUsers(
   queryParams.set('page_size', String(page_size))
   if (sort_by) queryParams.set('sort_by', sort_by)
   if (sort_order) queryParams.set('sort_order', sort_order)
+  if (scope) {
+    for (const [key, value] of Object.entries(scope)) {
+      queryParams.set(key, value)
+    }
+  }
   const res = await api.get(`/api/user/search?${queryParams.toString()}`)
   return res.data
 }
@@ -98,8 +106,11 @@ export async function searchUsers(
 /**
  * Get single user by ID
  */
-export async function getUser(id: number): Promise<ApiResponse<User>> {
-  const res = await api.get(`/api/user/${id}`)
+export async function getUser(
+  id: number,
+  scope?: UserScope
+): Promise<ApiResponse<User>> {
+  const res = await api.get(`/api/user/${id}`, { params: scope })
   return res.data
 }
 
@@ -109,13 +120,13 @@ export async function getUser(id: number): Promise<ApiResponse<User>> {
  */
 export async function createUser(
   data: UserFormData,
-  proofToken?: string
+  proofToken?: string,
+  scope?: UserScope
 ): Promise<ApiResponse<User>> {
-  const res = await api.post(
-    '/api/user/',
-    data,
-    securityProofConfig(proofToken)
-  )
+  const res = await api.post('/api/user/', data, {
+    ...securityProofConfig(proofToken),
+    params: scope,
+  })
   return res.data
 }
 
@@ -124,10 +135,14 @@ export async function createUser(
  * matrix requires an `admin.user.update` proof.
  */
 export async function updateUser(
-  data: UserFormData & { id: number },
-  proofToken?: string
+  data: Partial<UserFormData> & { id: number },
+  proofToken?: string,
+  scope?: UserScope
 ): Promise<ApiResponse<Partial<User>>> {
-  const res = await api.put('/api/user/', data, securityProofConfig(proofToken))
+  const res = await api.put('/api/user/', data, {
+    ...securityProofConfig(proofToken),
+    params: scope,
+  })
   return res.data
 }
 
@@ -136,12 +151,13 @@ export async function updateUser(
  */
 export async function deleteUser(
   id: number,
-  proofToken: string
+  proofToken: string,
+  scope?: UserScope
 ): Promise<ApiResponse> {
-  const res = await api.delete(
-    `/api/user/${id}/`,
-    securityProofConfig(proofToken)
-  )
+  const res = await api.delete(`/api/user/${id}/`, {
+    ...securityProofConfig(proofToken),
+    params: scope,
+  })
   return res.data
 }
 
@@ -152,12 +168,13 @@ export async function deleteUser(
 export async function manageUser(
   id: number,
   action: ManageUserAction,
-  proofToken: string
+  proofToken: string,
+  scope?: UserScope
 ): Promise<ApiResponse<Partial<User>>> {
   const res = await api.post(
     '/api/user/manage',
     { id, action },
-    securityProofConfig(proofToken)
+    { ...securityProofConfig(proofToken), params: scope }
   )
   return res.data
 }
@@ -166,9 +183,10 @@ export async function manageUser(
  * Adjust user quota atomically (add/subtract/override)
  */
 export async function adjustUserQuota(
-  payload: ManageUserQuotaPayload
+  payload: ManageUserQuotaPayload,
+  scope?: UserScope
 ): Promise<ApiResponse<Partial<User>>> {
-  const res = await api.post('/api/user/manage', payload)
+  const res = await api.post('/api/user/manage', payload, { params: scope })
   return res.data
 }
 
@@ -177,11 +195,12 @@ export async function adjustUserQuota(
  */
 export async function resetUserPasskey(
   id: number,
-  proofToken: string
+  proofToken: string,
+  scope?: UserScope
 ): Promise<ApiResponse> {
   const res = await api.delete(
     `/api/user/${id}/reset_passkey`,
-    securityProofConfig(proofToken)
+    { ...securityProofConfig(proofToken), params: scope }
   )
   return res.data
 }
@@ -192,11 +211,12 @@ export async function resetUserPasskey(
  */
 export async function resetUserTwoFA(
   id: number,
-  proofToken: string
+  proofToken: string,
+  scope?: UserScope
 ): Promise<ApiResponse> {
   const res = await api.delete(
     `/api/user/${id}/2fa`,
-    securityProofConfig(proofToken)
+    { ...securityProofConfig(proofToken), params: scope }
   )
   return res.data
 }
@@ -204,8 +224,10 @@ export async function resetUserTwoFA(
 /**
  * Get all available groups
  */
-export async function getGroups(): Promise<ApiResponse<string[]>> {
-  const res = await api.get('/api/group/')
+export async function getGroups(
+  scope?: UserScope
+): Promise<ApiResponse<string[]>> {
+  const res = await api.get('/api/group/', { params: scope })
   return res.data
 }
 

@@ -494,7 +494,7 @@ func PasskeyVerifyBegin(c *gin.Context) {
 		writeSecurityOperationError(c, service.ErrAuthTokenInvalid)
 		return
 	}
-	if _, err := service.RequireVerificationMethod(identity, request.Scope, service.VerificationMethodPasskey); err != nil {
+	if _, err := service.RequireVerificationMethod(identity, request.Scope, service.VerificationMethodPasskey, binding.TenantID); err != nil {
 		writeSecurityOperationError(c, err)
 		return
 	}
@@ -524,7 +524,7 @@ func PasskeyVerifyBegin(c *gin.Context) {
 
 	flowToken, expiresAt, err := passkeysvc.CreateSessionDataFlow(
 		model.AuthFlowPurposePasskeyStepUp,
-		passkeysvc.FlowSecurity{AuthSessionIdentity: identity, Scope: binding.Scope, ContextHash: binding.ContextHash},
+		passkeysvc.FlowSecurity{AuthSessionIdentity: identity, Scope: binding.Scope, ContextHash: binding.ContextHash, TenantID: binding.TenantID},
 		sessionData,
 	)
 	if err != nil {
@@ -614,13 +614,17 @@ func PasskeyVerifyFinish(c *gin.Context) {
 		return
 	}
 
-	proof, err := service.CompleteSecurityVerification(identity, service.VerificationBinding{Scope: security.Scope, ContextHash: security.ContextHash}, service.VerificationMethodPasskey)
+	proof, err := service.CompleteSecurityVerification(identity, service.VerificationBinding{Scope: security.Scope, ContextHash: security.ContextHash, TenantID: security.TenantID}, service.VerificationMethodPasskey)
 	if err != nil {
 		writeSecurityOperationError(c, err)
 		return
 	}
 
-	recordUserSecurityAudit(c, user.Id, "user.security_verify", map[string]any{"method": proof.Method, "scope": proof.Scope})
+	audit := map[string]any{"method": proof.Method, "scope": proof.Scope}
+	if proof.TenantID > 0 {
+		audit["tenant_id"] = proof.TenantID
+	}
+	recordUserSecurityAudit(c, user.Id, "user.security_verify", audit)
 	common.ApiSuccess(c, proof)
 }
 
