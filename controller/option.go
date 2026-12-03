@@ -279,24 +279,22 @@ func UpdateOption(c *gin.Context) {
 		return
 	}
 	if model.IsTenantOptionKey(option.Key) {
+		// Pricing and merchant settings keep the platform pipelines below until
+		// their per-tenant consumers exist; classified tenant settings are
+		// stored for the default tenant, which backs the unscoped interfaces.
 		if platformScope {
 			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 			return
 		}
-		// Pricing keeps the legacy pricing pipeline below: it validates the
-		// full draft and mirrors the default tenant. Other business settings
-		// are stored for the default tenant directly.
-		if !model.IsModelPricingOption(option.Key) {
-			if !confirmRewardCompliance(c, option.Key, value) {
-				return
-			}
-			if err := model.UpdateDefaultTenantOption(option.Key, value); err != nil {
-				common.ApiError(c, err)
-				return
-			}
-			common.ApiSuccess(c, nil)
+		if !confirmRewardCompliance(c, option.Key, value) {
 			return
 		}
+		if err := model.UpdateDefaultTenantOption(option.Key, value); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		common.ApiSuccess(c, nil)
+		return
 	}
 	option.Value = value
 	switch option.Key {

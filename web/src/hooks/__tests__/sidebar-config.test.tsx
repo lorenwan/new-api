@@ -371,7 +371,6 @@ describe('tenant settings navigation', () => {
       '/system-settings/content/announcements',
       '/system-settings/content/api-info',
       '/system-settings/content/faq',
-      '/system-settings/content/uptime-kuma',
       '/system-settings/content/chat',
     ])
     expect(get).not.toHaveBeenCalledWith('/api/option/model_pricing/issues')

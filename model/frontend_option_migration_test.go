@@ -223,17 +223,27 @@ func TestDefaultTenantOptionBackfillPreservesChanges(t *testing.T) {
 	assert.Equal(t, "changed", option.Value)
 }
 
+// Only keys whose business paths already read per-tenant values are
+// tenant-classified: public notice/chat/console content and module visibility.
+// Pricing, merchant, reward and group-routing keys stay platform-scoped until
+// their consumers read tenant values.
 func TestTenantOptionClassificationMatchesSettingsDomains(t *testing.T) {
 	for _, key := range []string{
-		"ModelPrice", "ModelRatio", "CompletionRatio", "GroupRatio",
-		"PayAddress", "EpayKey", "TopupGroupRatio", "QuotaForNewUser",
-		"Notice", "console_setting.announcements", "Chats",
+		"Notice", "Chats",
+		"console_setting.api_info", "console_setting.api_info_enabled",
+		"console_setting.uptime_kuma_enabled",
+		"console_setting.announcements", "console_setting.announcements_enabled",
+		"console_setting.faq", "console_setting.faq_enabled",
 		"HeaderNavModules", "SidebarModulesAdmin",
-		"billing_setting.billing_expr", "tool_price_setting.prices",
 	} {
 		assert.True(t, IsTenantOptionKey(key), key)
 	}
 	for _, key := range []string{
+		"ModelPrice", "ModelRatio", "CompletionRatio", "GroupRatio",
+		"PayAddress", "EpayKey", "TopupGroupRatio", "QuotaForNewUser",
+		"billing_setting.billing_expr", "tool_price_setting.prices",
+		"console_setting.uptime_kuma_groups",
+		"payment_setting.epay_sign_type", "quota_setting.pre_consume_multiplier",
 		"SystemName", "Logo", "ServerAddress", "PasswordLoginEnabled",
 		"GitHubClientId", "SMTPServer", "QuotaPerUnit", "RetryTimes",
 		"payment_setting.compliance_confirmed", "log_setting.max_range_days",
@@ -251,40 +261,41 @@ func TestNewTenantUsesProgramDefaultsAndExplicitZeroStays(t *testing.T) {
 	fresh := Tenant{Slug: "acme", Name: "Acme", Status: common.UserStatusEnabled}
 	require.NoError(t, db.Create(&fresh).Error)
 	require.NoError(t, db.Create(&Option{Key: "Notice", Value: "legacy"}).Error)
-	require.NoError(t, db.Create(&Option{Key: "GroupRatio", Value: `{"default":2}`}).Error)
+	require.NoError(t, db.Create(&Option{Key: "HeaderNavModules", Value: `{"home":false}`}).Error)
 	require.NoError(t, backfillDefaultTenantOptions(db))
 
 	previousMap := common.OptionMap
 	t.Cleanup(func() { common.OptionMap = previousMap })
 	common.OptionMap = map[string]string{
-		"Notice":     "",
-		"MinTopUp":   "1",
-		"GroupRatio": `{"default":1}`,
+		"Notice":           "",
+		"HeaderNavModules": `{"home":true}`,
 	}
 	CaptureTenantOptionDefaults()
 
 	values, err := TenantOptions(fresh.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "", values["Notice"])
-	assert.Equal(t, "1", values["MinTopUp"])
-	assert.JSONEq(t, `{"default":1}`, values["GroupRatio"])
+	assert.JSONEq(t, `{"home":true}`, values["HeaderNavModules"])
 	values, err = TenantOptions(defaultTenant.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "legacy", values["Notice"])
-	assert.JSONEq(t, `{"default":2}`, values["GroupRatio"])
+	assert.JSONEq(t, `{"home":false}`, values["HeaderNavModules"])
 
-	require.NoError(t, UpdateTenantOption(fresh.ID, "GroupRatio", `{"default":0}`))
-	require.NoError(t, UpdateTenantOption(fresh.ID, "MinTopUp", "0"))
+	// A stored explicit value keeps the tenant off the program default, and an
+	// explicitly emptied value stays distinguishable from a missing one.
+	require.NoError(t, UpdateTenantOption(fresh.ID, "Notice", ""))
+	require.NoError(t, UpdateTenantOption(fresh.ID, "HeaderNavModules", `{}`))
 	values, err = TenantOptions(fresh.ID)
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"default":0}`, values["GroupRatio"])
-	assert.Equal(t, "0", values["MinTopUp"])
+	assert.Equal(t, "", values["Notice"])
+	assert.JSONEq(t, `{}`, values["HeaderNavModules"])
 	values, err = TenantOptions(defaultTenant.ID)
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"default":2}`, values["GroupRatio"])
+	assert.Equal(t, "legacy", values["Notice"])
+	assert.JSONEq(t, `{"home":false}`, values["HeaderNavModules"])
 }
 
-func TestDefaultTenantBackfillCopiesEveryLegacyBusinessSetting(t *testing.T) {
+func TestDefaultTenantBackfillCopiesConsoleContentSettings(t *testing.T) {
 	db := useFrontendOptionMigrationDB(t)
 	require.NoError(t, db.AutoMigrate(&Tenant{}, &TenantOption{}))
 	tenant := Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
@@ -292,6 +303,7 @@ func TestDefaultTenantBackfillCopiesEveryLegacyBusinessSetting(t *testing.T) {
 	require.NoError(t, db.Create(&Option{Key: "ModelRatio", Value: `{"gpt-4o":1}`}).Error)
 	require.NoError(t, db.Create(&Option{Key: "EpayId", Value: "merchant"}).Error)
 	require.NoError(t, db.Create(&Option{Key: "HeaderNavModules", Value: `{"home":true}`}).Error)
+	require.NoError(t, db.Create(&Option{Key: "console_setting.faq", Value: `[{"title":"q","content":"a"}]`}).Error)
 	require.NoError(t, db.Create(&Option{Key: "SystemName", Value: "Platform Name"}).Error)
 
 	require.NoError(t, backfillDefaultTenantOptions(db))
@@ -301,9 +313,10 @@ func TestDefaultTenantBackfillCopiesEveryLegacyBusinessSetting(t *testing.T) {
 	for _, row := range rows {
 		got[row.Key] = row.Value
 	}
-	assert.JSONEq(t, `{"gpt-4o":1}`, got["ModelRatio"])
-	assert.Equal(t, "merchant", got["EpayId"])
+	assert.NotContains(t, got, "ModelRatio")
+	assert.NotContains(t, got, "EpayId")
 	assert.JSONEq(t, `{"home":true}`, got["HeaderNavModules"])
+	assert.JSONEq(t, `[{"title":"q","content":"a"}]`, got["console_setting.faq"])
 	assert.NotContains(t, got, "SystemName")
 	assert.NotContains(t, got, "Notice")
 }

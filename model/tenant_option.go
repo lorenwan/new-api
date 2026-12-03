@@ -3,14 +3,10 @@ package model
 import (
 	"fmt"
 	"maps"
-	"strings"
 	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/console_setting"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -22,89 +18,18 @@ type TenantOption struct {
 	Value    string `gorm:"type:text"`
 }
 
-// tenantOptionKeys lists every tenant-scoped setting: pricing, merchants and
-// rewards, group routing, business notices and content, and module visibility.
-// Platform settings (site, authentication, instance infrastructure) are
-// everything else and keep living in the options table.
+// tenantOptionKeys lists the tenant-scoped settings whose business paths read
+// the per-tenant value: public notices and chat presets, console content, and
+// module visibility. Keys stay out of this set until their consumers actually
+// resolve the tenant's value — a tenant Root can only save settings that take
+// effect per tenant. Pricing, merchant, reward and group-routing settings keep
+// their platform scope until their dedicated tenant tickets wire the reads.
 var tenantOptionKeys = map[string]struct{}{
-	// Pricing
-	"ModelPrice":                            {},
-	"ModelRatio":                            {},
-	"CompletionRatio":                       {},
-	"CacheRatio":                            {},
-	"CreateCacheRatio":                      {},
-	"ImageRatio":                            {},
-	"AudioRatio":                            {},
-	"AudioCompletionRatio":                  {},
-	"ExposeRatioEnabled":                    {},
-	"billing_setting.billing_mode":          {},
-	"billing_setting.billing_expr":          {},
-	billing_setting.PluginBillingExprOption: {},
-	operation_setting.ToolPriceOptionKey:    {},
-
-	// Merchants, top-up and rewards
-	"PayAddress":                  {},
-	"CustomCallbackAddress":       {},
-	"EpayId":                      {},
-	"EpayKey":                     {},
-	"Price":                       {},
-	"USDExchangeRate":             {},
-	"MinTopUp":                    {},
-	"TopUpLink":                   {},
-	"TopupGroupRatio":             {},
-	"PayMethods":                  {},
-	"StripeMinTopUp":              {},
-	"StripeApiSecret":             {},
-	"StripeWebhookSecret":         {},
-	"StripePriceId":               {},
-	"StripeUnitPrice":             {},
-	"StripePromotionCodesEnabled": {},
-	"CreemApiKey":                 {},
-	"CreemProducts":               {},
-	"CreemTestMode":               {},
-	"CreemWebhookSecret":          {},
-	"WaffoEnabled":                {},
-	"WaffoApiKey":                 {},
-	"WaffoPrivateKey":             {},
-	"WaffoPublicCert":             {},
-	"WaffoSandboxPublicCert":      {},
-	"WaffoSandboxApiKey":          {},
-	"WaffoSandboxPrivateKey":      {},
-	"WaffoSandbox":                {},
-	"WaffoMerchantId":             {},
-	"WaffoNotifyUrl":              {},
-	"WaffoReturnUrl":              {},
-	"WaffoSubscriptionReturnUrl":  {},
-	"WaffoCurrency":               {},
-	"WaffoUnitPrice":              {},
-	"WaffoMinTopUp":               {},
-	"WaffoPayMethods":             {},
-	"WaffoPancakeMerchantID":      {},
-	"WaffoPancakePrivateKey":      {},
-	"WaffoPancakeReturnURL":       {},
-	"WaffoPancakeUnitPrice":       {},
-	"WaffoPancakeMinTopUp":        {},
-	"WaffoPancakeStoreID":         {},
-	"WaffoPancakeProductID":       {},
-	"QuotaForNewUser":             {},
-	"QuotaForInviter":             {},
-	"QuotaForInvitee":             {},
-
-	// Group routing
-	"GroupRatio":          {},
-	"GroupGroupRatio":     {},
-	"UserUsableGroups":    {},
-	"AutoGroups":          {},
-	"DefaultUseAutoGroup": {},
-	"MaxTokenAutoGroups":  {},
-	"group_ratio_setting.group_special_usable_group": {},
-
 	// Business notices and console content
 	"Notice":                                {},
 	"Chats":                                 {},
 	"console_setting.api_info":              {},
 	"console_setting.api_info_enabled":      {},
-	"console_setting.uptime_kuma_groups":    {},
 	"console_setting.uptime_kuma_enabled":   {},
 	"console_setting.announcements":         {},
 	"console_setting.announcements_enabled": {},
@@ -116,28 +41,10 @@ var tenantOptionKeys = map[string]struct{}{
 	"SidebarModulesAdmin": {},
 }
 
-// tenantOptionKeyPrefixes names whole configuration namespaces owned by one
-// tenant. Compliance confirmation stays platform-wide and is excluded below.
-var tenantOptionKeyPrefixes = []string{
-	"payment_setting.",
-	"quota_setting.",
-	"task_pricing_setting.",
-}
-
 // IsTenantOptionKey reports whether key is stored and applied per tenant.
 func IsTenantOptionKey(key string) bool {
-	if _, ok := tenantOptionKeys[key]; ok {
-		return true
-	}
-	if strings.HasPrefix(key, "payment_setting.compliance_") {
-		return false
-	}
-	for _, prefix := range tenantOptionKeyPrefixes {
-		if strings.HasPrefix(key, prefix) {
-			return true
-		}
-	}
-	return false
+	_, ok := tenantOptionKeys[key]
+	return ok
 }
 
 // tenantOptionDefaults holds the program built-in values a tenant without a
@@ -241,14 +148,9 @@ func validateTenantOption(key, value string) error {
 		return err
 	}
 	switch key {
-	case "GroupRatio":
-		return ratio_setting.CheckGroupRatio(value)
-	case "ModelPrice", "ModelRatio", "CompletionRatio", "CacheRatio", "CreateCacheRatio",
-		"ImageRatio", "AudioRatio", "AudioCompletionRatio", "TopupGroupRatio",
-		"UserUsableGroups", "HeaderNavModules", "SidebarModulesAdmin",
-		"group_ratio_setting.group_special_usable_group", "billing_setting.billing_mode":
+	case "HeaderNavModules", "SidebarModulesAdmin":
 		return validateJSONOptionShape(key, value, true)
-	case "Chats", "AutoGroups", "PayMethods", "WaffoPayMethods", "console_setting.uptime_kuma_groups":
+	case "Chats":
 		return validateJSONOptionShape(key, value, false)
 	case "console_setting.api_info":
 		return console_setting.ValidateConsoleSettings(value, "ApiInfo")
@@ -256,23 +158,6 @@ func validateTenantOption(key, value string) error {
 		return console_setting.ValidateConsoleSettings(value, "Announcements")
 	case "console_setting.faq":
 		return console_setting.ValidateConsoleSettings(value, "FAQ")
-	case "billing_setting.billing_expr":
-		expressions := make(map[string]string)
-		if err := common.UnmarshalJsonStr(value, &expressions); err != nil {
-			return common.NewMessage("Billing expressions must be a JSON object mapping models to expressions: {{error}}", map[string]any{"error": err.Error()})
-		}
-		return nil
-	case billing_setting.PluginBillingExprOption:
-		var expressions map[string]string
-		if err := common.UnmarshalJsonStr(value, &expressions); err != nil || expressions == nil {
-			return common.NewMessage("plugin billing expressions must be a JSON object")
-		}
-		for exprKey := range expressions {
-			if _, _, valid := billing_setting.SplitPluginBillingExprKey(exprKey); !valid {
-				return common.NewMessage("invalid plugin billing expression key: " + exprKey)
-			}
-		}
-		return nil
 	}
 	return nil
 }
