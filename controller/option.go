@@ -105,6 +105,32 @@ func GetOptions(c *gin.Context) {
 			}
 			options = append(options, &model.Option{Key: key, Value: value})
 		}
+		pancakeSettings, err := model.GetTenantWaffoPancakeSettings(scope.Tenant.ID, false)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+			return
+		}
+		callbackBase := ""
+		if pancakeSettings.MerchantID != "" && pancakeSettings.PrivateKey != "" && pancakeSettings.StoreID != "" && pancakeSettings.ProductID != "" {
+			config, configErr := model.MarshalWaffoPancakeMerchantConfig(pancakeSettings.WaffoPancakeMerchantConfig)
+			if configErr != nil {
+				common.ApiErrorStatus(c, http.StatusInternalServerError, configErr)
+				return
+			}
+			merchant, merchantErr := model.EnsureActiveTenantPaymentMerchant(scope.Tenant.ID, model.PaymentProviderWaffoPancake, model.MerchantEnvLive, config)
+			if merchantErr != nil {
+				common.ApiErrorStatus(c, http.StatusInternalServerError, merchantErr)
+				return
+			}
+			callbackBase = strings.TrimRight(service.GetCallbackAddress(), "/") + "/api/payment/callback/" + merchant.CallbackRef + "/waffo_pancake_webhook_"
+		}
+		for _, env := range []string{"test", "prod"} {
+			callbackURL := ""
+			if callbackBase != "" {
+				callbackURL = callbackBase + env
+			}
+			options = append(options, &model.Option{Key: "WaffoPancakeWebhookURL_" + env, Value: callbackURL})
+		}
 		// Payment compliance terms are confirmed once at the platform level;
 		// expose read-only status so tenant payment settings reflect availability.
 		paymentSetting := operation_setting.GetPaymentSetting()

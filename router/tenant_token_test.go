@@ -18,9 +18,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func setupTenantTokenRouterTest(t *testing.T) (*gin.Engine, []model.Tenant, *model.User, *model.User) {
+func setupTenantTokenRouterTest(t *testing.T, databaseDSN ...string) (*gin.Engine, []model.Tenant, *model.User, *model.User) {
 	t.Helper()
-	setupRelayRouterTestDB(t)
+	setupRelayRouterTestDB(t, databaseDSN...)
 	require.NoError(t, model.DB.AutoMigrate(
 		&model.Channel{},
 		&model.Model{},

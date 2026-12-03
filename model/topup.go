@@ -226,7 +226,7 @@ func UpdatePendingTopUpStatusForScope(tradeNo string, expectedPaymentProvider st
 		if expectedMerchantID > 0 && topUp.PaymentMerchantID > 0 && topUp.PaymentMerchantID != expectedMerchantID {
 			return ErrPaymentMerchantMismatch
 		}
-		if !legacyCallback && topUp.TenantID > 0 && expectedMerchantID == 0 {
+		if !legacyCallback && (expectedMerchantID <= 0 || topUp.PaymentMerchantID != expectedMerchantID) {
 			return ErrPaymentMerchantMismatch
 		}
 		if topUp.Status != common.TopUpStatusPending {
@@ -812,11 +812,18 @@ func RechargeCreemWithVerification(referenceId string, customerEmail string, cus
 }
 
 func RechargeWaffo(tradeNo string, callerIp string) (err error) {
+	_, err = RechargeWaffoWithVerification(tradeNo, callerIp, 0, 0, true)
+	return err
+}
+
+func RechargeWaffoWithVerification(tradeNo string, callerIp string, expectedTenantID int, expectedMerchantID int, legacyCallback bool) (alreadyDone bool, err error) {
 	if tradeNo == "" {
-		return errors.New("payment order number not provided")
+		return false, errors.New("payment order number not provided")
 	}
 
 	var quotaToAdd int
+	var creditTenantID int
+	var creditIsDefault bool
 	topUp := &TopUp{}
 
 	refCol := "`trade_no`"
@@ -827,19 +834,29 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error
 		if err != nil {
-			return errors.New("top-up order not found")
+			return ErrTopUpNotFound
 		}
 
 		if topUp.PaymentProvider != PaymentProviderWaffo {
 			return ErrPaymentMethodMismatch
 		}
+		if !orderMatchesCallbackTenant(tx, topUp.TenantID, expectedTenantID, legacyCallback) {
+			return ErrPaymentTenantMismatch
+		}
+		if expectedMerchantID > 0 && topUp.PaymentMerchantID > 0 && topUp.PaymentMerchantID != expectedMerchantID {
+			return ErrPaymentMerchantMismatch
+		}
+		if !legacyCallback && (expectedMerchantID <= 0 || topUp.PaymentMerchantID != expectedMerchantID) {
+			return ErrPaymentMerchantMismatch
+		}
 
 		if topUp.Status == common.TopUpStatusSuccess {
+			alreadyDone = true
 			return nil // 幂等：已成功直接返回
 		}
 
 		if topUp.Status != common.TopUpStatusPending {
-			return errors.New("invalid top-up order status")
+			return ErrTopUpStatusInvalid
 		}
 
 		quotaToAdd, err = common.WalletQuotaFromDecimalStrict(
@@ -855,28 +872,46 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 			return err
 		}
 
-		return creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil)
+		creditTenantID = resolveEffectiveTenantID(tx, topUp.TenantID)
+		creditIsDefault = isDefaultTenantOrder(tx, creditTenantID)
+		return creditTopUpQuotaForTenant(tx, creditTenantID, creditIsDefault, topUp.UserId, quotaToAdd)
 	})
 
 	if err != nil {
-		common.SysError(common.LogText("waffo topup failed: %s", err.Error()))
-		return errors.New("top-up failed")
+		if !errors.Is(err, ErrPaymentMethodMismatch) &&
+			!errors.Is(err, ErrPaymentMerchantMismatch) &&
+			!errors.Is(err, ErrPaymentTenantMismatch) {
+			common.SysError(common.LogText("waffo topup failed: %s", err.Error()))
+		}
+		return false, err
 	}
-	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, common.LogText("waffo topup"))
+	if alreadyDone {
+		return true, nil
+	}
+	if creditIsDefault {
+		syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, common.LogText("waffo topup"))
+	}
 
 	if quotaToAdd > 0 {
-		RecordTopupLog(topUp.UserId, common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Waffo", "quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%.2f", topUp.Money)}), callerIp, topUp.PaymentMethod, PaymentMethodWaffo)
+		RecordTopupLogForTenant(creditTenantID, topUp.UserId, common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Waffo", "quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%.2f", topUp.Money)}), callerIp, topUp.PaymentMethod, PaymentMethodWaffo)
 	}
 
-	return nil
+	return false, nil
 }
 
 func RechargeWaffoPancake(tradeNo string) (err error) {
+	_, err = RechargeWaffoPancakeWithVerification(tradeNo, "", 0, 0, true)
+	return err
+}
+
+func RechargeWaffoPancakeWithVerification(tradeNo string, callerIp string, expectedTenantID int, expectedMerchantID int, legacyCallback bool) (alreadyDone bool, err error) {
 	if tradeNo == "" {
-		return errors.New("payment order number not provided")
+		return false, errors.New("payment order number not provided")
 	}
 
 	var quotaToAdd int
+	var creditTenantID int
+	var creditIsDefault bool
 	topUp := &TopUp{}
 
 	refCol := "`trade_no`"
@@ -887,19 +922,29 @@ func RechargeWaffoPancake(tradeNo string) (err error) {
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error
 		if err != nil {
-			return errors.New("top-up order not found")
+			return ErrTopUpNotFound
 		}
 
 		if topUp.PaymentProvider != PaymentProviderWaffoPancake {
 			return ErrPaymentMethodMismatch
 		}
+		if !orderMatchesCallbackTenant(tx, topUp.TenantID, expectedTenantID, legacyCallback) {
+			return ErrPaymentTenantMismatch
+		}
+		if expectedMerchantID > 0 && topUp.PaymentMerchantID > 0 && topUp.PaymentMerchantID != expectedMerchantID {
+			return ErrPaymentMerchantMismatch
+		}
+		if !legacyCallback && (expectedMerchantID <= 0 || topUp.PaymentMerchantID != expectedMerchantID) {
+			return ErrPaymentMerchantMismatch
+		}
 
 		if topUp.Status == common.TopUpStatusSuccess {
+			alreadyDone = true
 			return nil
 		}
 
 		if topUp.Status != common.TopUpStatusPending {
-			return errors.New("invalid top-up order status")
+			return ErrTopUpStatusInvalid
 		}
 
 		quotaToAdd, err = common.WalletQuotaFromDecimalStrict(
@@ -915,18 +960,29 @@ func RechargeWaffoPancake(tradeNo string) (err error) {
 			return err
 		}
 
-		return creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil)
+		creditTenantID = resolveEffectiveTenantID(tx, topUp.TenantID)
+		creditIsDefault = isDefaultTenantOrder(tx, creditTenantID)
+		return creditTopUpQuotaForTenant(tx, creditTenantID, creditIsDefault, topUp.UserId, quotaToAdd)
 	})
 
 	if err != nil {
-		common.SysError(common.LogText("waffo pancake topup failed: %s", err.Error()))
-		return errors.New("top-up failed")
+		if !errors.Is(err, ErrPaymentMethodMismatch) &&
+			!errors.Is(err, ErrPaymentMerchantMismatch) &&
+			!errors.Is(err, ErrPaymentTenantMismatch) {
+			common.SysError(common.LogText("waffo pancake topup failed: %s", err.Error()))
+		}
+		return false, err
 	}
-	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, common.LogText("waffo pancake topup"))
+	if alreadyDone {
+		return true, nil
+	}
+	if creditIsDefault {
+		syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, common.LogText("waffo pancake topup"))
+	}
 
 	if quotaToAdd > 0 {
-		RecordLog(topUp.UserId, LogTypeTopup, common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Waffo Pancake", "quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%.2f", topUp.Money)}))
+		RecordTopupLogForTenant(creditTenantID, topUp.UserId, common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Waffo Pancake", "quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%.2f", topUp.Money)}), callerIp, topUp.PaymentMethod, PaymentMethodWaffoPancake)
 	}
 
-	return nil
+	return false, nil
 }

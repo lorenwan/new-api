@@ -32,10 +32,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
-
 import { Route as ContentIndexRoute } from '@/routes/_authenticated/system-settings/content/index'
 import { Route as SystemSettingsRoute } from '@/routes/_authenticated/system-settings/route'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { SettingsPageProvider } from '../components/settings-page-context'
 import { FAQSection } from '../content/faq-section'
@@ -44,9 +43,7 @@ import { PaymentSettingsSection } from '../integrations/payment-settings-section
 import { isTenantOptionKey } from '../option-scope'
 import { SiteSettings } from '../site'
 
-type SettingsBeforeLoad = (context: {
-  location: { pathname: string }
-}) => void
+type SettingsBeforeLoad = (context: { location: { pathname: string } }) => void
 type SectionComponent = () => ReactNode
 
 async function renderSettingsRoute(path: string, platformRoot: boolean) {
@@ -69,8 +66,8 @@ async function renderSettingsRoute(path: string, platformRoot: boolean) {
   const layout = createRoute({
     getParentRoute: () => authenticated,
     path: '/system-settings',
-    beforeLoad:
-      SystemSettingsRoute.options.beforeLoad as unknown as SettingsBeforeLoad,
+    beforeLoad: SystemSettingsRoute.options
+      .beforeLoad as unknown as SettingsBeforeLoad,
     component: Outlet,
   })
   const siteSection = createRoute({
@@ -91,8 +88,8 @@ async function renderSettingsRoute(path: string, platformRoot: boolean) {
   const contentIndex = createRoute({
     getParentRoute: () => layout,
     path: 'content/',
-    beforeLoad:
-      ContentIndexRoute.options.beforeLoad as unknown as SettingsBeforeLoad,
+    beforeLoad: ContentIndexRoute.options
+      .beforeLoad as unknown as SettingsBeforeLoad,
   })
   const router = createRouter({
     routeTree: root.addChildren([
@@ -164,10 +161,7 @@ describe('system settings route access', () => {
   })
 
   it('the console content entry opens announcements for a tenant root', async () => {
-    const router = await renderSettingsRoute(
-      '/system-settings/content',
-      false
-    )
+    const router = await renderSettingsRoute('/system-settings/content', false)
     expect(router.state.location.pathname).toBe(
       '/system-settings/content/announcements'
     )
@@ -194,7 +188,9 @@ function PlatformOptionSaver() {
   return (
     <button
       type='button'
-      onClick={() => updateOption.mutate({ key: 'RegisterEnabled', value: true })}
+      onClick={() =>
+        updateOption.mutate({ key: 'RegisterEnabled', value: true })
+      }
     >
       Save platform option
     </button>
@@ -245,26 +241,26 @@ describe('tenant settings read and write scope', () => {
     const put = vi
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true } })
-    await renderSection(
-      '/system-settings/content/faq?tenant=a',
-      () => <FAQSection enabled={false} data='[]' />
-    )
-    await userEvent.click(await screen.findByRole('switch'))
-    await waitFor(() => expect(put).toHaveBeenCalledExactlyOnceWith(
-      '/api/option/',
-      { key: 'console_setting.faq_enabled', value: true },
-      { params: { tenant: 'a' } }
+    await renderSection('/system-settings/content/faq?tenant=a', () => (
+      <FAQSection enabled={false} data='[]' />
     ))
+    await userEvent.click(await screen.findByRole('switch'))
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledExactlyOnceWith(
+        '/api/option/',
+        { key: 'console_setting.faq_enabled', value: true },
+        { params: { tenant: 'a' } }
+      )
+    )
   })
 
   it('a platform option save never carries the tenant scope', async () => {
     const put = vi
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true } })
-    await renderSection(
-      '/system-settings/content/faq?tenant=a',
-      () => <PlatformOptionSaver />
-    )
+    await renderSection('/system-settings/content/faq?tenant=a', () => (
+      <PlatformOptionSaver />
+    ))
     await userEvent.click(
       await screen.findByRole('button', { name: 'Save platform option' })
     )
@@ -280,9 +276,10 @@ describe('tenant settings read and write scope', () => {
     const get = vi.spyOn(api, 'get').mockResolvedValue({
       data: { success: true, data: [] },
     })
-    await renderSection('/system-settings/site/header-navigation?tenant=a', () => (
-      <SiteSettings />
-    ))
+    await renderSection(
+      '/system-settings/site/header-navigation?tenant=a',
+      () => <SiteSettings />
+    )
     await waitFor(() =>
       expect(get).toHaveBeenCalledWith('/api/option/', {
         params: { tenant: 'a' },
@@ -343,6 +340,8 @@ function PaymentSectionFixture() {
           WaffoPancakePrivateKey: '',
           WaffoPancakeReturnURL: '',
         }}
+        waffoPancakeWebhookTestURL='https://example.com/api/payment/callback/alpha/waffo_pancake_webhook_test'
+        waffoPancakeWebhookProdURL='https://example.com/api/payment/callback/alpha/waffo_pancake_webhook_prod'
         complianceDefaults={{
           confirmed: true,
           termsVersion: 'v1',
@@ -355,7 +354,7 @@ function PaymentSectionFixture() {
 }
 
 describe('tenant payment settings tabs and option scope', () => {
-  it('classifies Stripe and Creem options as tenant-scoped while keeping Waffo platform-only', () => {
+  it('classifies payment gateway options as tenant-scoped', () => {
     for (const key of [
       'StripeApiSecret',
       'StripeWebhookSecret',
@@ -370,11 +369,11 @@ describe('tenant payment settings tabs and option scope', () => {
     ]) {
       expect(isTenantOptionKey(key)).toBe(true)
     }
-    expect(isTenantOptionKey('WaffoApiKey')).toBe(false)
-    expect(isTenantOptionKey('WaffoEnabled')).toBe(false)
+    expect(isTenantOptionKey('WaffoApiKey')).toBe(true)
+    expect(isTenantOptionKey('WaffoEnabled')).toBe(true)
   })
 
-  it('exposes Stripe and Creem tabs to tenant root while hiding Waffo tabs', () => {
+  it('exposes all payment gateway tabs to tenant root', async () => {
     useAuthStore.getState().auth.setUser({
       id: 2,
       username: 'tenant-root',
@@ -391,9 +390,18 @@ describe('tenant payment settings tabs and option scope', () => {
     expect(screen.getByRole('tab', { name: 'Stripe' })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: 'Creem' })).toBeInTheDocument()
     expect(
-      screen.queryByRole('tab', { name: 'Waffo Pancake' })
+      screen.getByRole('tab', { name: 'Waffo Pancake' })
+    ).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Waffo' })).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('tab', { name: 'Waffo Pancake' }))
+    expect(
+      screen.getByText(
+        'https://example.com/api/payment/callback/alpha/waffo_pancake_webhook_prod'
+      )
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByText('<ServerAddress>/api/waffo-pancake/webhook/prod')
     ).not.toBeInTheDocument()
-    expect(screen.queryByRole('tab', { name: 'Waffo' })).not.toBeInTheDocument()
   })
 
   it('exposes all six payment tabs to platform root', () => {

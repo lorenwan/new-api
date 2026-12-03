@@ -146,7 +146,7 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 	}
 }
 
-func setupRelayRouterTestDB(t *testing.T) {
+func setupRelayRouterTestDB(t *testing.T, databaseDSN ...string) {
 	t.Helper()
 
 	gin.SetMode(gin.TestMode)
@@ -161,7 +161,11 @@ func setupRelayRouterTestDB(t *testing.T) {
 	common.RedisEnabled = false
 	common.SQLitePath = fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
-	require.NoError(t, os.Setenv("SQL_DSN", "local"))
+	dsn := "local"
+	if len(databaseDSN) > 0 && databaseDSN[0] != "" {
+		dsn = databaseDSN[0]
+	}
+	require.NoError(t, os.Setenv("SQL_DSN", dsn))
 	require.NoError(t, model.InitDB())
 	model.LOG_DB = model.DB
 	require.NoError(t, model.DB.AutoMigrate(&model.User{}, &model.Token{}, &model.Ability{}))

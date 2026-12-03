@@ -181,16 +181,16 @@ func TestOptionScopeSplitBetweenPlatformAndTenant(t *testing.T) {
 	response = httptest.NewRecorder()
 	router.ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/api/option/?tenant=a", strings.NewReader(`{"key":"SystemName","value":"bad"}`)))
 	assert.Equal(t, http.StatusBadRequest, response.Code)
-	// Unmigrated gateway merchant settings (Waffo/WaffoPancake) stay
-	// platform-scoped, while EPay, Stripe, Creem and pricing settings are isolated per tenant.
+	// Platform-only infrastructure settings (e.g. RegisterEnabled) stay
+	// platform-scoped, while all payment gateway and pricing settings are isolated per tenant.
 	response = httptest.NewRecorder()
-	router.ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/api/option/?tenant=a", strings.NewReader(`{"key":"WaffoApiKey","value":"wk-a"}`)))
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/api/option/?tenant=a", strings.NewReader(`{"key":"RegisterEnabled","value":"false"}`)))
 	assert.Equal(t, http.StatusBadRequest, response.Code)
 
 	_, values := fetchOptionValues(t, router, http.MethodGet, "/api/option/?tenant=a", "")
 	assert.JSONEq(t, `{"home":false}`, values["HeaderNavModules"])
 	assert.NotContains(t, values, "SystemName")
-	assert.NotContains(t, values, "WaffoApiKey")
+	assert.NotContains(t, values, "RegisterEnabled")
 
 	// Tenant B and the legacy entry keep their own values.
 	_, values = fetchOptionValues(t, router, http.MethodGet, "/api/option/?tenant=b", "")

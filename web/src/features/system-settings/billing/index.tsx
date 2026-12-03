@@ -110,6 +110,8 @@ const defaultBillingSettings: BillingSettings = {
   WaffoPancakeReturnURL: '',
   WaffoPancakeStoreID: '',
   WaffoPancakeProductID: '',
+  WaffoPancakeWebhookURL_test: '<ServerAddress>/api/waffo-pancake/webhook/test',
+  WaffoPancakeWebhookURL_prod: '<ServerAddress>/api/waffo-pancake/webhook/prod',
   'checkin_setting.enabled': false,
   'checkin_setting.min_quota': 1000,
   'checkin_setting.max_quota': 10000,

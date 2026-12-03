@@ -84,6 +84,30 @@ var tenantOptionKeys = map[string]struct{}{
 	"CreemTestMode":               {},
 	"CreemWebhookSecret":          {},
 
+	// Waffo and Waffo Pancake payment gateways
+	"WaffoEnabled":           {},
+	"WaffoApiKey":            {},
+	"WaffoPrivateKey":        {},
+	"WaffoPublicCert":        {},
+	"WaffoSandboxPublicCert": {},
+	"WaffoSandboxApiKey":     {},
+	"WaffoSandboxPrivateKey": {},
+	"WaffoSandbox":           {},
+	"WaffoMerchantId":        {},
+	"WaffoNotifyUrl":         {},
+	"WaffoReturnUrl":         {},
+	"WaffoCurrency":          {},
+	"WaffoUnitPrice":         {},
+	"WaffoMinTopUp":          {},
+	"WaffoPayMethods":        {},
+	"WaffoPancakeMerchantID": {},
+	"WaffoPancakePrivateKey": {},
+	"WaffoPancakeReturnURL":  {},
+	"WaffoPancakeUnitPrice":  {},
+	"WaffoPancakeMinTopUp":   {},
+	"WaffoPancakeStoreID":    {},
+	"WaffoPancakeProductID":  {},
+
 	// Module visibility
 	"HeaderNavModules":    {},
 	"SidebarModulesAdmin": {},
@@ -344,21 +368,21 @@ func validateTenantOptionForTenant(tenantID int, isDefault bool, key, value stri
 		return validateJSONOptionShape(key, value, true)
 	case "Chats":
 		return validateJSONOptionShape(key, value, false)
-	case "checkin_setting.enabled", "DefaultUseAutoGroup", "StripePromotionCodesEnabled", "CreemTestMode":
+	case "checkin_setting.enabled", "DefaultUseAutoGroup", "StripePromotionCodesEnabled", "CreemTestMode", "WaffoEnabled", "WaffoSandbox":
 		if _, err := strconv.ParseBool(value); err != nil {
 			return common.NewMessage("Invalid parameters")
 		}
-	case "StripeUnitPrice":
+	case "StripeUnitPrice", "WaffoUnitPrice", "WaffoPancakeUnitPrice":
 		parsed, err := strconv.ParseFloat(value, 64)
 		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 {
 			return common.NewMessage("Invalid parameters")
 		}
-	case "StripeMinTopUp":
+	case "StripeMinTopUp", "WaffoMinTopUp", "WaffoPancakeMinTopUp":
 		parsed, err := strconv.Atoi(value)
 		if err != nil || parsed < 0 {
 			return common.NewMessage("Invalid parameters")
 		}
-	case "CreemProducts":
+	case "CreemProducts", "WaffoPayMethods":
 		if err := validateJSONOptionShape(key, value, false); err != nil {
 			return err
 		}

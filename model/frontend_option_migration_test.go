@@ -248,11 +248,16 @@ func TestTenantOptionClassificationMatchesSettingsDomains(t *testing.T) {
 		"payment_setting.epay_platform_public_key", "payment_setting.amount_options", "payment_setting.amount_discount",
 		"StripeApiSecret", "StripeWebhookSecret", "StripePriceId", "StripeUnitPrice", "StripeMinTopUp", "StripePromotionCodesEnabled",
 		"CreemApiKey", "CreemProducts", "CreemTestMode", "CreemWebhookSecret",
+		"WaffoEnabled", "WaffoApiKey", "WaffoPrivateKey", "WaffoPublicCert", "WaffoSandboxPublicCert",
+		"WaffoSandboxApiKey", "WaffoSandboxPrivateKey", "WaffoSandbox", "WaffoMerchantId",
+		"WaffoNotifyUrl", "WaffoReturnUrl", "WaffoCurrency", "WaffoUnitPrice", "WaffoMinTopUp", "WaffoPayMethods",
+		"WaffoPancakeMerchantID", "WaffoPancakePrivateKey", "WaffoPancakeReturnURL", "WaffoPancakeUnitPrice",
+		"WaffoPancakeMinTopUp", "WaffoPancakeStoreID", "WaffoPancakeProductID",
 	} {
 		assert.True(t, IsTenantOptionKey(key), key)
 	}
 	for _, key := range []string{
-		"WaffoApiKey", "WaffoPrivateKey", "WaffoSandboxApiKey", "USDExchangeRate", "QuotaForNewUser",
+		"RegisterEnabled", "TurnstileSecretKey", "USDExchangeRate", "QuotaForNewUser",
 		"tool_price_setting.prices",
 		"console_setting.uptime_kuma_groups",
 		"quota_setting.pre_consume_multiplier",
@@ -315,6 +320,7 @@ func TestDefaultTenantBackfillCopiesConsoleContentSettings(t *testing.T) {
 	require.NoError(t, db.Create(&Option{Key: "ModelRatio", Value: `{"gpt-4o":1}`}).Error)
 	require.NoError(t, db.Create(&Option{Key: "StripeApiSecret", Value: "sk_live_platform"}).Error)
 	require.NoError(t, db.Create(&Option{Key: "WaffoApiKey", Value: "wk_live_platform"}).Error)
+	require.NoError(t, db.Create(&Option{Key: "RegisterEnabled", Value: "true"}).Error)
 	require.NoError(t, db.Create(&Option{Key: "EpayId", Value: "merchant"}).Error)
 	require.NoError(t, db.Create(&Option{Key: "HeaderNavModules", Value: `{"home":true}`}).Error)
 	require.NoError(t, db.Create(&Option{Key: "console_setting.faq", Value: `[{"title":"q","content":"a"}]`}).Error)
@@ -329,8 +335,9 @@ func TestDefaultTenantBackfillCopiesConsoleContentSettings(t *testing.T) {
 	}
 	assert.JSONEq(t, `{"gpt-4o":1}`, got["ModelRatio"])
 	assert.Equal(t, "sk_live_platform", got["StripeApiSecret"])
+	assert.Equal(t, "wk_live_platform", got["WaffoApiKey"])
 	assert.Equal(t, "merchant", got["EpayId"])
-	assert.NotContains(t, got, "WaffoApiKey")
+	assert.NotContains(t, got, "RegisterEnabled")
 	assert.JSONEq(t, `{"home":true}`, got["HeaderNavModules"])
 	assert.JSONEq(t, `[{"title":"q","content":"a"}]`, got["console_setting.faq"])
 	assert.NotContains(t, got, "SystemName")

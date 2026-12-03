@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"gorm.io/gorm"
@@ -523,6 +524,323 @@ func GetTenantCreemSettings(tenantID int, isDefault bool) (*TenantCreemSettings,
 	if raw, ok := opts["CreemTestMode"]; ok {
 		if parsed, parseErr := strconv.ParseBool(strings.TrimSpace(raw)); parseErr == nil {
 			out.TestMode = parsed
+		}
+	}
+	return out, nil
+}
+
+// WaffoMerchantConfig captures the active environment's Waffo credentials for
+// one TenantPaymentMerchant binding.
+type WaffoMerchantConfig struct {
+	Sandbox    bool   `json:"sandbox"`
+	ApiKey     string `json:"api_key,omitempty"`
+	PrivateKey string `json:"private_key,omitempty"`
+	PublicCert string `json:"public_cert,omitempty"`
+	MerchantId string `json:"merchant_id,omitempty"`
+	Currency   string `json:"currency,omitempty"`
+}
+
+// TenantWaffoSettings holds effective Waffo top-up settings for one tenant.
+type TenantWaffoSettings struct {
+	Enabled           bool
+	Sandbox           bool
+	ApiKey            string
+	PrivateKey        string
+	PublicCert        string
+	SandboxApiKey     string
+	SandboxPrivateKey string
+	SandboxPublicCert string
+	MerchantId        string
+	NotifyUrl         string
+	ReturnUrl         string
+	Currency          string
+	UnitPrice         float64
+	MinTopUp          int
+	PayMethods        []constant.WaffoPayMethod
+	TopupGroupRatio   map[string]float64
+	AmountDiscount    map[int]float64
+}
+
+func (s *TenantWaffoSettings) ActiveEnv() string {
+	if s != nil && s.Sandbox {
+		return MerchantEnvSandbox
+	}
+	return MerchantEnvLive
+}
+
+func (s *TenantWaffoSettings) ActiveMerchantConfig() WaffoMerchantConfig {
+	if s == nil {
+		return WaffoMerchantConfig{Currency: "USD"}
+	}
+	currency := strings.TrimSpace(s.Currency)
+	if currency == "" {
+		currency = "USD"
+	}
+	if s.Sandbox {
+		return WaffoMerchantConfig{
+			Sandbox:    true,
+			ApiKey:     s.SandboxApiKey,
+			PrivateKey: s.SandboxPrivateKey,
+			PublicCert: s.SandboxPublicCert,
+			MerchantId: s.MerchantId,
+			Currency:   currency,
+		}
+	}
+	return WaffoMerchantConfig{
+		Sandbox:    false,
+		ApiKey:     s.ApiKey,
+		PrivateKey: s.PrivateKey,
+		PublicCert: s.PublicCert,
+		MerchantId: s.MerchantId,
+		Currency:   currency,
+	}
+}
+
+func (s *TenantWaffoSettings) IsWebhookConfigured() bool {
+	if s == nil {
+		return false
+	}
+	cfg := s.ActiveMerchantConfig()
+	return strings.TrimSpace(cfg.ApiKey) != "" &&
+		strings.TrimSpace(cfg.PrivateKey) != "" &&
+		strings.TrimSpace(cfg.PublicCert) != ""
+}
+
+func (s *TenantWaffoSettings) IsTopUpEnabled(complianceConfirmed bool) bool {
+	return complianceConfirmed && s != nil && s.Enabled && s.IsWebhookConfigured()
+}
+
+func (s *TenantWaffoSettings) TopupGroupRatioFor(group string) float64 {
+	if s != nil {
+		if ratio, ok := s.TopupGroupRatio[group]; ok {
+			return ratio
+		}
+	}
+	return 1
+}
+
+func MarshalWaffoMerchantConfig(cfg WaffoMerchantConfig) (string, error) {
+	raw, err := common.Marshal(cfg)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func ParseWaffoMerchantConfig(raw string) (WaffoMerchantConfig, error) {
+	var cfg WaffoMerchantConfig
+	if err := common.UnmarshalJsonStr(raw, &cfg); err != nil {
+		return WaffoMerchantConfig{}, err
+	}
+	return cfg, nil
+}
+
+func copyDefaultWaffoPayMethodsList() []constant.WaffoPayMethod {
+	cp := make([]constant.WaffoPayMethod, len(constant.DefaultWaffoPayMethods))
+	copy(cp, constant.DefaultWaffoPayMethods)
+	return cp
+}
+
+func GetTenantWaffoSettings(tenantID int, isDefault bool) (*TenantWaffoSettings, error) {
+	if isDefault || tenantID <= 0 {
+		epaySettings, _ := GetTenantEpaySettings(tenantID, true)
+		payMethods := setting.GetWaffoPayMethods()
+		common.OptionMapRWMutex.RLock()
+		out := &TenantWaffoSettings{
+			Enabled:           setting.WaffoEnabled,
+			Sandbox:           setting.WaffoSandbox,
+			ApiKey:            setting.WaffoApiKey,
+			PrivateKey:        setting.WaffoPrivateKey,
+			PublicCert:        setting.WaffoPublicCert,
+			SandboxApiKey:     setting.WaffoSandboxApiKey,
+			SandboxPrivateKey: setting.WaffoSandboxPrivateKey,
+			SandboxPublicCert: setting.WaffoSandboxPublicCert,
+			MerchantId:        setting.WaffoMerchantId,
+			NotifyUrl:         setting.WaffoNotifyUrl,
+			ReturnUrl:         setting.WaffoReturnUrl,
+			Currency:          setting.WaffoCurrency,
+			UnitPrice:         setting.WaffoUnitPrice,
+			MinTopUp:          setting.WaffoMinTopUp,
+			PayMethods:        payMethods,
+			TopupGroupRatio:   common.DefaultTopupGroupRatioCopy(),
+			AmountDiscount:    map[int]float64{},
+		}
+		if strings.TrimSpace(out.Currency) == "" {
+			out.Currency = "USD"
+		}
+		if epaySettings != nil {
+			out.TopupGroupRatio = epaySettings.TopupGroupRatio
+			out.AmountDiscount = epaySettings.AmountDiscount
+		}
+		common.OptionMapRWMutex.RUnlock()
+		return out, nil
+	}
+
+	opts, err := TenantOptions(tenantID)
+	if err != nil {
+		return nil, err
+	}
+	epaySettings, err := GetTenantEpaySettings(tenantID, false)
+	if err != nil {
+		return nil, err
+	}
+	out := &TenantWaffoSettings{
+		ApiKey:            opts["WaffoApiKey"],
+		PrivateKey:        opts["WaffoPrivateKey"],
+		PublicCert:        opts["WaffoPublicCert"],
+		SandboxApiKey:     opts["WaffoSandboxApiKey"],
+		SandboxPrivateKey: opts["WaffoSandboxPrivateKey"],
+		SandboxPublicCert: opts["WaffoSandboxPublicCert"],
+		MerchantId:        opts["WaffoMerchantId"],
+		NotifyUrl:         opts["WaffoNotifyUrl"],
+		ReturnUrl:         opts["WaffoReturnUrl"],
+		Currency:          "USD",
+		UnitPrice:         1.0,
+		MinTopUp:          1,
+		PayMethods:        copyDefaultWaffoPayMethodsList(),
+		TopupGroupRatio:   epaySettings.TopupGroupRatio,
+		AmountDiscount:    epaySettings.AmountDiscount,
+	}
+	if cur := strings.TrimSpace(opts["WaffoCurrency"]); cur != "" {
+		out.Currency = cur
+	}
+	if raw, ok := opts["WaffoEnabled"]; ok {
+		if parsed, parseErr := strconv.ParseBool(strings.TrimSpace(raw)); parseErr == nil {
+			out.Enabled = parsed
+		}
+	}
+	if raw, ok := opts["WaffoSandbox"]; ok {
+		if parsed, parseErr := strconv.ParseBool(strings.TrimSpace(raw)); parseErr == nil {
+			out.Sandbox = parsed
+		}
+	}
+	if raw, ok := opts["WaffoUnitPrice"]; ok {
+		if parsed, parseErr := strconv.ParseFloat(strings.TrimSpace(raw), 64); parseErr == nil {
+			out.UnitPrice = parsed
+		}
+	}
+	if raw, ok := opts["WaffoMinTopUp"]; ok {
+		if parsed, parseErr := strconv.Atoi(strings.TrimSpace(raw)); parseErr == nil {
+			out.MinTopUp = parsed
+		}
+	}
+	if raw, ok := opts["WaffoPayMethods"]; ok && strings.TrimSpace(raw) != "" {
+		var methods []constant.WaffoPayMethod
+		if err := common.UnmarshalJsonStr(raw, &methods); err == nil {
+			out.PayMethods = methods
+		}
+	}
+	return out, nil
+}
+
+// WaffoPancakeMerchantConfig captures tenant Waffo Pancake credentials for
+// TenantPaymentMerchant bindings.
+type WaffoPancakeMerchantConfig struct {
+	MerchantID string `json:"merchant_id,omitempty"`
+	PrivateKey string `json:"private_key,omitempty"`
+	StoreID    string `json:"store_id,omitempty"`
+	ProductID  string `json:"product_id,omitempty"`
+	ReturnURL  string `json:"return_url,omitempty"`
+}
+
+// TenantWaffoPancakeSettings holds effective Waffo Pancake top-up settings
+// for one tenant.
+type TenantWaffoPancakeSettings struct {
+	WaffoPancakeMerchantConfig
+	UnitPrice       float64
+	MinTopUp        int
+	TopupGroupRatio map[string]float64
+	AmountDiscount  map[int]float64
+}
+
+func (s *TenantWaffoPancakeSettings) IsTopUpEnabled(complianceConfirmed bool) bool {
+	if !complianceConfirmed || s == nil {
+		return false
+	}
+	return strings.TrimSpace(s.MerchantID) != "" &&
+		strings.TrimSpace(s.PrivateKey) != "" &&
+		strings.TrimSpace(s.ProductID) != ""
+}
+
+func (s *TenantWaffoPancakeSettings) TopupGroupRatioFor(group string) float64 {
+	if s != nil {
+		if ratio, ok := s.TopupGroupRatio[group]; ok {
+			return ratio
+		}
+	}
+	return 1
+}
+
+func MarshalWaffoPancakeMerchantConfig(cfg WaffoPancakeMerchantConfig) (string, error) {
+	raw, err := common.Marshal(cfg)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func ParseWaffoPancakeMerchantConfig(raw string) (WaffoPancakeMerchantConfig, error) {
+	var cfg WaffoPancakeMerchantConfig
+	if err := common.UnmarshalJsonStr(raw, &cfg); err != nil {
+		return WaffoPancakeMerchantConfig{}, err
+	}
+	return cfg, nil
+}
+
+func GetTenantWaffoPancakeSettings(tenantID int, isDefault bool) (*TenantWaffoPancakeSettings, error) {
+	if isDefault || tenantID <= 0 {
+		epaySettings, _ := GetTenantEpaySettings(tenantID, true)
+		common.OptionMapRWMutex.RLock()
+		out := &TenantWaffoPancakeSettings{
+			WaffoPancakeMerchantConfig: WaffoPancakeMerchantConfig{
+				MerchantID: setting.WaffoPancakeMerchantID,
+				PrivateKey: setting.WaffoPancakePrivateKey,
+				StoreID:    setting.WaffoPancakeStoreID,
+				ProductID:  setting.WaffoPancakeProductID,
+				ReturnURL:  setting.WaffoPancakeReturnURL,
+			},
+			UnitPrice:       setting.WaffoPancakeUnitPrice,
+			MinTopUp:        setting.WaffoPancakeMinTopUp,
+			TopupGroupRatio: common.DefaultTopupGroupRatioCopy(),
+			AmountDiscount:  map[int]float64{},
+		}
+		if epaySettings != nil {
+			out.TopupGroupRatio = epaySettings.TopupGroupRatio
+			out.AmountDiscount = epaySettings.AmountDiscount
+		}
+		common.OptionMapRWMutex.RUnlock()
+		return out, nil
+	}
+
+	opts, err := TenantOptions(tenantID)
+	if err != nil {
+		return nil, err
+	}
+	epaySettings, err := GetTenantEpaySettings(tenantID, false)
+	if err != nil {
+		return nil, err
+	}
+	out := &TenantWaffoPancakeSettings{
+		WaffoPancakeMerchantConfig: WaffoPancakeMerchantConfig{
+			MerchantID: opts["WaffoPancakeMerchantID"],
+			PrivateKey: opts["WaffoPancakePrivateKey"],
+			StoreID:    opts["WaffoPancakeStoreID"],
+			ProductID:  opts["WaffoPancakeProductID"],
+			ReturnURL:  opts["WaffoPancakeReturnURL"],
+		},
+		UnitPrice:       1.0,
+		MinTopUp:        1,
+		TopupGroupRatio: epaySettings.TopupGroupRatio,
+		AmountDiscount:  epaySettings.AmountDiscount,
+	}
+	if raw, ok := opts["WaffoPancakeUnitPrice"]; ok {
+		if parsed, parseErr := strconv.ParseFloat(strings.TrimSpace(raw), 64); parseErr == nil {
+			out.UnitPrice = parsed
+		}
+	}
+	if raw, ok := opts["WaffoPancakeMinTopUp"]; ok {
+		if parsed, parseErr := strconv.Atoi(strings.TrimSpace(raw)); parseErr == nil {
+			out.MinTopUp = parsed
 		}
 	}
 	return out, nil

@@ -44,9 +44,21 @@ func GetTopUpInfo(c *gin.Context) {
 			common.ApiError(c, cErr)
 			return
 		}
+		waffoSettings, wErr := model.GetTenantWaffoSettings(tenantID, false)
+		if wErr != nil {
+			common.ApiError(c, wErr)
+			return
+		}
+		pancakeSettings, pErr := model.GetTenantWaffoPancakeSettings(tenantID, false)
+		if pErr != nil {
+			common.ApiError(c, pErr)
+			return
+		}
 		epayEnabled := epaySettings.IsEpayTopUpEnabled(complianceConfirmed)
 		stripeEnabled := stripeSettings.IsTopUpEnabled(complianceConfirmed)
 		creemEnabled := creemSettings.IsTopUpEnabled(complianceConfirmed)
+		waffoPancakeEnabled := pancakeSettings.IsTopUpEnabled(complianceConfirmed)
+		waffoEnabled := waffoSettings.IsTopUpEnabled(complianceConfirmed)
 		payMethods := []map[string]string{}
 		if epayEnabled {
 			for _, m := range epaySettings.PayMethods {
@@ -70,6 +82,40 @@ func GetTopUpInfo(c *gin.Context) {
 				})
 			}
 		}
+		if waffoPancakeEnabled {
+			hasPancake := false
+			for _, m := range payMethods {
+				if m["type"] == model.PaymentMethodWaffoPancake {
+					hasPancake = true
+					break
+				}
+			}
+			if !hasPancake {
+				payMethods = append(payMethods, map[string]string{
+					"name":      "Waffo Pancake",
+					"type":      model.PaymentMethodWaffoPancake,
+					"color":     "#F97316",
+					"min_topup": strconv.Itoa(pancakeSettings.MinTopUp),
+				})
+			}
+		}
+		if waffoEnabled {
+			hasWaffo := false
+			for _, m := range payMethods {
+				if m["type"] == model.PaymentMethodWaffo {
+					hasWaffo = true
+					break
+				}
+			}
+			if !hasWaffo {
+				payMethods = append(payMethods, map[string]string{
+					"name":      "Waffo (Global Payment)",
+					"type":      model.PaymentMethodWaffo,
+					"color":     "#3B82F6",
+					"min_topup": strconv.Itoa(waffoSettings.MinTopUp),
+				})
+			}
+		}
 		var creemProducts any = []any{}
 		if err := common.UnmarshalJsonStr(creemSettings.Products, &creemProducts); err != nil {
 			creemProducts = creemSettings.Products
@@ -78,18 +124,26 @@ func GetTopUpInfo(c *gin.Context) {
 			"enable_online_topup":              epayEnabled,
 			"enable_stripe_topup":              stripeEnabled,
 			"enable_creem_topup":               creemEnabled,
-			"enable_waffo_topup":               false,
-			"enable_waffo_pancake_topup":       false,
+			"enable_waffo_topup":               waffoEnabled,
+			"enable_waffo_pancake_topup":       waffoPancakeEnabled,
 			"enable_redemption":                complianceConfirmed,
 			"payment_compliance_confirmed":     complianceConfirmed,
 			"payment_compliance_terms_version": operation_setting.CurrentComplianceTermsVersion,
-			"creem_products":                   creemProducts,
-			"pay_methods":                      payMethods,
-			"min_topup":                        epaySettings.MinTopUp,
-			"stripe_min_topup":                 stripeSettings.MinTopUp,
-			"amount_options":                   epaySettings.AmountOptions,
-			"discount":                         epaySettings.AmountDiscount,
-			"topup_link":                       epaySettings.TopUpLink,
+			"waffo_pay_methods": func() any {
+				if waffoEnabled {
+					return waffoSettings.PayMethods
+				}
+				return nil
+			}(),
+			"creem_products":          creemProducts,
+			"pay_methods":             payMethods,
+			"min_topup":               epaySettings.MinTopUp,
+			"stripe_min_topup":        stripeSettings.MinTopUp,
+			"waffo_min_topup":         waffoSettings.MinTopUp,
+			"waffo_pancake_min_topup": pancakeSettings.MinTopUp,
+			"amount_options":          epaySettings.AmountOptions,
+			"discount":                epaySettings.AmountDiscount,
+			"topup_link":              epaySettings.TopUpLink,
 		})
 		return
 	}
@@ -697,7 +751,7 @@ func TenantPaymentCallback(c *gin.Context) {
 	merchantRef := strings.TrimSpace(c.Param("merchant_ref"))
 	operation := strings.TrimSpace(c.Param("operation"))
 	switch operation {
-	case "epay_notify", "stripe_webhook", "creem_webhook":
+	case "epay_notify", "stripe_webhook", "creem_webhook", "waffo_webhook", "waffo_pancake_webhook_test", "waffo_pancake_webhook_prod":
 	default:
 		c.String(http.StatusNotFound, "fail")
 		return
@@ -705,9 +759,12 @@ func TenantPaymentCallback(c *gin.Context) {
 	merchant, err := model.GetTenantPaymentMerchantByCallbackRef(merchantRef)
 	if err != nil || (merchant.Status != model.MerchantStatusActive && merchant.Status != model.MerchantStatusRotated) {
 		logger.LogWarn(c.Request.Context(), common.LogText("Tenant payment callback rejected unknown or inactive merchant_ref=%q operation=%q client_ip=%s", merchantRef, operation, c.ClientIP()))
-		if operation == "epay_notify" {
+		switch operation {
+		case "epay_notify":
 			_, _ = c.Writer.Write([]byte("fail"))
-		} else {
+		case "waffo_pancake_webhook_test", "waffo_pancake_webhook_prod":
+			c.String(http.StatusForbidden, "unknown merchant")
+		default:
 			c.AbortWithStatus(http.StatusForbidden)
 		}
 		return
@@ -726,6 +783,24 @@ func TenantPaymentCallback(c *gin.Context) {
 			return
 		}
 		handleTenantCreemWebhook(c, merchant)
+		return
+	case "waffo_webhook":
+		if merchant.Provider != model.PaymentProviderWaffo {
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
+		handleTenantWaffoWebhook(c, merchant)
+		return
+	case "waffo_pancake_webhook_test", "waffo_pancake_webhook_prod":
+		if merchant.Provider != model.PaymentProviderWaffoPancake {
+			c.String(http.StatusForbidden, "invalid provider")
+			return
+		}
+		expectedEnv := "test"
+		if operation == "waffo_pancake_webhook_prod" {
+			expectedEnv = "prod"
+		}
+		handleTenantWaffoPancakeWebhook(c, merchant, expectedEnv)
 		return
 	}
 	if merchant.Provider != model.PaymentProviderEpay {

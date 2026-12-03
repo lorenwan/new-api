@@ -61,7 +61,6 @@ import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { confirmPaymentCompliance } from '../api'
-import { isTenantOptionKey } from '../option-scope'
 import {
   SettingsForm,
   SettingsSwitchContent,
@@ -70,6 +69,7 @@ import {
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useUpdateOption } from '../hooks/use-update-option'
+import { isTenantOptionKey } from '../option-scope'
 import { safeNumberFieldProps } from '../utils/numeric-field'
 import { AmountDiscountVisualEditor } from './amount-discount-visual-editor'
 import { AmountOptionsVisualEditor } from './amount-options-visual-editor'
@@ -217,6 +217,8 @@ type PaymentSettingsSectionProps = {
   waffoPancakeDefaultValues: WaffoPancakeSettingsValues
   waffoPancakeProvisionedStoreID?: string
   waffoPancakeProvisionedProductID?: string
+  waffoPancakeWebhookTestURL?: string
+  waffoPancakeWebhookProdURL?: string
   complianceDefaults: PaymentComplianceDefaults
 }
 
@@ -236,6 +238,8 @@ export function PaymentSettingsSection({
   waffoPancakeProvisionedStoreID,
   waffoPancakeProvisionedProductID,
   complianceDefaults,
+  waffoPancakeWebhookTestURL,
+  waffoPancakeWebhookProdURL,
 }: PaymentSettingsSectionProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
@@ -761,7 +765,7 @@ export function PaymentSettingsSection({
     const filteredUpdates = isPlatformRoot
       ? updates
       : updates.filter((item) => isTenantOptionKey(item.key))
-    const canSaveWaffoPancake = isPlatformRoot && hasWaffoPancakeChanges
+    const canSaveWaffoPancake = hasWaffoPancakeChanges
 
     if (filteredUpdates.length === 0 && !canSaveWaffoPancake) {
       toast.info(t('No changes to save'))
@@ -937,25 +941,13 @@ export function PaymentSettingsSection({
           />
           <Tabs defaultValue='general' className='min-w-0'>
             <div className='overflow-x-auto pb-1'>
-              <TabsList
-                className={
-                  isPlatformRoot
-                    ? 'grid min-w-[44rem] grid-cols-6'
-                    : 'grid min-w-[30rem] grid-cols-4'
-                }
-              >
+              <TabsList className='grid min-w-[44rem] grid-cols-6'>
                 <TabsTrigger value='general'>{t('General')}</TabsTrigger>
                 <TabsTrigger value='epay'>Epay</TabsTrigger>
                 <TabsTrigger value='stripe'>{t('Stripe')}</TabsTrigger>
                 <TabsTrigger value='creem'>Creem</TabsTrigger>
-                {isPlatformRoot && (
-                  <>
-                    <TabsTrigger value='waffo-pancake'>
-                      Waffo Pancake
-                    </TabsTrigger>
-                    <TabsTrigger value='waffo'>Waffo</TabsTrigger>
-                  </>
-                )}
+                <TabsTrigger value='waffo-pancake'>Waffo Pancake</TabsTrigger>
+                <TabsTrigger value='waffo'>Waffo</TabsTrigger>
               </TabsList>
             </div>
 
@@ -1412,10 +1404,7 @@ export function PaymentSettingsSection({
               </div>
             </TabsContent>
 
-            <TabsContent
-              value='stripe'
-              className={paymentTabContentClassName}
-            >
+            <TabsContent value='stripe' className={paymentTabContentClassName}>
               <div className='space-y-4'>
                 <div>
                   <h3 className='text-lg font-medium'>{t('Stripe Gateway')}</h3>
@@ -1766,13 +1755,13 @@ export function PaymentSettingsSection({
               </div>
             </TabsContent>
 
-            {isPlatformRoot && (
-              <>
-                <TabsContent
-                  value='waffo-pancake'
-                  className={paymentTabContentClassName}
-                >
+            <TabsContent
+              value='waffo-pancake'
+              className={paymentTabContentClassName}
+            >
               <WaffoPancakeSettingsSection
+                webhookTestURL={waffoPancakeWebhookTestURL}
+                webhookProdURL={waffoPancakeWebhookProdURL}
                 defaultValues={waffoPancakeDefaultValues}
                 values={waffoPancakeValues}
                 onValueChange={setWaffoPancakeValue}
@@ -1790,8 +1779,6 @@ export function PaymentSettingsSection({
                 onPayMethodsChange={setWaffoPayMethods}
               />
             </TabsContent>
-              </>
-            )}
           </Tabs>
         </SettingsForm>
       </Form>

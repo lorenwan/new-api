@@ -50,6 +50,8 @@ export interface WaffoPancakeBinding {
 }
 
 interface Props {
+  webhookTestURL?: string
+  webhookProdURL?: string
   defaultValues: WaffoPancakeSettingsValues
   values: WaffoPancakeSettingsValues
   onValueChange: <K extends keyof WaffoPancakeSettingsValues>(
@@ -67,6 +69,8 @@ const DEFAULT_NEW_PRODUCT_NAME = 'new-api-charge-product'
 const DEFAULT_NEW_PAIR_NAME = `${DEFAULT_NEW_STORE_NAME} + ${DEFAULT_NEW_PRODUCT_NAME}`
 
 export function WaffoPancakeSettingsSection({
+  webhookTestURL,
+  webhookProdURL,
   defaultValues,
   values,
   onValueChange,
@@ -394,13 +398,15 @@ export function WaffoPancakeSettingsSection({
             <li>
               {t('Webhook URL (Test):')}{' '}
               <code className='rounded bg-blue-100 px-1 py-0.5 text-xs dark:bg-blue-900'>
-                {'<ServerAddress>/api/waffo-pancake/webhook/test'}
+                {webhookTestURL ??
+                  '<ServerAddress>/api/waffo-pancake/webhook/test'}
               </code>
             </li>
             <li>
               {t('Webhook URL (Production):')}{' '}
               <code className='rounded bg-blue-100 px-1 py-0.5 text-xs dark:bg-blue-900'>
-                {'<ServerAddress>/api/waffo-pancake/webhook/prod'}
+                {webhookProdURL ??
+                  '<ServerAddress>/api/waffo-pancake/webhook/prod'}
               </code>
             </li>
             <li>

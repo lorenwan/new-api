@@ -106,6 +106,10 @@ func isTenantSettingsRoute(c *gin.Context) bool {
 	switch c.FullPath() {
 	case "/api/option/":
 		return c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPut
+	case "/api/option/waffo-pancake/catalog":
+		return c.Request.Method == http.MethodGet
+	case "/api/option/waffo-pancake/pair", "/api/option/waffo-pancake/save":
+		return c.Request.Method == http.MethodPost
 	case "/api/option/model_pricing":
 		return c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPatch
 	case "/api/option/model_pricing/issues", "/api/ratio_sync/channels":
@@ -142,7 +146,9 @@ func isTenantPaymentRoute(c *gin.Context) bool {
 	case "/api/user/topup/self", "/api/user/topup":
 		return c.Request.Method == http.MethodGet
 	case "/api/user/topup/complete", "/api/user/pay", "/api/user/amount",
-		"/api/user/stripe/pay", "/api/user/stripe/amount", "/api/user/creem/pay":
+		"/api/user/stripe/pay", "/api/user/stripe/amount", "/api/user/creem/pay",
+		"/api/user/waffo/pay", "/api/user/waffo/amount",
+		"/api/user/waffo-pancake/pay", "/api/user/waffo-pancake/amount":
 		return c.Request.Method == http.MethodPost
 	default:
 		return false
