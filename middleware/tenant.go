@@ -14,7 +14,7 @@ import (
 func RejectUnmigratedTenantRoutes() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		tenant, hasTenant := c.GetQuery("tenant")
-		if hasTenant && (c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && !isTenantSettingsRoute(c) && c.FullPath() != "/api/notice" && tenant != "default")) {
+		if hasTenant && (c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && !isTenantSettingsRoute(c) && c.FullPath() != "/api/notice" && c.FullPath() != "/api/status" && tenant != "default")) {
 			abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
 			return
 		}
