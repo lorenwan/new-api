@@ -43,6 +43,7 @@ func GetStatus(c *gin.Context) {
 	// Site status and brand fields are shared. Tenant notice, help, navigation
 	// visibility and chat presets come from the explicitly requested tenant.
 	tenantValues := map[string]string{}
+	tenantScoped := false
 	if slug, explicit := c.GetQuery("tenant"); explicit {
 		var tenant model.Tenant
 		if err := model.DB.Where("slug = ? AND status = ?", slug, common.UserStatusEnabled).First(&tenant).Error; err != nil {
@@ -55,6 +56,7 @@ func GetStatus(c *gin.Context) {
 			return
 		}
 		tenantValues = values
+		tenantScoped = true
 	}
 
 	cs := console_setting.GetConsoleSetting()
@@ -147,7 +149,10 @@ func GetStatus(c *gin.Context) {
 	}
 
 	// Tenant-owned console content and module visibility come from the target
-	// tenant. A key the tenant never customized keeps the shared program value.
+	// tenant. A key the tenant never customized keeps the shared program value;
+	// module visibility has no built-in option entry, so a tenant without a
+	// stored row serves the program defaults (an empty value) instead of the
+	// default tenant's backfilled customization in the platform option map.
 	for _, entry := range []struct {
 		statusKey string
 		optionKey string
@@ -157,6 +162,8 @@ func GetStatus(c *gin.Context) {
 	} {
 		if raw, ok := tenantValues[entry.optionKey]; ok {
 			data[entry.statusKey] = raw
+		} else if tenantScoped {
+			data[entry.statusKey] = ""
 		}
 	}
 	if raw, ok := tenantValues["Chats"]; ok {

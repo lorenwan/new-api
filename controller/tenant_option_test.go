@@ -258,6 +258,63 @@ func fetchNoticeData(t *testing.T, router *gin.Engine, url string) string {
 	return payload.Data
 }
 
+// Module visibility has no built-in option entry, so a tenant without its own
+// configuration must serve the program built-in defaults instead of falling
+// back to the default tenant's backfilled customization.
+func TestStatusTenantModuleVisibilityStartsFromProgramDefaults(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.Tenant{}, &model.TenantOption{}, &model.Option{}, &model.SystemTask{}))
+	oldDB := model.DB
+	model.DB = db
+	t.Cleanup(func() { model.DB = oldDB })
+	defaultTenant := model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&defaultTenant).Error)
+	b := model.Tenant{Slug: "b", Name: "B", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&b).Error)
+	previousRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = previousRedis })
+
+	// Startup order: built-ins are captured before stored options load, and
+	// module visibility only enters the option map through a later save.
+	common.OptionMapRWMutex.Lock()
+	oldOptions := common.OptionMap
+	common.OptionMap = map[string]string{"Notice": "", "SystemName": "platform"}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = oldOptions
+		common.OptionMapRWMutex.Unlock()
+	})
+	model.CaptureTenantOptionDefaults()
+	// The operator customizes the default tenant's header nav; the dual write
+	// also refreshes the platform option map, like a legacy save does.
+	require.NoError(t, model.UpdateDefaultTenantOption("HeaderNavModules", `{"home":false,"pricing":{"enabled":false}}`))
+	require.NoError(t, model.UpdateDefaultTenantOption("SidebarModulesAdmin", `{"console":{"enabled":false}}`))
+
+	router := gin.New()
+	router.GET("/api/status", GetStatus)
+	custom := `{"home":false,"pricing":{"enabled":false}}`
+	for _, url := range []string{"/api/status", "/api/status?tenant=default"} {
+		data := fetchStatusData(t, router, url)
+		assert.JSONEq(t, custom, data["HeaderNavModules"].(string), url)
+		assert.JSONEq(t, `{"console":{"enabled":false}}`, data["SidebarModulesAdmin"].(string), url)
+	}
+
+	// Tenant B never configured module visibility and serves the program
+	// built-in defaults, not the default tenant's customization.
+	data := fetchStatusData(t, router, "/api/status?tenant=b")
+	assert.Equal(t, "", data["HeaderNavModules"])
+	assert.Equal(t, "", data["SidebarModulesAdmin"])
+
+	// Once B saves its own values, B reads its own.
+	require.NoError(t, model.UpdateTenantOption(b.ID, "HeaderNavModules", `{"home":true,"pricing":{"enabled":false}}`))
+	data = fetchStatusData(t, router, "/api/status?tenant=b")
+	assert.JSONEq(t, `{"home":true,"pricing":{"enabled":false}}`, data["HeaderNavModules"].(string))
+}
+
 // A saved tenant setting is read back by its consumer in that tenant and not
 // by another tenant: the public status and notice endpoints resolve the
 // requested tenant's stored values.
