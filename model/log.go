@@ -252,6 +252,10 @@ func RecordOperationAuditLog(logUserId, actorRole int, content string, ip string
 }
 
 func RecordTopupLog(userId int, content *common.Message, callerIp string, paymentMethod string, callbackPaymentMethod string) {
+	RecordTopupLogForTenant(0, userId, content, callerIp, paymentMethod, callbackPaymentMethod)
+}
+
+func RecordTopupLogForTenant(tenantID int, userId int, content *common.Message, callerIp string, paymentMethod string, callbackPaymentMethod string) {
 	username, _ := GetUsernameById(userId, false)
 	other := NewLogOther()
 	other.MergeAdmin(map[string]any{
@@ -263,6 +267,7 @@ func RecordTopupLog(userId int, content *common.Message, callerIp string, paymen
 		"version":                 common.Version,
 	})
 	log := &Log{
+		TenantID:  resolveEffectiveTenantID(DB, tenantID),
 		UserId:    userId,
 		Username:  username,
 		CreatedAt: common.GetTimestamp(),

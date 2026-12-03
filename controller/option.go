@@ -98,13 +98,22 @@ func GetOptions(c *gin.Context) {
 			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
 			return
 		}
-		options := make([]*model.Option, 0, len(values))
+		options := make([]*model.Option, 0, len(values)+4)
 		for key, value := range values {
 			if isSensitiveOptionKey(key) {
 				continue
 			}
 			options = append(options, &model.Option{Key: key, Value: value})
 		}
+		// Payment compliance terms are confirmed once at the platform level;
+		// expose read-only status so tenant payment settings reflect availability.
+		paymentSetting := operation_setting.GetPaymentSetting()
+		options = append(options,
+			&model.Option{Key: "payment_setting.compliance_confirmed", Value: strconv.FormatBool(paymentSetting.ComplianceConfirmed)},
+			&model.Option{Key: "payment_setting.compliance_terms_version", Value: paymentSetting.ComplianceTermsVersion},
+			&model.Option{Key: "payment_setting.compliance_confirmed_at", Value: strconv.FormatInt(paymentSetting.ComplianceConfirmedAt, 10)},
+			&model.Option{Key: "payment_setting.compliance_confirmed_by", Value: strconv.Itoa(paymentSetting.ComplianceConfirmedBy)},
+		)
 		common.ApiSuccess(c, options)
 		return
 	}

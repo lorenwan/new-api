@@ -58,8 +58,10 @@ import { Textarea } from '@/components/ui/textarea'
 import { getPaymentErrorTranslation } from '@/features/wallet/lib/payment'
 import { handleServerError } from '@/lib/handle-server-error'
 import { cn } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { confirmPaymentCompliance } from '../api'
+import { isTenantOptionKey } from '../option-scope'
 import {
   SettingsForm,
   SettingsSwitchContent,
@@ -238,6 +240,9 @@ export function PaymentSettingsSection({
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const updateOption = useUpdateOption()
+  const isPlatformRoot = useAuthStore(
+    (s) => s.auth.user?.platform_root !== false
+  )
   const initialFormValues = React.useMemo<PaymentFormValues>(
     () => ({
       ...defaultValues,
@@ -753,16 +758,21 @@ export function PaymentSettingsSection({
       waffoPancakeSelection.storeID !== waffoPancakeSavedBinding.storeID ||
       waffoPancakeSelection.productID !== waffoPancakeSavedBinding.productID
 
-    if (updates.length === 0 && !hasWaffoPancakeChanges) {
+    const filteredUpdates = isPlatformRoot
+      ? updates
+      : updates.filter((item) => isTenantOptionKey(item.key))
+    const canSaveWaffoPancake = isPlatformRoot && hasWaffoPancakeChanges
+
+    if (filteredUpdates.length === 0 && !canSaveWaffoPancake) {
       toast.info(t('No changes to save'))
       return
     }
 
-    for (const update of updates) {
+    for (const update of filteredUpdates) {
       await updateOption.mutateAsync(update)
     }
 
-    if (!hasWaffoPancakeChanges) {
+    if (!canSaveWaffoPancake) {
       return
     }
 
@@ -864,16 +874,18 @@ export function PaymentSettingsSection({
               </ol>
             </div>
           </AlertDescription>
-          <AlertAction>
-            <Button
-              type='button'
-              size='sm'
-              variant='destructive'
-              onClick={() => setShowComplianceDialog(true)}
-            >
-              {t('Confirm compliance')}
-            </Button>
-          </AlertAction>
+          {isPlatformRoot && (
+            <AlertAction>
+              <Button
+                type='button'
+                size='sm'
+                variant='destructive'
+                onClick={() => setShowComplianceDialog(true)}
+              >
+                {t('Confirm compliance')}
+              </Button>
+            </AlertAction>
+          )}
         </Alert>
       ) : (
         <Alert className='mb-6'>
@@ -925,13 +937,25 @@ export function PaymentSettingsSection({
           />
           <Tabs defaultValue='general' className='min-w-0'>
             <div className='overflow-x-auto pb-1'>
-              <TabsList className='grid min-w-[44rem] grid-cols-6'>
+              <TabsList
+                className={
+                  isPlatformRoot
+                    ? 'grid min-w-[44rem] grid-cols-6'
+                    : 'grid min-w-[16rem] grid-cols-2'
+                }
+              >
                 <TabsTrigger value='general'>{t('General')}</TabsTrigger>
                 <TabsTrigger value='epay'>Epay</TabsTrigger>
-                <TabsTrigger value='stripe'>{t('Stripe')}</TabsTrigger>
-                <TabsTrigger value='creem'>Creem</TabsTrigger>
-                <TabsTrigger value='waffo-pancake'>Waffo Pancake</TabsTrigger>
-                <TabsTrigger value='waffo'>Waffo</TabsTrigger>
+                {isPlatformRoot && (
+                  <>
+                    <TabsTrigger value='stripe'>{t('Stripe')}</TabsTrigger>
+                    <TabsTrigger value='creem'>Creem</TabsTrigger>
+                    <TabsTrigger value='waffo-pancake'>
+                      Waffo Pancake
+                    </TabsTrigger>
+                    <TabsTrigger value='waffo'>Waffo</TabsTrigger>
+                  </>
+                )}
               </TabsList>
             </div>
 
@@ -1388,7 +1412,12 @@ export function PaymentSettingsSection({
               </div>
             </TabsContent>
 
-            <TabsContent value='stripe' className={paymentTabContentClassName}>
+            {isPlatformRoot && (
+              <>
+                <TabsContent
+                  value='stripe'
+                  className={paymentTabContentClassName}
+                >
               <div className='space-y-4'>
                 <div>
                   <h3 className='text-lg font-medium'>{t('Stripe Gateway')}</h3>
@@ -1761,6 +1790,8 @@ export function PaymentSettingsSection({
                 onPayMethodsChange={setWaffoPayMethods}
               />
             </TabsContent>
+              </>
+            )}
           </Tabs>
         </SettingsForm>
       </Form>

@@ -370,6 +370,7 @@ describe('tenant settings navigation', () => {
       '/system-settings/site/sidebar-modules',
       '/system-settings/billing/model-pricing',
       '/system-settings/billing/group-pricing',
+      '/system-settings/billing/payment',
       '/system-settings/billing/checkin',
       '/system-settings/content/announcements',
       '/system-settings/content/api-info',

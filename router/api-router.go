@@ -218,6 +218,9 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/subscription/epay/notify", controller.SubscriptionEpayNotify)
 		apiRouter.GET("/subscription/epay/return", controller.SubscriptionEpayReturn)
 		apiRouter.POST("/subscription/epay/return", anonymousRequestBodyLimit, controller.SubscriptionEpayReturn)
+		// Per-merchant tenant payment callbacks (no auth)
+		apiRouter.POST("/payment/callback/:merchant_ref/:operation", anonymousRequestBodyLimit, controller.TenantPaymentCallback)
+		apiRouter.GET("/payment/callback/:merchant_ref/:operation", controller.TenantPaymentCallback)
 		optionRoute := apiRouter.Group("/option")
 		optionRoute.Use(middleware.RootAuth())
 		{

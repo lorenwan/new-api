@@ -358,6 +358,7 @@ func migrateDB() error {
 		&TenantMembership{},
 		&TenantUserAccount{},
 		&TenantOption{},
+		&TenantPaymentMerchant{},
 		&UserSession{},
 		&AuthFlow{},
 		&ExternalIdentityClaim{},

@@ -440,3 +440,82 @@ func TestTenantLogAndQuotaDataMigrationThreeDatabaseMatrix(t *testing.T) {
 		})
 	}
 }
+
+func TestTenantPaymentMerchantAndTopUpMigrationThreeDatabaseMatrix(t *testing.T) {
+	dialects := []string{"sqlite", "mysql", "postgres"}
+	for _, dialect := range dialects {
+		t.Run(dialect+"/fresh", func(t *testing.T) {
+			db := openIsolatedCatalogTestDB(t, dialect)
+			recorder := &migrationSQLRecorder{}
+			migDB := db.Session(&gorm.Session{Logger: recorder})
+			require.NoError(t, migDB.AutoMigrate(&TenantPaymentMerchant{}, &TopUp{}))
+			_ = recorder.schemaMutations()
+			secondPass := db.Session(&gorm.Session{Logger: &migrationSQLRecorder{}})
+			require.NoError(t, secondPass.AutoMigrate(&TenantPaymentMerchant{}, &TopUp{}))
+			assert.Empty(t, secondPass.Logger.(*migrationSQLRecorder).schemaMutations(), "second AutoMigrate on fresh %s DB must emit zero DDL", dialect)
+			assert.True(t, db.Migrator().HasIndex(&TenantPaymentMerchant{}, "uk_tenant_payment_merchant_callback_ref"))
+			assert.True(t, db.Migrator().HasIndex(&TenantPaymentMerchant{}, "idx_tenant_payment_merchants_lookup"))
+			assert.True(t, db.Migrator().HasIndex(&TopUp{}, "idx_top_ups_tenant_user_create"))
+			assert.True(t, db.Migrator().HasIndex(&TopUp{}, "idx_top_ups_tenant_create"))
+
+			require.NoError(t, db.Create(&TenantPaymentMerchant{
+				TenantID:    2,
+				Provider:    PaymentProviderEpay,
+				Environment: MerchantEnvLive,
+				CallbackRef: "pm_dup_ref",
+				Config:      "{}",
+				Status:      MerchantStatusActive,
+			}).Error)
+			err := db.Create(&TenantPaymentMerchant{
+				TenantID:    3,
+				Provider:    PaymentProviderEpay,
+				Environment: MerchantEnvLive,
+				CallbackRef: "pm_dup_ref",
+				Config:      "{}",
+				Status:      MerchantStatusActive,
+			}).Error
+			require.Error(t, err, "duplicate callback_ref must be rejected on %s", dialect)
+		})
+
+		t.Run(dialect+"/upgrade_from_rc52", func(t *testing.T) {
+			db := openIsolatedCatalogTestDB(t, dialect)
+			type legacyTopUp struct {
+				Id              int     `json:"id"`
+				UserId          int     `json:"user_id" gorm:"index"`
+				Amount          int64   `json:"amount"`
+				Money           float64 `json:"money"`
+				TradeNo         string  `json:"trade_no" gorm:"unique;type:varchar(255);index"`
+				PaymentMethod   string  `json:"payment_method" gorm:"type:varchar(50)"`
+				PaymentProvider string  `json:"payment_provider" gorm:"type:varchar(50);default:''"`
+				CreateTime      int64   `json:"create_time"`
+				CompleteTime    int64   `json:"complete_time"`
+				Status          string  `json:"status"`
+			}
+			require.NoError(t, db.Table("top_ups").AutoMigrate(&legacyTopUp{}))
+			require.NoError(t, db.Table("top_ups").Create(&legacyTopUp{
+				UserId:          10,
+				Amount:          5,
+				Money:           36.5,
+				TradeNo:         "LEGACY_EPAY_001",
+				PaymentMethod:   "alipay",
+				PaymentProvider: PaymentProviderEpay,
+				CreateTime:      1700000000,
+				Status:          common.TopUpStatusPending,
+			}).Error)
+
+			require.NoError(t, db.AutoMigrate(&TenantPaymentMerchant{}, &TopUp{}))
+			secondPass := db.Session(&gorm.Session{Logger: &migrationSQLRecorder{}})
+			require.NoError(t, secondPass.AutoMigrate(&TenantPaymentMerchant{}, &TopUp{}))
+			assert.Empty(t, secondPass.Logger.(*migrationSQLRecorder).schemaMutations(), "second AutoMigrate after %s upgrade must emit zero DDL", dialect)
+
+			var migrated TopUp
+			require.NoError(t, db.Where("trade_no = ?", "LEGACY_EPAY_001").First(&migrated).Error)
+			assert.Equal(t, 0, migrated.TenantID)
+			assert.Equal(t, 0, migrated.PaymentMerchantID)
+			assert.Equal(t, common.TopUpStatusPending, migrated.Status)
+
+			err := db.Create(&TopUp{UserId: 11, Amount: 1, Money: 7.3, TradeNo: "LEGACY_EPAY_001", Status: common.TopUpStatusPending}).Error
+			require.Error(t, err, "trade_no uniqueness must remain enforced on %s", dialect)
+		})
+	}
+}

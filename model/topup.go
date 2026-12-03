@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -13,16 +14,18 @@ import (
 )
 
 type TopUp struct {
-	Id              int     `json:"id"`
-	UserId          int     `json:"user_id" gorm:"index"`
-	Amount          int64   `json:"amount"`
-	Money           float64 `json:"money"`
-	TradeNo         string  `json:"trade_no" gorm:"unique;type:varchar(255);index"`
-	PaymentMethod   string  `json:"payment_method" gorm:"type:varchar(50)"`
-	PaymentProvider string  `json:"payment_provider" gorm:"type:varchar(50);default:''"`
-	CreateTime      int64   `json:"create_time"`
-	CompleteTime    int64   `json:"complete_time"`
-	Status          string  `json:"status"`
+	Id                int     `json:"id"`
+	TenantID          int     `json:"tenant_id" gorm:"not null;default:0;index:idx_top_ups_tenant_user_create,priority:1;index:idx_top_ups_tenant_create,priority:1"`
+	PaymentMerchantID int     `json:"payment_merchant_id" gorm:"not null;default:0;index"`
+	UserId            int     `json:"user_id" gorm:"index;index:idx_top_ups_tenant_user_create,priority:2"`
+	Amount            int64   `json:"amount"`
+	Money             float64 `json:"money"`
+	TradeNo           string  `json:"trade_no" gorm:"unique;type:varchar(255);index"`
+	PaymentMethod     string  `json:"payment_method" gorm:"type:varchar(50)"`
+	PaymentProvider   string  `json:"payment_provider" gorm:"type:varchar(50);default:''"`
+	CreateTime        int64   `json:"create_time" gorm:"index:idx_top_ups_tenant_user_create,priority:3;index:idx_top_ups_tenant_create,priority:2"`
+	CompleteTime      int64   `json:"complete_time"`
+	Status            string  `json:"status"`
 }
 
 const (
@@ -43,9 +46,12 @@ const (
 )
 
 var (
-	ErrPaymentMethodMismatch = errors.New("payment method mismatch")
-	ErrTopUpNotFound         = errors.New("topup not found")
-	ErrTopUpStatusInvalid    = errors.New("topup status invalid")
+	ErrPaymentMethodMismatch   = errors.New("payment method mismatch")
+	ErrPaymentMerchantMismatch = errors.New("payment merchant mismatch")
+	ErrPaymentAmountMismatch   = errors.New("payment amount mismatch")
+	ErrPaymentTenantMismatch   = errors.New("payment tenant mismatch")
+	ErrTopUpNotFound           = errors.New("topup not found")
+	ErrTopUpStatusInvalid      = errors.New("topup status invalid")
 	// The quota errors reach the web console, so they carry message keys.
 	ErrInvalidTopUpQuota        error = common.NewMessage("Invalid top-up quota")
 	ErrTopUpQuotaLimitExceeded  error = common.NewMessage("Top-up quota limit exceeded")
@@ -82,6 +88,55 @@ func ValidateTopUpQuotaCapacity(userId int, creditedQuota int) error {
 		return ErrTopUpQuotaLimitExceeded
 	}
 	return nil
+}
+
+func ValidateTopUpQuotaCapacityForTenant(tenantID int, isDefault bool, userId int, creditedQuota int) error {
+	if isDefault || tenantID <= 0 {
+		return ValidateTopUpQuotaCapacity(userId, creditedQuota)
+	}
+	maxCurrentQuota, err := topUpQuotaMaxCurrent(creditedQuota)
+	if err != nil {
+		return err
+	}
+	var account TenantUserAccount
+	err = DB.Select("quota").Where("tenant_id = ? AND user_id = ?", tenantID, userId).First(&account).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	if account.Quota > maxCurrentQuota {
+		return ErrTopUpQuotaLimitExceeded
+	}
+	return nil
+}
+
+func creditTopUpQuotaForTenant(tx *gorm.DB, tenantID int, isDefault bool, userId int, creditedQuota int) error {
+	if tenantID <= 0 {
+		return creditTopUpQuota(tx, userId, creditedQuota, nil)
+	}
+	err := creditTenantWallet(tx, tenantID, userId, creditedQuota, isDefault)
+	if errors.Is(err, ErrWalletQuotaLimitExceeded) {
+		return ErrTopUpQuotaLimitExceeded
+	}
+	return err
+}
+
+func isDefaultTenantOrder(tx *gorm.DB, orderTenantID int) bool {
+	if orderTenantID <= 0 {
+		return true
+	}
+	defID, err := defaultTenantID(tx)
+	return err == nil && defID > 0 && orderTenantID == defID
+}
+
+func orderMatchesCallbackTenant(tx *gorm.DB, orderTenantID int, expectedTenantID int, legacyCallback bool) bool {
+	if legacyCallback {
+		return isDefaultTenantOrder(tx, orderTenantID)
+	}
+	targetIsDefault := expectedTenantID <= 0 || isDefaultTenantOrder(tx, expectedTenantID)
+	return matchesTenantID(orderTenantID, expectedTenantID, targetIsDefault)
 }
 
 // creditTopUpQuota atomically enforces the wallet ceiling while adding quota.
@@ -175,6 +230,10 @@ func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, ta
 // alreadyDone=true 表示订单此前已完成，本次为幂等重复回调。
 // 进程内的 LockOrder 只是优化，正确性由本函数的数据库行锁保证。
 func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (alreadyDone bool, err error) {
+	return RechargeEpayWithVerification(tradeNo, actualPaymentMethod, callerIp, 0, 0, "", true)
+}
+
+func RechargeEpayWithVerification(tradeNo string, actualPaymentMethod string, callerIp string, expectedTenantID int, expectedMerchantID int, callbackMoney string, legacyCallback bool) (alreadyDone bool, err error) {
 	if tradeNo == "" {
 		return false, errors.New("payment order number not provided")
 	}
@@ -185,6 +244,8 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 	}
 
 	var quotaToAdd int
+	var creditTenantID int
+	var creditIsDefault bool
 	topUp := &TopUp{}
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		if err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error; err != nil {
@@ -192,6 +253,21 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		}
 		if topUp.PaymentProvider != PaymentProviderEpay {
 			return ErrPaymentMethodMismatch
+		}
+		if !orderMatchesCallbackTenant(tx, topUp.TenantID, expectedTenantID, legacyCallback) {
+			return ErrPaymentTenantMismatch
+		}
+		if expectedMerchantID > 0 && topUp.PaymentMerchantID > 0 && topUp.PaymentMerchantID != expectedMerchantID {
+			return ErrPaymentMerchantMismatch
+		}
+		if !legacyCallback && topUp.TenantID > 0 && expectedMerchantID == 0 {
+			return ErrPaymentMerchantMismatch
+		}
+		if callbackMoney != "" || !legacyCallback {
+			parsedMoney, parseErr := decimal.NewFromString(strings.TrimSpace(callbackMoney))
+			if parseErr != nil || parsedMoney.Round(2).Cmp(decimal.NewFromFloat(topUp.Money).Round(2)) != 0 {
+				return ErrPaymentAmountMismatch
+			}
 		}
 		if topUp.Status == common.TopUpStatusSuccess {
 			alreadyDone = true
@@ -210,15 +286,22 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		if quotaErr != nil || quotaToAdd <= 0 {
 			return ErrInvalidTopUpQuota
 		}
+		creditTenantID = resolveEffectiveTenantID(tx, topUp.TenantID)
+		creditIsDefault = isDefaultTenantOrder(tx, creditTenantID)
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
 		if err := tx.Save(topUp).Error; err != nil {
 			return err
 		}
-		return creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil)
+		return creditTopUpQuotaForTenant(tx, creditTenantID, creditIsDefault, topUp.UserId, quotaToAdd)
 	})
 	if err != nil {
-		if !errors.Is(err, ErrTopUpNotFound) && !errors.Is(err, ErrPaymentMethodMismatch) && !errors.Is(err, ErrTopUpStatusInvalid) {
+		if !errors.Is(err, ErrTopUpNotFound) &&
+			!errors.Is(err, ErrPaymentMethodMismatch) &&
+			!errors.Is(err, ErrPaymentMerchantMismatch) &&
+			!errors.Is(err, ErrPaymentAmountMismatch) &&
+			!errors.Is(err, ErrPaymentTenantMismatch) &&
+			!errors.Is(err, ErrTopUpStatusInvalid) {
 			common.SysError(common.LogText("epay topup failed: %s", err.Error()))
 		}
 		return false, err
@@ -226,10 +309,12 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 	if alreadyDone {
 		return true, nil
 	}
-	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, common.LogText("epay topup"))
+	if creditIsDefault {
+		syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, common.LogText("epay topup"))
+	}
 
-	common.SysLog(common.LogText("Epay top-up succeeded trade_no=%s user_id=%d quota_to_add=%d money=%.2f", topUp.TradeNo, topUp.UserId, quotaToAdd, topUp.Money))
-	RecordTopupLog(topUp.UserId, common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", topUp.Money)}), callerIp, topUp.PaymentMethod, PaymentProviderEpay)
+	common.SysLog(common.LogText("Epay top-up succeeded tenant_id=%d trade_no=%s user_id=%d quota_to_add=%d money=%.2f", creditTenantID, topUp.TradeNo, topUp.UserId, quotaToAdd, topUp.Money))
+	RecordTopupLogForTenant(creditTenantID, topUp.UserId, common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", topUp.Money)}), callerIp, topUp.PaymentMethod, PaymentProviderEpay)
 	return false, nil
 }
 
@@ -298,6 +383,11 @@ func topUpQueryCutoff() int64 {
 }
 
 func GetUserTopUps(userId int, pageInfo *common.PageInfo) (topups []*TopUp, total int64, err error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetUserTopUpsForTenant(tenantID, isDefault, userId, pageInfo)
+}
+
+func GetUserTopUpsForTenant(tenantID int, isDefault bool, userId int, pageInfo *common.PageInfo) (topups []*TopUp, total int64, err error) {
 	// Start transaction
 	tx := DB.Begin()
 	if tx.Error != nil {
@@ -310,16 +400,20 @@ func GetUserTopUps(userId int, pageInfo *common.PageInfo) (topups []*TopUp, tota
 	}()
 
 	cutoff := topUpQueryCutoff()
+	query := applyTenantFilter(tx.Model(&TopUp{}), "", tenantID, isDefault).
+		Where("user_id = ? AND create_time >= ?", userId, cutoff)
 
 	// Get total count within transaction
-	err = tx.Model(&TopUp{}).Where("user_id = ? AND create_time >= ?", userId, cutoff).Count(&total).Error
+	err = query.Count(&total).Error
 	if err != nil {
 		tx.Rollback()
 		return nil, 0, err
 	}
 
 	// Get paginated topups within same transaction
-	err = tx.Where("user_id = ? AND create_time >= ?", userId, cutoff).Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error
+	err = applyTenantFilter(tx.Model(&TopUp{}), "", tenantID, isDefault).
+		Where("user_id = ? AND create_time >= ?", userId, cutoff).
+		Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error
 	if err != nil {
 		tx.Rollback()
 		return nil, 0, err
@@ -335,6 +429,11 @@ func GetUserTopUps(userId int, pageInfo *common.PageInfo) (topups []*TopUp, tota
 
 // GetAllTopUps 获取全平台的充值记录（管理员使用，不限制时间窗口）
 func GetAllTopUps(pageInfo *common.PageInfo) (topups []*TopUp, total int64, err error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetAllTopUpsForTenant(tenantID, isDefault, pageInfo)
+}
+
+func GetAllTopUpsForTenant(tenantID int, isDefault bool, pageInfo *common.PageInfo) (topups []*TopUp, total int64, err error) {
 	tx := DB.Begin()
 	if tx.Error != nil {
 		return nil, 0, tx.Error
@@ -345,12 +444,12 @@ func GetAllTopUps(pageInfo *common.PageInfo) (topups []*TopUp, total int64, err 
 		}
 	}()
 
-	if err = tx.Model(&TopUp{}).Count(&total).Error; err != nil {
+	if err = applyTenantFilter(tx.Model(&TopUp{}), "", tenantID, isDefault).Count(&total).Error; err != nil {
 		tx.Rollback()
 		return nil, 0, err
 	}
 
-	if err = tx.Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error; err != nil {
+	if err = applyTenantFilter(tx.Model(&TopUp{}), "", tenantID, isDefault).Order("id desc").Limit(pageInfo.GetPageSize()).Offset(pageInfo.GetStartIdx()).Find(&topups).Error; err != nil {
 		tx.Rollback()
 		return nil, 0, err
 	}
@@ -368,6 +467,11 @@ const searchTopUpCountHardLimit = 10000
 
 // SearchUserTopUps 按订单号搜索某用户的充值记录
 func SearchUserTopUps(userId int, keyword string, pageInfo *common.PageInfo) (topups []*TopUp, total int64, err error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return SearchUserTopUpsForTenant(tenantID, isDefault, userId, keyword, pageInfo)
+}
+
+func SearchUserTopUpsForTenant(tenantID int, isDefault bool, userId int, keyword string, pageInfo *common.PageInfo) (topups []*TopUp, total int64, err error) {
 	tx := DB.Begin()
 	if tx.Error != nil {
 		return nil, 0, tx.Error
@@ -378,7 +482,8 @@ func SearchUserTopUps(userId int, keyword string, pageInfo *common.PageInfo) (to
 		}
 	}()
 
-	query := tx.Model(&TopUp{}).Where("user_id = ? AND create_time >= ?", userId, topUpQueryCutoff())
+	query := applyTenantFilter(tx.Model(&TopUp{}), "", tenantID, isDefault).
+		Where("user_id = ? AND create_time >= ?", userId, topUpQueryCutoff())
 	if keyword != "" {
 		pattern, perr := sanitizeLikePattern(keyword)
 		if perr != nil {
@@ -408,6 +513,11 @@ func SearchUserTopUps(userId int, keyword string, pageInfo *common.PageInfo) (to
 
 // SearchAllTopUps 按订单号搜索全平台充值记录（管理员使用，不限制时间窗口）
 func SearchAllTopUps(keyword string, pageInfo *common.PageInfo) (topups []*TopUp, total int64, err error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return SearchAllTopUpsForTenant(tenantID, isDefault, keyword, pageInfo)
+}
+
+func SearchAllTopUpsForTenant(tenantID int, isDefault bool, keyword string, pageInfo *common.PageInfo) (topups []*TopUp, total int64, err error) {
 	tx := DB.Begin()
 	if tx.Error != nil {
 		return nil, 0, tx.Error
@@ -418,7 +528,7 @@ func SearchAllTopUps(keyword string, pageInfo *common.PageInfo) (topups []*TopUp
 		}
 	}()
 
-	query := tx.Model(&TopUp{})
+	query := applyTenantFilter(tx.Model(&TopUp{}), "", tenantID, isDefault)
 	if keyword != "" {
 		pattern, perr := sanitizeLikePattern(keyword)
 		if perr != nil {
@@ -448,6 +558,11 @@ func SearchAllTopUps(keyword string, pageInfo *common.PageInfo) (topups []*TopUp
 
 // ManualCompleteTopUp 管理员手动完成订单并给用户充值
 func ManualCompleteTopUp(tradeNo string, callerIp string) error {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return ManualCompleteTopUpForTenant(tenantID, isDefault, tradeNo, callerIp)
+}
+
+func ManualCompleteTopUpForTenant(tenantID int, isDefault bool, tradeNo string, callerIp string) error {
 	if tradeNo == "" {
 		return common.NewMessage("Order number not provided")
 	}
@@ -461,11 +576,16 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 	var quotaToAdd int
 	var payMoney float64
 	var paymentMethod string
+	var creditTenantID int
+	var creditIsDefault bool
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		topUp := &TopUp{}
 		// 行级锁，避免并发补单
 		if err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error; err != nil {
+			return common.NewMessage("Top-up order does not exist")
+		}
+		if !matchesTenantID(topUp.TenantID, tenantID, isDefault) {
 			return common.NewMessage("Top-up order does not exist")
 		}
 
@@ -495,6 +615,9 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 			return ErrInvalidTopUpQuota
 		}
 
+		creditTenantID = resolveEffectiveTenantID(tx, topUp.TenantID)
+		creditIsDefault = isDefaultTenantOrder(tx, creditTenantID)
+
 		// 标记完成
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
@@ -503,7 +626,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		}
 
 		// 增加用户额度（立即写库，保持一致性）
-		if err := creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil); err != nil {
+		if err := creditTopUpQuotaForTenant(tx, creditTenantID, creditIsDefault, topUp.UserId, quotaToAdd); err != nil {
 			return err
 		}
 
@@ -517,9 +640,15 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		return err
 	}
 
+	if quotaToAdd <= 0 {
+		return nil
+	}
+
 	// 事务外记录日志，避免阻塞
-	syncCreditUserQuotaCache(userId, quotaToAdd, common.LogText("manual topup"))
-	RecordTopupLog(userId, common.NewMessage("Administrator completed the order, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", payMoney)}), callerIp, paymentMethod, "admin")
+	if creditIsDefault {
+		syncCreditUserQuotaCache(userId, quotaToAdd, common.LogText("manual topup"))
+	}
+	RecordTopupLogForTenant(creditTenantID, userId, common.NewMessage("Administrator completed the order, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", payMoney)}), callerIp, paymentMethod, "admin")
 	return nil
 }
 func RechargeCreem(referenceId string, customerEmail string, customerName string, callerIp string) (err error) {

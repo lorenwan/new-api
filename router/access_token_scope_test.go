@@ -69,6 +69,8 @@ var accessTokenExemptRoutes = []string{
 	"POST /api/subscription/epay/notify",
 	"GET /api/subscription/epay/return",
 	"POST /api/subscription/epay/return",
+	"GET /api/payment/callback/:merchant_ref/:operation",
+	"POST /api/payment/callback/:merchant_ref/:operation",
 
 	// API key authentication (TokenAuthReadOnly).
 	"GET /api/usage/token/",

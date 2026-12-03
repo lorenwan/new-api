@@ -2,8 +2,15 @@ package common
 
 import (
 	"encoding/json"
+	"maps"
 	"sync"
 )
+
+var defaultTopupGroupRatio = map[string]float64{
+	"default": 1,
+	"vip":     1,
+	"svip":    1,
+}
 
 var topupGroupRatio = map[string]float64{
 	"default": 1,
@@ -11,6 +18,10 @@ var topupGroupRatio = map[string]float64{
 	"svip":    1,
 }
 var topupGroupRatioMutex sync.RWMutex
+
+func DefaultTopupGroupRatioCopy() map[string]float64 {
+	return maps.Clone(defaultTopupGroupRatio)
+}
 
 func TopupGroupRatio2JSONString() string {
 	topupGroupRatioMutex.RLock()

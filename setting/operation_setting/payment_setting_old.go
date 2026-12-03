@@ -6,8 +6,45 @@ This file is the old version of the payment settings file. If you need to add ne
 package operation_setting
 
 import (
+	"maps"
+
 	"github.com/QuantumNous/new-api/common"
 )
+
+var defaultPayMethods = []map[string]string{
+	{
+		"name": "支付宝",
+		"icon": "SiAlipay",
+		"type": "alipay",
+	},
+	{
+		"name": "微信",
+		"icon": "SiWechat",
+		"type": "wxpay",
+	},
+	{
+		"name":      "自定义1",
+		"icon":      "LuCreditCard",
+		"type":      "custom1",
+		"min_topup": "50",
+	},
+}
+
+func DefaultPayMethodsCopy() []map[string]string {
+	out := make([]map[string]string, 0, len(defaultPayMethods))
+	for _, m := range defaultPayMethods {
+		out = append(out, maps.Clone(m))
+	}
+	return out
+}
+
+func PayMethodsCopy() []map[string]string {
+	out := make([]map[string]string, 0, len(PayMethods))
+	for _, m := range PayMethods {
+		out = append(out, maps.Clone(m))
+	}
+	return out
+}
 
 var PayAddress = ""
 var CustomCallbackAddress = ""

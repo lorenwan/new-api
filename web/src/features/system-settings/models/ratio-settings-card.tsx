@@ -541,7 +541,7 @@ export function RatioSettingsCard({
           form={groupForm}
           onSave={saveGroupRatios}
           isSaving={updateOption.isPending}
-          showTopupRatio={isPlatformRoot}
+          showTopupRatio
         />
       )
     }

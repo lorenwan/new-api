@@ -13,10 +13,11 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/Calcium-Ion/go-epay/epay"
 	"github.com/gin-gonic/gin"
@@ -26,9 +27,20 @@ import (
 
 func GetTopUpInfo(c *gin.Context) {
 	complianceConfirmed := operation_setting.IsPaymentComplianceConfirmed()
-	if _, isDefault := resolveCatalogTenant(c); !isDefault {
+	tenantID, isDefault := resolveCatalogTenant(c)
+	epaySettings, err := model.GetTenantEpaySettings(tenantID, isDefault)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !isDefault {
+		epayEnabled := epaySettings.IsEpayTopUpEnabled(complianceConfirmed)
+		payMethods := []map[string]string{}
+		if epayEnabled {
+			payMethods = epaySettings.PayMethods
+		}
 		common.ApiSuccess(c, gin.H{
-			"enable_online_topup":              false,
+			"enable_online_topup":              epayEnabled,
 			"enable_stripe_topup":              false,
 			"enable_creem_topup":               false,
 			"enable_waffo_topup":               false,
@@ -36,7 +48,11 @@ func GetTopUpInfo(c *gin.Context) {
 			"enable_redemption":                complianceConfirmed,
 			"payment_compliance_confirmed":     complianceConfirmed,
 			"payment_compliance_terms_version": operation_setting.CurrentComplianceTermsVersion,
-			"pay_methods":                      []map[string]string{},
+			"pay_methods":                      payMethods,
+			"min_topup":                        epaySettings.MinTopUp,
+			"amount_options":                   epaySettings.AmountOptions,
+			"discount":                         epaySettings.AmountDiscount,
+			"topup_link":                       epaySettings.TopUpLink,
 		})
 		return
 	}
@@ -149,43 +165,92 @@ type AmountRequest struct {
 	Amount int64 `json:"amount"`
 }
 
-func GetEpayClient() *epay.Client {
-	if operation_setting.PayAddress == "" || operation_setting.EpayId == "" {
+func buildEpayClientFromConfig(cfg model.EpayMerchantConfig) *epay.Client {
+	if strings.TrimSpace(cfg.PayAddress) == "" || strings.TrimSpace(cfg.EpayId) == "" {
 		return nil
 	}
-	config := &epay.Config{
-		PartnerID: operation_setting.EpayId,
-		Key:       operation_setting.EpayKey,
+	epayCfg := &epay.Config{
+		PartnerID: cfg.EpayId,
+		Key:       cfg.EpayKey,
 	}
-	if paymentSetting := operation_setting.GetPaymentSetting(); paymentSetting.EpaySignType == operation_setting.EpaySignTypeRSA {
-		config.SignType = epay.SignTypeRSA
-		config.MerchantPrivateKey = paymentSetting.EpayMerchantPrivateKey
-		config.PlatformPublicKey = paymentSetting.EpayPlatformPublicKey
-	} else if operation_setting.EpayKey == "" {
+	if strings.EqualFold(cfg.SignType, operation_setting.EpaySignTypeRSA) {
+		epayCfg.SignType = epay.SignTypeRSA
+		epayCfg.MerchantPrivateKey = cfg.MerchantPrivateKey
+		epayCfg.PlatformPublicKey = cfg.PlatformPublicKey
+	} else if strings.TrimSpace(cfg.EpayKey) == "" {
 		return nil
 	}
-	withUrl, err := epay.NewClient(config, operation_setting.PayAddress)
+	withUrl, err := epay.NewClient(epayCfg, cfg.PayAddress)
 	if err != nil {
 		return nil
 	}
 	return withUrl
 }
 
+func GetEpayClient() *epay.Client {
+	settings, err := model.GetTenantEpaySettings(0, true)
+	if err != nil {
+		return nil
+	}
+	return buildEpayClientFromConfig(settings.EpayMerchantConfig)
+}
+
 func epayCallbackPartnerMatches(client *epay.Client, params map[string]string) bool {
 	if client == nil || client.Config == nil {
 		return false
 	}
-	if !strings.EqualFold(client.Config.SignType, epay.SignTypeRSA) {
-		return true
-	}
-	expectedPID := client.Config.PartnerID
-	if strings.TrimSpace(expectedPID) == "" {
+	expectedPID := strings.TrimSpace(client.Config.PartnerID)
+	if expectedPID == "" {
 		return false
 	}
-	return params["pid"] == expectedPID
+	callbackPID := strings.TrimSpace(params["pid"])
+	if !strings.EqualFold(client.Config.SignType, epay.SignTypeRSA) {
+		return callbackPID == "" || callbackPID == expectedPID
+	}
+	return callbackPID == expectedPID
+}
+
+func getCallbackAddressForSettings(cfg *model.TenantEpaySettings) string {
+	if cfg != nil && strings.TrimSpace(cfg.CustomCallbackAddress) != "" {
+		return cfg.CustomCallbackAddress
+	}
+	return system_setting.ServerAddress
+}
+
+func resolveUserGroupForTopUp(c *gin.Context, userId int, tenantID int, isDefault bool) (string, error) {
+	if c != nil {
+		if raw, ok := c.Get("tenant_scope"); ok {
+			if scope, ok := raw.(middleware.TenantScope); ok && strings.TrimSpace(scope.Group) != "" {
+				return scope.Group, nil
+			}
+		}
+	}
+	if !isDefault && tenantID > 0 {
+		var membership model.TenantMembership
+		if err := model.DB.Select("group").Where("tenant_id = ? AND user_id = ? AND status = ?", tenantID, userId, common.UserStatusEnabled).First(&membership).Error; err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(membership.Group) != "" {
+			return membership.Group, nil
+		}
+		return "default", nil
+	}
+	return model.GetUserGroup(userId, true)
 }
 
 func getPayMoney(amount int64, group string) float64 {
+	settings, err := model.GetTenantEpaySettings(0, true)
+	if err != nil {
+		settings = &model.TenantEpaySettings{
+			Price:           operation_setting.Price,
+			TopupGroupRatio: common.DefaultTopupGroupRatioCopy(),
+			AmountDiscount:  operation_setting.GetPaymentSetting().AmountDiscount,
+		}
+	}
+	return getPayMoneyForSettings(amount, group, settings)
+}
+
+func getPayMoneyForSettings(amount int64, group string, settings *model.TenantEpaySettings) float64 {
 	dAmount := decimal.NewFromInt(amount)
 	// 充值金额以“展示类型”为准：
 	// - USD/CNY: 前端传 amount 为金额单位；TOKENS: 前端传 tokens，需要换成 USD 金额
@@ -194,18 +259,20 @@ func getPayMoney(amount int64, group string) float64 {
 		dAmount = dAmount.Div(dQuotaPerUnit)
 	}
 
-	topupGroupRatio := common.GetTopupGroupRatio(group)
+	topupGroupRatio := settings.TopupGroupRatioFor(group)
 	if topupGroupRatio == 0 {
 		topupGroupRatio = 1
 	}
 
 	dTopupGroupRatio := decimal.NewFromFloat(topupGroupRatio)
-	dPrice := decimal.NewFromFloat(operation_setting.Price)
+	dPrice := decimal.NewFromFloat(settings.Price)
 	// apply optional preset discount by the original request amount (if configured), default 1.0
 	discount := 1.0
-	if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(amount)]; ok {
-		if ds > 0 {
-			discount = ds
+	if settings != nil {
+		if ds, ok := settings.AmountDiscount[int(amount)]; ok {
+			if ds > 0 {
+				discount = ds
+			}
 		}
 	}
 	dDiscount := decimal.NewFromFloat(discount)
@@ -216,7 +283,18 @@ func getPayMoney(amount int64, group string) float64 {
 }
 
 func getMinTopup() int64 {
+	settings, err := model.GetTenantEpaySettings(0, true)
+	if err != nil {
+		return getMinTopupForSettings(&model.TenantEpaySettings{MinTopUp: operation_setting.MinTopUp})
+	}
+	return getMinTopupForSettings(settings)
+}
+
+func getMinTopupForSettings(settings *model.TenantEpaySettings) int64 {
 	minTopup := operation_setting.MinTopUp
+	if settings != nil {
+		minTopup = settings.MinTopUp
+	}
 	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
 		dMinTopup := decimal.NewFromInt(int64(minTopup))
 		dQuotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
@@ -306,9 +384,13 @@ func rejectInvalidCreditedQuota(c *gin.Context, userId int, quota decimal.Decima
 }
 
 func rejectInvalidTopUpQuota(c *gin.Context, userId int, amount int64) bool {
+	return rejectInvalidTopUpQuotaForTenant(c, 0, true, userId, amount)
+}
+
+func rejectInvalidTopUpQuotaForTenant(c *gin.Context, tenantID int, isDefault bool, userId int, amount int64) bool {
 	creditedQuota, err := validateTopUpQuota(amount)
 	if err == nil {
-		err = model.ValidateTopUpQuotaCapacity(userId, creditedQuota)
+		err = model.ValidateTopUpQuotaCapacityForTenant(tenantID, isDefault, userId, creditedQuota)
 	}
 	if err != nil {
 		paymentError(c, err)
@@ -324,41 +406,70 @@ func RequestEpay(c *gin.Context) {
 		paymentError(c, common.NewMessage("Invalid parameters"))
 		return
 	}
-	if req.Amount < getMinTopup() {
-		paymentError(c, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": getMinTopup()}))
+	tenantID, isDefault := resolveCatalogTenant(c)
+	epaySettings, err := model.GetTenantEpaySettings(tenantID, isDefault)
+	if err != nil {
+		paymentError(c, common.NewMessage("Payment information has not been configured by administrator"))
+		return
+	}
+	minTopup := getMinTopupForSettings(epaySettings)
+	if req.Amount < minTopup {
+		paymentError(c, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": minTopup}))
 		return
 	}
 	id := c.GetInt("id")
-	if rejectInvalidTopUpQuota(c, id, req.Amount) {
+	if rejectInvalidTopUpQuotaForTenant(c, tenantID, isDefault, id, req.Amount) {
 		return
 	}
 
-	group, err := model.GetUserGroup(id, true)
+	group, err := resolveUserGroupForTopUp(c, id, tenantID, isDefault)
 	if err != nil {
 		paymentError(c, common.NewMessage("Failed to get the user group"))
 		return
 	}
-	payMoney := getPayMoney(req.Amount, group)
+	payMoney := getPayMoneyForSettings(req.Amount, group, epaySettings)
 	if payMoney < 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
 	}
 
-	if !operation_setting.ContainsPayMethod(req.PaymentMethod) {
+	if !epaySettings.ContainsPayMethod(req.PaymentMethod) {
 		paymentError(c, common.NewMessage("Payment method does not exist"))
 		return
 	}
 
-	callBackAddress := service.GetCallbackAddress()
-	returnUrl, _ := url.Parse(paymentReturnPath("/usage-logs"))
-	notifyUrl, _ := url.Parse(callBackAddress + "/api/user/epay/notify")
-	tradeNo := fmt.Sprintf("%s%d", common.GetRandomString(6), time.Now().Unix())
-	tradeNo = fmt.Sprintf("USR%dNO%s", id, tradeNo)
-	client := GetEpayClient()
+	client := buildEpayClientFromConfig(epaySettings.EpayMerchantConfig)
 	if client == nil {
 		paymentError(c, common.NewMessage("Payment information has not been configured by administrator"))
 		return
 	}
+
+	var merchantID int
+	var callbackRef string
+	if tenantID > 0 {
+		cfgJSON, marshalErr := model.MarshalEpayMerchantConfig(epaySettings.EpayMerchantConfig)
+		if marshalErr != nil {
+			paymentError(c, common.NewMessage("Payment information has not been configured by administrator"))
+			return
+		}
+		merchant, merchantErr := model.EnsureActiveTenantPaymentMerchant(tenantID, model.PaymentProviderEpay, model.MerchantEnvLive, cfgJSON)
+		if merchantErr != nil {
+			paymentError(c, common.NewMessage("Failed to create order"))
+			return
+		}
+		merchantID = merchant.ID
+		callbackRef = merchant.CallbackRef
+	}
+
+	callBackAddress := strings.TrimRight(getCallbackAddressForSettings(epaySettings), "/")
+	returnUrl, _ := url.Parse(tenantPaymentReturnPath(c, "/usage-logs"))
+	notifyPath := "/api/user/epay/notify"
+	if !isDefault && callbackRef != "" {
+		notifyPath = fmt.Sprintf("/api/payment/callback/%s/epay_notify", url.PathEscape(callbackRef))
+	}
+	notifyUrl, _ := url.Parse(callBackAddress + notifyPath)
+	tradeNo := fmt.Sprintf("%s%d", common.GetRandomString(6), time.Now().Unix())
+	tradeNo = fmt.Sprintf("USR%dNO%s", id, tradeNo)
 	uri, params, err := client.Purchase(&epay.PurchaseArgs{
 		Type:           req.PaymentMethod,
 		ServiceTradeNo: tradeNo,
@@ -380,14 +491,16 @@ func RequestEpay(c *gin.Context) {
 		amount = dAmount.Div(dQuotaPerUnit).IntPart()
 	}
 	topUp := &model.TopUp{
-		UserId:          id,
-		Amount:          amount,
-		Money:           payMoney,
-		TradeNo:         tradeNo,
-		PaymentMethod:   req.PaymentMethod,
-		PaymentProvider: model.PaymentProviderEpay,
-		CreateTime:      time.Now().Unix(),
-		Status:          common.TopUpStatusPending,
+		TenantID:          tenantID,
+		PaymentMerchantID: merchantID,
+		UserId:            id,
+		Amount:            amount,
+		Money:             payMoney,
+		TradeNo:           tradeNo,
+		PaymentMethod:     req.PaymentMethod,
+		PaymentProvider:   model.PaymentProviderEpay,
+		CreateTime:        time.Now().Unix(),
+		Status:            common.TopUpStatusPending,
 	}
 	err = topUp.Insert()
 	if err != nil {
@@ -395,7 +508,7 @@ func RequestEpay(c *gin.Context) {
 		paymentError(c, common.NewMessage("Failed to create order"))
 		return
 	}
-	logger.LogInfo(c.Request.Context(), common.LogText("Epay top-up order created user_id=%d trade_no=%s payment_method=%s amount=%d money=%.2f uri=%q params=%q", id, tradeNo, req.PaymentMethod, req.Amount, payMoney, uri, common.GetJsonString(params)))
+	logger.LogInfo(c.Request.Context(), common.LogText("Epay top-up order created tenant_id=%d merchant_id=%d user_id=%d trade_no=%s payment_method=%s amount=%d money=%.2f", tenantID, merchantID, id, tradeNo, req.PaymentMethod, req.Amount, payMoney))
 	c.JSON(http.StatusOK, gin.H{"message": "success", "data": params, "url": uri})
 }
 
@@ -441,90 +554,60 @@ func UnlockOrder(tradeNo string) {
 	createLock.Unlock()
 }
 
-func EpayNotify(c *gin.Context) {
-	if !isEpayWebhookEnabled() {
-		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook rejected reason=webhook_disabled path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
-		_, _ = c.Writer.Write([]byte("fail"))
-		return
-	}
-
-	var params map[string]string
-
-	if c.Request.Method == "POST" {
-		// POST 请求：从 POST body 解析参数
+func parseEpayCallbackParams(c *gin.Context) (map[string]string, error) {
+	if c.Request.Method == http.MethodPost {
 		if err := c.Request.ParseForm(); err != nil {
-			logger.LogError(c.Request.Context(), common.LogText("Epay webhook failed to parse POST form path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), err.Error()))
-			_, _ = c.Writer.Write([]byte("fail"))
-			return
+			return nil, err
 		}
-		params = lo.Reduce(lo.Keys(c.Request.PostForm), func(r map[string]string, t string, i int) map[string]string {
+		return lo.Reduce(lo.Keys(c.Request.PostForm), func(r map[string]string, t string, _ int) map[string]string {
 			r[t] = c.Request.PostForm.Get(t)
 			return r
-		}, map[string]string{})
-	} else {
-		// GET 请求：从 URL Query 解析参数
-		params = lo.Reduce(lo.Keys(c.Request.URL.Query()), func(r map[string]string, t string, i int) map[string]string {
-			r[t] = c.Request.URL.Query().Get(t)
-			return r
-		}, map[string]string{})
+		}, map[string]string{}), nil
 	}
-	logger.LogInfo(c.Request.Context(), common.LogText("Epay webhook received request path=%q client_ip=%s method=%s params=%q", c.Request.RequestURI, c.ClientIP(), c.Request.Method, common.GetJsonString(params)))
+	return lo.Reduce(lo.Keys(c.Request.URL.Query()), func(r map[string]string, t string, _ int) map[string]string {
+		r[t] = c.Request.URL.Query().Get(t)
+		return r
+	}, map[string]string{}), nil
+}
 
-	if len(params) == 0 {
-		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook params are empty path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
-		_, _ = c.Writer.Write([]byte("fail"))
-		return
-	}
-	client := GetEpayClient()
+func verifyEpayParams(client *epay.Client, params map[string]string) (*epay.VerifyRes, bool, error) {
 	if client == nil {
-		logger.LogError(c.Request.Context(), common.LogText("Epay client is not initialized path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
-		_, err := c.Writer.Write([]byte("fail"))
-		if err != nil {
-			logger.LogError(c.Request.Context(), common.LogText("Epay webhook failed to write response path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), err.Error()))
-		}
-		return
+		return nil, false, errors.New("epay client not initialized")
 	}
 	verifyInfo, err := client.Verify(params)
 	if err != nil || !verifyInfo.VerifyStatus {
-		if _, writeErr := c.Writer.Write([]byte("fail")); writeErr != nil {
-			logger.LogError(c.Request.Context(), common.LogText("Epay webhook failed to write response path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), writeErr.Error()))
-		}
-		if err != nil {
-			logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook signature verification failed path=%q client_ip=%s verify_error=%q", c.Request.RequestURI, c.ClientIP(), err.Error()))
-		} else {
-			logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook signature verification failed path=%q client_ip=%s verify_status=false", c.Request.RequestURI, c.ClientIP()))
-		}
-		return
+		return nil, false, err
 	}
 	if !epayCallbackPartnerMatches(client, params) {
-		if _, writeErr := c.Writer.Write([]byte("fail")); writeErr != nil {
-			logger.LogError(c.Request.Context(), common.LogText("Epay webhook failed to write response path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), writeErr.Error()))
-		}
-		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook partner id mismatch path=%q client_ip=%s callback_pid=%q", c.Request.RequestURI, c.ClientIP(), params["pid"]))
-		return
+		return nil, false, nil
 	}
-	logger.LogInfo(c.Request.Context(), common.LogText("Epay webhook signature verified trade_no=%s callback_type=%s trade_status=%s client_ip=%s verify_info=%q", verifyInfo.ServiceTradeNo, verifyInfo.Type, verifyInfo.TradeStatus, c.ClientIP(), common.GetJsonString(verifyInfo)))
+	return verifyInfo, true, nil
+}
+
+func settleEpayCallback(c *gin.Context, verifyInfo *epay.VerifyRes, expectedTenantID, expectedMerchantID int, callbackMoney string, legacyCallback bool) {
+	logger.LogInfo(c.Request.Context(), common.LogText("Epay webhook signature verified tenant_id=%d merchant_id=%d trade_no=%s callback_type=%s trade_status=%s client_ip=%s", expectedTenantID, expectedMerchantID, verifyInfo.ServiceTradeNo, verifyInfo.Type, verifyInfo.TradeStatus, c.ClientIP()))
 
 	if verifyInfo.TradeStatus == epay.StatusTradeSuccess {
-		// 进程内锁只是优化；重复/并发回调的正确性由 RechargeEpay 的
+		// 进程内锁只是优化；重复/并发回调的正确性由 RechargeEpayWithVerification 的
 		// 数据库行锁 + 事务内状态校验保证（多实例部署下同样安全）。
 		LockOrder(verifyInfo.ServiceTradeNo)
 		defer UnlockOrder(verifyInfo.ServiceTradeNo)
-		alreadyDone, err := model.RechargeEpay(verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP())
+		alreadyDone, err := model.RechargeEpayWithVerification(verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP(), expectedTenantID, expectedMerchantID, callbackMoney, legacyCallback)
 		if err != nil {
 			switch {
 			case errors.Is(err, model.ErrTopUpNotFound):
-				logger.LogWarn(c.Request.Context(), common.LogText("Epay callback order not found trade_no=%s callback_type=%s client_ip=%s verify_info=%q", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP(), common.GetJsonString(verifyInfo)))
-			case errors.Is(err, model.ErrPaymentMethodMismatch):
-				logger.LogWarn(c.Request.Context(), common.LogText("Epay order payment gateway mismatch trade_no=%s callback_type=%s client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP()))
+				logger.LogWarn(c.Request.Context(), common.LogText("Epay callback order not found trade_no=%s callback_type=%s client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP()))
+			case errors.Is(err, model.ErrPaymentMethodMismatch),
+				errors.Is(err, model.ErrPaymentMerchantMismatch),
+				errors.Is(err, model.ErrPaymentTenantMismatch),
+				errors.Is(err, model.ErrPaymentAmountMismatch):
+				logger.LogWarn(c.Request.Context(), common.LogText("Epay callback verification rejected trade_no=%s tenant_id=%d merchant_id=%d reason=%q client_ip=%s", verifyInfo.ServiceTradeNo, expectedTenantID, expectedMerchantID, err.Error(), c.ClientIP()))
 			case errors.Is(err, model.ErrTopUpStatusInvalid):
 				logger.LogWarn(c.Request.Context(), common.LogText("Epay order status invalid trade_no=%s callback_type=%s client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP()))
 			default:
 				logger.LogError(c.Request.Context(), common.LogText("Epay top-up processing failed trade_no=%s client_ip=%s error=%q", verifyInfo.ServiceTradeNo, c.ClientIP(), err.Error()))
 			}
-			if _, writeErr := c.Writer.Write([]byte("fail")); writeErr != nil {
-				logger.LogError(c.Request.Context(), common.LogText("Epay webhook failed to write response trade_no=%s client_ip=%s error=%q", verifyInfo.ServiceTradeNo, c.ClientIP(), writeErr.Error()))
-			}
+			_, _ = c.Writer.Write([]byte("fail"))
 			return
 		}
 		if alreadyDone {
@@ -533,11 +616,121 @@ func EpayNotify(c *gin.Context) {
 			logger.LogInfo(c.Request.Context(), common.LogText("Epay top-up succeeded trade_no=%s callback_type=%s client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP()))
 		}
 	} else {
-		logger.LogInfo(c.Request.Context(), common.LogText("Epay webhook ignored event trade_no=%s callback_type=%s trade_status=%s client_ip=%s verify_info=%q", verifyInfo.ServiceTradeNo, verifyInfo.Type, verifyInfo.TradeStatus, c.ClientIP(), common.GetJsonString(verifyInfo)))
+		logger.LogInfo(c.Request.Context(), common.LogText("Epay webhook ignored event trade_no=%s callback_type=%s trade_status=%s client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, verifyInfo.TradeStatus, c.ClientIP()))
 	}
-	if _, writeErr := c.Writer.Write([]byte("success")); writeErr != nil {
-		logger.LogError(c.Request.Context(), common.LogText("Epay webhook failed to write response trade_no=%s client_ip=%s error=%q", verifyInfo.ServiceTradeNo, c.ClientIP(), writeErr.Error()))
+	_, _ = c.Writer.Write([]byte("success"))
+}
+
+func resolveLegacyOrderFallbackClient(tradeNo string) (*epay.Client, int) {
+	if strings.TrimSpace(tradeNo) == "" || model.DB == nil {
+		return nil, 0
 	}
+	topUp := model.GetTopUpByTradeNo(tradeNo)
+	if topUp == nil || topUp.PaymentMerchantID <= 0 || topUp.PaymentProvider != model.PaymentProviderEpay {
+		return nil, 0
+	}
+	defaultID, isDefault := model.ResolveTenantFilterTarget(model.DB, topUp.TenantID)
+	if !isDefault && !(topUp.TenantID == 0 || (defaultID > 0 && topUp.TenantID == defaultID)) {
+		return nil, 0
+	}
+	if topUp.TenantID > 0 && defaultID > 0 && topUp.TenantID != defaultID {
+		return nil, 0
+	}
+	merchant, err := model.GetTenantPaymentMerchantByID(topUp.PaymentMerchantID)
+	if err != nil || merchant.Provider != model.PaymentProviderEpay {
+		return nil, 0
+	}
+	if merchant.Status != model.MerchantStatusActive && merchant.Status != model.MerchantStatusRotated {
+		return nil, 0
+	}
+	cfg, err := model.ParseEpayMerchantConfig(merchant.Config)
+	if err != nil {
+		return nil, 0
+	}
+	return buildEpayClientFromConfig(cfg), merchant.ID
+}
+
+// TenantPaymentCallback handles per-merchant tenant payment callbacks at
+// /api/payment/callback/:merchant_ref/:operation.
+func TenantPaymentCallback(c *gin.Context) {
+	merchantRef := strings.TrimSpace(c.Param("merchant_ref"))
+	operation := strings.TrimSpace(c.Param("operation"))
+	if operation != "epay_notify" {
+		c.String(http.StatusNotFound, "fail")
+		return
+	}
+	merchant, err := model.GetTenantPaymentMerchantByCallbackRef(merchantRef)
+	if err != nil || merchant.Provider != model.PaymentProviderEpay || (merchant.Status != model.MerchantStatusActive && merchant.Status != model.MerchantStatusRotated) {
+		logger.LogWarn(c.Request.Context(), common.LogText("Tenant payment callback rejected unknown or inactive merchant_ref=%q client_ip=%s", merchantRef, c.ClientIP()))
+		_, _ = c.Writer.Write([]byte("fail"))
+		return
+	}
+	cfg, err := model.ParseEpayMerchantConfig(merchant.Config)
+	if err != nil {
+		logger.LogError(c.Request.Context(), common.LogText("Tenant payment callback invalid merchant config merchant_id=%d tenant_id=%d error=%q", merchant.ID, merchant.TenantID, err.Error()))
+		_, _ = c.Writer.Write([]byte("fail"))
+		return
+	}
+	params, err := parseEpayCallbackParams(c)
+	if err != nil || len(params) == 0 {
+		logger.LogWarn(c.Request.Context(), common.LogText("Tenant payment callback invalid params merchant_id=%d tenant_id=%d client_ip=%s", merchant.ID, merchant.TenantID, c.ClientIP()))
+		_, _ = c.Writer.Write([]byte("fail"))
+		return
+	}
+	client := buildEpayClientFromConfig(cfg)
+	verifyInfo, ok, verifyErr := verifyEpayParams(client, params)
+	if !ok {
+		errText := "partner_or_signature_mismatch"
+		if verifyErr != nil {
+			errText = verifyErr.Error()
+		}
+		logger.LogWarn(c.Request.Context(), common.LogText("Tenant payment callback verification failed merchant_id=%d tenant_id=%d client_ip=%s error=%q", merchant.ID, merchant.TenantID, c.ClientIP(), errText))
+		_, _ = c.Writer.Write([]byte("fail"))
+		return
+	}
+	settleEpayCallback(c, verifyInfo, merchant.TenantID, merchant.ID, params["money"], false)
+}
+
+func EpayNotify(c *gin.Context) {
+	if !isEpayWebhookEnabled() {
+		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook rejected reason=webhook_disabled path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
+		_, _ = c.Writer.Write([]byte("fail"))
+		return
+	}
+
+	params, err := parseEpayCallbackParams(c)
+	if err != nil {
+		logger.LogError(c.Request.Context(), common.LogText("Epay webhook failed to parse form path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), err.Error()))
+		_, _ = c.Writer.Write([]byte("fail"))
+		return
+	}
+	if len(params) == 0 {
+		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook params are empty path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
+		_, _ = c.Writer.Write([]byte("fail"))
+		return
+	}
+
+	var verifiedMerchantID int
+	client := GetEpayClient()
+	verifyInfo, ok, verifyErr := verifyEpayParams(client, params)
+	if !ok {
+		if fallbackClient, fallbackMerchantID := resolveLegacyOrderFallbackClient(params["out_trade_no"]); fallbackClient != nil {
+			verifyInfo, ok, verifyErr = verifyEpayParams(fallbackClient, params)
+			if ok {
+				verifiedMerchantID = fallbackMerchantID
+			}
+		}
+	}
+	if !ok {
+		if verifyErr != nil {
+			logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook signature verification failed path=%q client_ip=%s verify_error=%q", c.Request.RequestURI, c.ClientIP(), verifyErr.Error()))
+		} else {
+			logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook signature or partner verification failed path=%q client_ip=%s callback_pid=%q", c.Request.RequestURI, c.ClientIP(), params["pid"]))
+		}
+		_, _ = c.Writer.Write([]byte("fail"))
+		return
+	}
+	settleEpayCallback(c, verifyInfo, 0, verifiedMerchantID, params["money"], true)
 }
 
 func RequestAmount(c *gin.Context) {
@@ -548,20 +741,27 @@ func RequestAmount(c *gin.Context) {
 		return
 	}
 
-	if req.Amount < getMinTopup() {
-		paymentError(c, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": getMinTopup()}))
+	tenantID, isDefault := resolveCatalogTenant(c)
+	epaySettings, err := model.GetTenantEpaySettings(tenantID, isDefault)
+	if err != nil {
+		paymentError(c, common.NewMessage("Payment information has not been configured by administrator"))
+		return
+	}
+	minTopup := getMinTopupForSettings(epaySettings)
+	if req.Amount < minTopup {
+		paymentError(c, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": minTopup}))
 		return
 	}
 	id := c.GetInt("id")
-	if rejectInvalidTopUpQuota(c, id, req.Amount) {
+	if rejectInvalidTopUpQuotaForTenant(c, tenantID, isDefault, id, req.Amount) {
 		return
 	}
-	group, err := model.GetUserGroup(id, true)
+	group, err := resolveUserGroupForTopUp(c, id, tenantID, isDefault)
 	if err != nil {
 		paymentError(c, common.NewMessage("Failed to get the user group"))
 		return
 	}
-	payMoney := getPayMoney(req.Amount, group)
+	payMoney := getPayMoneyForSettings(req.Amount, group, epaySettings)
 	if payMoney <= 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
@@ -570,6 +770,7 @@ func RequestAmount(c *gin.Context) {
 }
 
 func GetUserTopUps(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	userId := c.GetInt("id")
 	pageInfo := common.GetPageQuery(c)
 	keyword := c.Query("keyword")
@@ -580,9 +781,9 @@ func GetUserTopUps(c *gin.Context) {
 		err    error
 	)
 	if keyword != "" {
-		topups, total, err = model.SearchUserTopUps(userId, keyword, pageInfo)
+		topups, total, err = model.SearchUserTopUpsForTenant(tenantID, isDefault, userId, keyword, pageInfo)
 	} else {
-		topups, total, err = model.GetUserTopUps(userId, pageInfo)
+		topups, total, err = model.GetUserTopUpsForTenant(tenantID, isDefault, userId, pageInfo)
 	}
 	if err != nil {
 		common.ApiError(c, err)
@@ -594,8 +795,9 @@ func GetUserTopUps(c *gin.Context) {
 	common.ApiSuccess(c, pageInfo)
 }
 
-// GetAllTopUps 管理员获取全平台充值记录
+// GetAllTopUps 管理员获取当前租户的充值记录
 func GetAllTopUps(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	pageInfo := common.GetPageQuery(c)
 	keyword := c.Query("keyword")
 
@@ -605,9 +807,9 @@ func GetAllTopUps(c *gin.Context) {
 		err    error
 	)
 	if keyword != "" {
-		topups, total, err = model.SearchAllTopUps(keyword, pageInfo)
+		topups, total, err = model.SearchAllTopUpsForTenant(tenantID, isDefault, keyword, pageInfo)
 	} else {
-		topups, total, err = model.GetAllTopUps(pageInfo)
+		topups, total, err = model.GetAllTopUpsForTenant(tenantID, isDefault, pageInfo)
 	}
 	if err != nil {
 		common.ApiError(c, err)
@@ -635,7 +837,8 @@ func AdminCompleteTopUp(c *gin.Context) {
 	LockOrder(req.TradeNo)
 	defer UnlockOrder(req.TradeNo)
 
-	if err := model.ManualCompleteTopUp(req.TradeNo, c.ClientIP()); err != nil {
+	tenantID, isDefault := resolveCatalogTenant(c)
+	if err := model.ManualCompleteTopUpForTenant(tenantID, isDefault, req.TradeNo, c.ClientIP()); err != nil {
 		common.ApiError(c, err)
 		return
 	}

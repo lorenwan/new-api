@@ -136,6 +136,7 @@ describe('system settings route access', () => {
     '/system-settings/content/faq',
     '/system-settings/billing/model-pricing',
     '/system-settings/billing/group-pricing',
+    '/system-settings/billing/payment',
     '/system-settings/billing/checkin',
   ])('a tenant root opens the tenant section %s', async (path) => {
     const router = await renderSettingsRoute(path, false)
@@ -144,7 +145,7 @@ describe('system settings route access', () => {
 
   it.each([
     '/system-settings/site/system-info',
-    '/system-settings/billing/payment',
+    '/system-settings/billing/currency',
   ])('a tenant root is kept out of the platform section %s', async (path) => {
     const router = await renderSettingsRoute(path, false)
     expect(router.state.location.pathname).toBe('/403')

@@ -58,6 +58,21 @@ const TENANT_OPTION_KEYS = new Set([
   'billing_setting.billing_expr',
   'billing_setting.billing_mode',
   'billing_setting.plugin_billing_expr',
+  // Payment merchants & EPay top-up
+  'PayAddress',
+  'EpayId',
+  'EpayKey',
+  'CustomCallbackAddress',
+  'Price',
+  'MinTopUp',
+  'PayMethods',
+  'TopUpLink',
+  'TopupGroupRatio',
+  'payment_setting.epay_sign_type',
+  'payment_setting.epay_merchant_private_key',
+  'payment_setting.epay_platform_public_key',
+  'payment_setting.amount_options',
+  'payment_setting.amount_discount',
   // Module visibility
   'HeaderNavModules',
   'SidebarModulesAdmin',
@@ -83,6 +98,7 @@ export const TENANT_SETTINGS_SECTION_PATHS = new Set([
   '/system-settings/content/chat',
   '/system-settings/billing/model-pricing',
   '/system-settings/billing/group-pricing',
+  '/system-settings/billing/payment',
   '/system-settings/billing/checkin',
 ])
 

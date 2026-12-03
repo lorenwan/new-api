@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/console_setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -54,6 +55,22 @@ var tenantOptionKeys = map[string]struct{}{
 	"MaxTokenAutoGroups":  {},
 	"DefaultUseAutoGroup": {},
 	"group_ratio_setting.group_special_usable_group": {},
+
+	// Payment merchants & EPay top-up
+	"PayAddress":                            {},
+	"EpayId":                                {},
+	"EpayKey":                               {},
+	"CustomCallbackAddress":                 {},
+	"Price":                                 {},
+	"MinTopUp":                              {},
+	"PayMethods":                            {},
+	"TopUpLink":                             {},
+	"TopupGroupRatio":                       {},
+	operation_setting.EpaySignTypeOptionKey: {},
+	operation_setting.EpayMerchantPrivateKeyOptionKey: {},
+	operation_setting.EpayPlatformPublicKeyOptionKey:  {},
+	"payment_setting.amount_options":                  {},
+	"payment_setting.amount_discount":                 {},
 
 	// Module visibility
 	"HeaderNavModules":    {},
@@ -129,19 +146,24 @@ func UpdateTenantOption(tenantID int, key, value string) error {
 		}
 		return UpdateTenantModelPricingOptions(tenantID, map[string]string{key: value})
 	}
-	if err := validateTenantOption(key, value); err != nil {
+	var target Tenant
+	if err := DB.Select("id", "slug").First(&target, tenantID).Error; err != nil {
+		return err
+	}
+	isDefault := target.Slug == "default"
+	if err := validateTenantOptionForTenant(tenantID, isDefault, key, value); err != nil {
 		return err
 	}
 	var refreshRuntime bool
 	if err := DB.Transaction(func(tx *gorm.DB) error {
-		var target Tenant
-		if err := tx.First(&target, tenantID).Error; err != nil {
+		var txTarget Tenant
+		if err := tx.First(&txTarget, tenantID).Error; err != nil {
 			return err
 		}
 		if err := upsertTenantOptionRow(tx, tenantID, key, value); err != nil {
 			return err
 		}
-		if target.Slug != "default" {
+		if txTarget.Slug != "default" {
 			return nil
 		}
 		// The default tenant backs the unscoped legacy interfaces, so its
@@ -234,10 +256,78 @@ func defaultTenantID(db *gorm.DB) (int, error) {
 // entry, without touching the in-memory runtime that only the default tenant
 // refreshes.
 func validateTenantOption(key, value string) error {
+	return validateTenantOptionForTenant(0, true, key, value)
+}
+
+func validateTenantOptionForTenant(tenantID int, isDefault bool, key, value string) error {
+	switch key {
+	case operation_setting.EpaySignTypeOptionKey, operation_setting.EpayMerchantPrivateKeyOptionKey, operation_setting.EpayPlatformPublicKeyOptionKey:
+		if isDefault || tenantID <= 0 {
+			return operation_setting.ValidateEpaySignOption(key, value)
+		}
+		opts, err := TenantOptions(tenantID)
+		if err != nil {
+			return err
+		}
+		return operation_setting.ValidateEpaySignState(
+			key,
+			value,
+			opts[operation_setting.EpaySignTypeOptionKey],
+			opts[operation_setting.EpayMerchantPrivateKeyOptionKey],
+			opts[operation_setting.EpayPlatformPublicKeyOptionKey],
+		)
+	}
 	if err := validateOptionValue(key, value); err != nil {
 		return err
 	}
 	switch key {
+	case "Price":
+		parsed, err := strconv.ParseFloat(value, 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 {
+			return common.NewMessage("Invalid parameters")
+		}
+	case "MinTopUp":
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed < 0 {
+			return common.NewMessage("Invalid parameters")
+		}
+	case "PayMethods":
+		if err := validateJSONOptionShape(key, value, false); err != nil {
+			return err
+		}
+		var methods []map[string]string
+		if err := common.UnmarshalJsonStr(value, &methods); err != nil {
+			return common.NewMessage("{{key}} contains invalid JSON: {{error}}", map[string]any{"key": key, "error": err.Error()})
+		}
+	case "TopupGroupRatio":
+		if err := validateJSONOptionShape(key, value, true); err != nil {
+			return err
+		}
+		var ratios map[string]float64
+		if err := common.UnmarshalJsonStr(value, &ratios); err != nil {
+			return common.NewMessage("{{key}} contains invalid JSON: {{error}}", map[string]any{"key": key, "error": err.Error()})
+		}
+		for groupName, ratio := range ratios {
+			if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio < 0 {
+				return common.NewMessage("group ratio must be not less than 0: {{group}}", map[string]any{"group": groupName})
+			}
+		}
+	case "payment_setting.amount_options":
+		if err := validateJSONOptionShape(key, value, false); err != nil {
+			return err
+		}
+		var options []int
+		if err := common.UnmarshalJsonStr(value, &options); err != nil {
+			return common.NewMessage("{{key}} contains invalid JSON: {{error}}", map[string]any{"key": key, "error": err.Error()})
+		}
+	case "payment_setting.amount_discount":
+		if err := validateJSONOptionShape(key, value, true); err != nil {
+			return err
+		}
+		var discounts map[int]float64
+		if err := common.UnmarshalJsonStr(value, &discounts); err != nil {
+			return common.NewMessage("{{key}} contains invalid JSON: {{error}}", map[string]any{"key": key, "error": err.Error()})
+		}
 	case "HeaderNavModules", "SidebarModulesAdmin":
 		return validateJSONOptionShape(key, value, true)
 	case "Chats":

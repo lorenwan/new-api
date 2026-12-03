@@ -35,6 +35,14 @@ const (
 	EpayPlatformPublicKeyOptionKey  = "payment_setting.epay_platform_public_key"
 )
 
+var defaultAmountOptions = []int{10, 20, 50, 100, 200, 500}
+
+func DefaultAmountOptionsCopy() []int {
+	out := make([]int, len(defaultAmountOptions))
+	copy(out, defaultAmountOptions)
+	return out
+}
+
 // 默认配置
 var paymentSetting = PaymentSetting{
 	AmountOptions:  []int{10, 20, 50, 100, 200, 500},
@@ -70,6 +78,19 @@ func ValidateEpaySignOption(key, value string) error {
 	privateKey := paymentSetting.EpayMerchantPrivateKey
 	publicKey := paymentSetting.EpayPlatformPublicKey
 	common.OptionMapRWMutex.RUnlock()
+	return ValidateEpaySignState(key, value, signType, privateKey, publicKey)
+}
+
+func ValidateEpaySignState(key, value, savedSignType, savedPrivateKey, savedPublicKey string) error {
+	if key != EpaySignTypeOptionKey && key != EpayMerchantPrivateKeyOptionKey && key != EpayPlatformPublicKeyOptionKey {
+		return nil
+	}
+	signType := strings.TrimSpace(savedSignType)
+	if signType == "" {
+		signType = EpaySignTypeMD5
+	}
+	privateKey := savedPrivateKey
+	publicKey := savedPublicKey
 	switch key {
 	case EpaySignTypeOptionKey:
 		if value != EpaySignTypeMD5 && value != EpaySignTypeRSA {

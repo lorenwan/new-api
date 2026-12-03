@@ -242,14 +242,18 @@ func TestTenantOptionClassificationMatchesSettingsDomains(t *testing.T) {
 		"billing_setting.billing_expr", "billing_setting.billing_mode", "billing_setting.plugin_billing_expr",
 		"GroupRatio", "GroupGroupRatio", "UserUsableGroups", "AutoGroups",
 		"MaxTokenAutoGroups", "DefaultUseAutoGroup", "group_ratio_setting.group_special_usable_group",
+		"PayAddress", "EpayId", "EpayKey", "CustomCallbackAddress",
+		"Price", "MinTopUp", "PayMethods", "TopUpLink", "TopupGroupRatio",
+		"payment_setting.epay_sign_type", "payment_setting.epay_merchant_private_key",
+		"payment_setting.epay_platform_public_key", "payment_setting.amount_options", "payment_setting.amount_discount",
 	} {
 		assert.True(t, IsTenantOptionKey(key), key)
 	}
 	for _, key := range []string{
-		"PayAddress", "EpayKey", "TopupGroupRatio", "QuotaForNewUser",
+		"StripeApiSecret", "CreemApiKey", "WaffoApiKey", "USDExchangeRate", "QuotaForNewUser",
 		"tool_price_setting.prices",
 		"console_setting.uptime_kuma_groups",
-		"payment_setting.epay_sign_type", "quota_setting.pre_consume_multiplier",
+		"quota_setting.pre_consume_multiplier",
 		"SystemName", "Logo", "ServerAddress", "PasswordLoginEnabled",
 		"GitHubClientId", "SMTPServer", "QuotaPerUnit", "RetryTimes",
 		"payment_setting.compliance_confirmed", "log_setting.max_range_days",
@@ -307,7 +311,7 @@ func TestDefaultTenantBackfillCopiesConsoleContentSettings(t *testing.T) {
 	tenant := Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
 	require.NoError(t, db.Create(&tenant).Error)
 	require.NoError(t, db.Create(&Option{Key: "ModelRatio", Value: `{"gpt-4o":1}`}).Error)
-	require.NoError(t, db.Create(&Option{Key: "TopupGroupRatio", Value: `{"default":1}`}).Error)
+	require.NoError(t, db.Create(&Option{Key: "StripeApiSecret", Value: "sk_live_platform"}).Error)
 	require.NoError(t, db.Create(&Option{Key: "EpayId", Value: "merchant"}).Error)
 	require.NoError(t, db.Create(&Option{Key: "HeaderNavModules", Value: `{"home":true}`}).Error)
 	require.NoError(t, db.Create(&Option{Key: "console_setting.faq", Value: `[{"title":"q","content":"a"}]`}).Error)
@@ -321,8 +325,8 @@ func TestDefaultTenantBackfillCopiesConsoleContentSettings(t *testing.T) {
 		got[row.Key] = row.Value
 	}
 	assert.JSONEq(t, `{"gpt-4o":1}`, got["ModelRatio"])
-	assert.NotContains(t, got, "TopupGroupRatio")
-	assert.NotContains(t, got, "EpayId")
+	assert.Equal(t, "merchant", got["EpayId"])
+	assert.NotContains(t, got, "StripeApiSecret")
 	assert.JSONEq(t, `{"home":true}`, got["HeaderNavModules"])
 	assert.JSONEq(t, `[{"title":"q","content":"a"}]`, got["console_setting.faq"])
 	assert.NotContains(t, got, "SystemName")
