@@ -35,6 +35,9 @@ const TENANT_OPTION_KEYS = new Set([
   'console_setting.announcements_enabled',
   'console_setting.faq',
   'console_setting.faq_enabled',
+  'checkin_setting.enabled',
+  'checkin_setting.min_quota',
+  'checkin_setting.max_quota',
   // Module visibility
   'HeaderNavModules',
   'SidebarModulesAdmin',
@@ -58,6 +61,7 @@ export const TENANT_SETTINGS_SECTION_PATHS = new Set([
   '/system-settings/content/api-info',
   '/system-settings/content/faq',
   '/system-settings/content/chat',
+  '/system-settings/billing/checkin',
 ])
 
 export function isTenantSettingsSectionPath(path: string): boolean {

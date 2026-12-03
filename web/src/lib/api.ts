@@ -70,8 +70,10 @@ export async function getUserGroups(): Promise<{
 // System APIs
 // ============================================================================
 
-export async function getStatus() {
-  const res = await api.get('/api/status')
+export async function getStatus(tenant?: string) {
+  const res = tenant
+    ? await api.get('/api/status', { params: { tenant } })
+    : await api.get('/api/status')
   return requireServerSuccess(res.data)?.data as Record<string, unknown>
 }
 

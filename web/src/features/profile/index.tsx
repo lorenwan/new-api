@@ -16,12 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQuery } from '@tanstack/react-query'
+
 import { Main } from '@/components/layout'
 import {
   CardStaggerContainer,
   CardStaggerItem,
 } from '@/components/page-transition'
 import { useStatus } from '@/hooks/use-status'
+import { getStatus } from '@/lib/api'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { CheckinCalendarCard } from './components/checkin-calendar-card'
@@ -36,7 +40,14 @@ export function Profile() {
   const { status } = useStatus()
   const permissions = useAuthStore((s) => s.auth.user?.permissions)
 
-  const checkinEnabled = status?.checkin_enabled === true
+  const tenantKey = getCurrentTenantKey()
+  const { data: tenantStatus } = useQuery({
+    queryKey: ['profile-tenant-status', tenantKey],
+    queryFn: () => getStatus(tenantKey),
+    enabled: tenantKey !== 'default',
+  })
+  const checkinEnabled =
+    (tenantKey === 'default' ? status : tenantStatus)?.checkin_enabled === true
   const turnstileEnabled = !!(
     status?.turnstile_check && status?.turnstile_site_key
   )
@@ -73,6 +84,7 @@ export function Profile() {
               <div className='space-y-4 sm:space-y-6 xl:sticky xl:top-6'>
                 {checkinEnabled && (
                   <CheckinCalendarCard
+                    key={tenantKey}
                     checkinEnabled={checkinEnabled}
                     turnstileEnabled={turnstileEnabled}
                     turnstileSiteKey={turnstileSiteKey}

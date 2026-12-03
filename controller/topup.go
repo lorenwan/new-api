@@ -26,6 +26,20 @@ import (
 
 func GetTopUpInfo(c *gin.Context) {
 	complianceConfirmed := operation_setting.IsPaymentComplianceConfirmed()
+	if _, isDefault := resolveCatalogTenant(c); !isDefault {
+		common.ApiSuccess(c, gin.H{
+			"enable_online_topup":              false,
+			"enable_stripe_topup":              false,
+			"enable_creem_topup":               false,
+			"enable_waffo_topup":               false,
+			"enable_waffo_pancake_topup":       false,
+			"enable_redemption":                complianceConfirmed,
+			"payment_compliance_confirmed":     complianceConfirmed,
+			"payment_compliance_terms_version": operation_setting.CurrentComplianceTermsVersion,
+			"pay_methods":                      []map[string]string{},
+		})
+		return
+	}
 
 	// 获取支付方式
 	payMethods := operation_setting.PayMethods

@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -487,4 +488,58 @@ func TestTenantPATIssuanceScopeIsolationAndTabSafety(t *testing.T) {
 	listPAT := doJSONRequest(t, engine, http.MethodGet, "/api/user/access_tokens", auth, "")
 	assert.Equal(t, http.StatusOK, listPAT.Code)
 	assert.True(t, strings.Contains(listPAT.Body.String(), `"tenant_slug":"alpha"`) && strings.Contains(listPAT.Body.String(), `"tenant_slug":"default"`))
+}
+
+func TestTenantRewardRoutesAndFirstWalletBonus(t *testing.T) {
+	engine, tenants, member, platformRoot := setupTenantTokenRouterTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Checkin{}, &model.Redemption{}))
+
+	beforeBonus, beforeTurnstile := common.QuotaForNewUser, common.TurnstileCheckEnabled
+	payment := operation_setting.GetPaymentSetting()
+	beforeConfirmed, beforeVersion := payment.ComplianceConfirmed, payment.ComplianceTermsVersion
+	common.QuotaForNewUser, common.TurnstileCheckEnabled = 37, false
+	payment.ComplianceConfirmed, payment.ComplianceTermsVersion = true, operation_setting.CurrentComplianceTermsVersion
+	t.Cleanup(func() {
+		common.QuotaForNewUser, common.TurnstileCheckEnabled = beforeBonus, beforeTurnstile
+		payment.ComplianceConfirmed, payment.ComplianceTermsVersion = beforeConfirmed, beforeVersion
+	})
+
+	auth := authBearerForUser(t, member.Id)
+	for key, value := range map[string]string{
+		"checkin_setting.enabled":   "true",
+		"checkin_setting.min_quota": "50",
+		"checkin_setting.max_quota": "50",
+	} {
+		require.NoError(t, model.UpdateTenantOption(tenants[1].ID, key, value))
+	}
+	statusA := doJSONRequest(t, engine, http.MethodGet, "/api/status?tenant=alpha", "", "")
+	statusB := doJSONRequest(t, engine, http.MethodGet, "/api/status?tenant=beta", "", "")
+	assert.Contains(t, statusA.Body.String(), `"checkin_enabled":true`)
+	assert.Contains(t, statusB.Body.String(), `"checkin_enabled":false`)
+	checkin := doJSONRequest(t, engine, http.MethodPost, "/api/user/checkin?tenant=alpha", auth, "")
+	assert.Contains(t, checkin.Body.String(), `"quota_awarded":50`)
+	otherCheckin := doJSONRequest(t, engine, http.MethodPost, "/api/user/checkin?tenant=beta", auth, "")
+	assert.Contains(t, otherCheckin.Body.String(), `"success":false`)
+
+	info := doJSONRequest(t, engine, http.MethodGet, "/api/user/topup/info?tenant=beta", auth, "")
+	require.Equal(t, http.StatusOK, info.Code)
+	assert.Contains(t, info.Body.String(), `"enable_redemption":true`)
+	assert.Contains(t, info.Body.String(), `"pay_methods":[]`)
+
+	create := doJSONRequest(t, engine, http.MethodPost, "/api/user/?tenant=alpha", auth, `{"username":"reward-child","password":"RewardChild-Setup123!","role":1}`)
+	require.Contains(t, create.Body.String(), `"success":true`)
+	var child model.User
+	require.NoError(t, model.DB.Where("username = ?", "reward-child").First(&child).Error)
+	childA, err := model.GetTenantUserAccount(tenants[1].ID, child.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 37, childA.Quota)
+	rootAuth := authBearerForUser(t, platformRoot.Id)
+	assign := doJSONRequest(t, engine, http.MethodPut, fmt.Sprintf("/api/tenants/%d/users/%d", tenants[2].ID, child.Id), rootAuth, `{"role":1,"group":"default","status":1}`)
+	require.Contains(t, assign.Body.String(), `"success":true`)
+	childB, err := model.GetTenantUserAccount(tenants[2].ID, child.Id)
+	require.NoError(t, err)
+	assert.Zero(t, childB.Quota)
+
+	aff := doJSONRequest(t, engine, http.MethodPost, "/api/user/aff_transfer?tenant=beta", auth, `{"quota":1}`)
+	assert.Equal(t, http.StatusForbidden, aff.Code)
 }

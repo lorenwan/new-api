@@ -395,6 +395,11 @@ func migrateDB() error {
 	if err != nil {
 		return err
 	}
+	if DB.Migrator().HasIndex(&Checkin{}, "idx_user_checkin_date") {
+		if err := DB.Migrator().DropIndex(&Checkin{}, "idx_user_checkin_date"); err != nil {
+			return err
+		}
+	}
 	if err := DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}).Error; err != nil {
 		return err
 	}

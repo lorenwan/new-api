@@ -3,6 +3,7 @@ package model
 import (
 	"fmt"
 	"maps"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -36,6 +37,11 @@ var tenantOptionKeys = map[string]struct{}{
 	"console_setting.announcements_enabled": {},
 	"console_setting.faq":                   {},
 	"console_setting.faq_enabled":           {},
+
+	// Check-in rewards
+	"checkin_setting.enabled":   {},
+	"checkin_setting.min_quota": {},
+	"checkin_setting.max_quota": {},
 
 	// Module visibility
 	"HeaderNavModules":    {},
@@ -214,6 +220,16 @@ func validateTenantOption(key, value string) error {
 		return validateJSONOptionShape(key, value, true)
 	case "Chats":
 		return validateJSONOptionShape(key, value, false)
+	case "checkin_setting.enabled":
+		if _, err := strconv.ParseBool(value); err != nil {
+			return common.NewMessage("Invalid parameters")
+		}
+	case "checkin_setting.min_quota", "checkin_setting.max_quota":
+		quota, err := strconv.Atoi(value)
+		if err != nil {
+			return common.NewMessage("Invalid parameters")
+		}
+		return common.ValidateWalletQuota(quota)
 	case "console_setting.api_info":
 		return console_setting.ValidateConsoleSettings(value, "ApiInfo")
 	case "console_setting.announcements":

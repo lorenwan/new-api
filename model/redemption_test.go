@@ -3,8 +3,10 @@ package model
 import (
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -88,7 +90,7 @@ func TestSearchRedemptionsFiltersAndPaginates(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rows, total, err := SearchRedemptions(tt.keyword, tt.status, tt.startIdx, tt.num)
+			rows, total, err := SearchRedemptions(0, true, tt.keyword, tt.status, tt.startIdx, tt.num)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantTotal, total)
 			gotIds := make([]int, 0, len(rows))
@@ -128,7 +130,7 @@ func setupRedeemFixture(t *testing.T, quota int) (userId int, key string) {
 func TestRedeemCreditsQuotaExactlyOnce(t *testing.T) {
 	userId, key := setupRedeemFixture(t, 500)
 
-	quota, err := Redeem(key, userId)
+	quota, err := Redeem(0, true, key, userId)
 	require.NoError(t, err)
 	assert.Equal(t, 500, quota)
 
@@ -142,7 +144,7 @@ func TestRedeemCreditsQuotaExactlyOnce(t *testing.T) {
 	assert.Equal(t, userId, redemption.UsedUserId)
 
 	// Redeeming the same code again must fail and must not credit quota.
-	_, err = Redeem(key, userId)
+	_, err = Redeem(0, true, key, userId)
 	require.Error(t, err)
 	require.NoError(t, DB.First(&user, "id = ?", userId).Error)
 	assert.Equal(t, 500, user.Quota)
@@ -152,7 +154,7 @@ func TestRedeemRejectsWalletOverflow(t *testing.T) {
 	userId, key := setupRedeemFixture(t, 11)
 	require.NoError(t, DB.Model(&User{}).Where("id = ?", userId).Update("quota", common.MaxWalletQuota-10).Error)
 
-	_, err := Redeem(key, userId)
+	_, err := Redeem(0, true, key, userId)
 	require.ErrorIs(t, err, ErrRedeemFailed)
 
 	var user User
@@ -189,7 +191,7 @@ func TestRedeemConcurrentSingleSuccess(t *testing.T) {
 	for i := range goroutines {
 		go func(idx int) {
 			defer wg.Done()
-			if _, err := Redeem(key, userId); err == nil {
+			if _, err := Redeem(0, true, key, userId); err == nil {
 				successes[idx] = true
 			}
 		}(i)
@@ -207,4 +209,131 @@ func TestRedeemConcurrentSingleSuccess(t *testing.T) {
 	var user User
 	require.NoError(t, DB.First(&user, "id = ?", userId).Error)
 	assert.Equal(t, 300, user.Quota, "quota must be credited exactly once")
+}
+
+type releasedCheckin struct {
+	Id           int    `json:"id" gorm:"primaryKey;autoIncrement"`
+	UserId       int    `json:"user_id" gorm:"not null;uniqueIndex:idx_user_checkin_date"`
+	CheckinDate  string `json:"checkin_date" gorm:"type:varchar(10);not null;uniqueIndex:idx_user_checkin_date"` // 格式: YYYY-MM-DD
+	QuotaAwarded int    `json:"quota_awarded" gorm:"not null"`
+	CreatedAt    int64  `json:"created_at" gorm:"bigint"`
+}
+
+type releasedRedemption struct {
+	Id           int            `json:"id"`
+	UserId       int            `json:"user_id"`
+	Key          string         `json:"key" gorm:"type:char(32);uniqueIndex"`
+	Status       int            `json:"status" gorm:"default:1"`
+	Name         string         `json:"name" gorm:"index"`
+	Quota        int            `json:"quota" gorm:"default:100"`
+	CreatedTime  int64          `json:"created_time" gorm:"bigint"`
+	RedeemedTime int64          `json:"redeemed_time" gorm:"bigint"`
+	Count        int            `json:"count" gorm:"-:all"` // only for api request
+	UsedUserId   int            `json:"used_user_id"`
+	DeletedAt    gorm.DeletedAt `gorm:"index"`
+	ExpiredTime  int64          `json:"expired_time" gorm:"bigint"` // 过期时间，0 表示不过期
+}
+
+func TestTenantRewardsDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []struct {
+		name string
+		kind common.DatabaseType
+	}{
+		{"sqlite", common.DatabaseTypeSQLite},
+		{"mysql", common.DatabaseTypeMySQL},
+		{"postgres", common.DatabaseTypePostgreSQL},
+	} {
+		for _, upgrade := range []bool{false, true} {
+			name := dialect.name + "/fresh"
+			if upgrade {
+				name = dialect.name + "/upgrade"
+			}
+			t.Run(name, func(t *testing.T) {
+				db := openIsolatedCatalogTestDB(t, dialect.name)
+				previousDB, previousLogDB := DB, LOG_DB
+				previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+				previousRedis := common.RedisEnabled
+				DB, LOG_DB = db, db
+				common.SetDatabaseTypes(dialect.kind, dialect.kind)
+				common.RedisEnabled = false
+				t.Cleanup(func() {
+					DB, LOG_DB = previousDB, previousLogDB
+					common.SetDatabaseTypes(previousMain, previousLog)
+					common.RedisEnabled = previousRedis
+				})
+				today := time.Now().Format("2006-01-02")
+				if upgrade {
+					require.NoError(t, db.Table("checkins").AutoMigrate(&releasedCheckin{}))
+					require.NoError(t, db.Table("redemptions").AutoMigrate(&releasedRedemption{}))
+					require.NoError(t, db.Table("checkins").Create(&releasedCheckin{Id: 51, UserId: 100, CheckinDate: today, QuotaAwarded: 10}).Error)
+					require.NoError(t, db.Table("redemptions").Create(&releasedRedemption{Id: 51, Key: "legacy01234567890123456789012345", Name: "legacy01234567890123456789012345", Quota: 10}).Error)
+				}
+				for range 2 {
+					require.NoError(t, migrateDB())
+				}
+				require.False(t, db.Migrator().HasIndex(&Checkin{}, "idx_user_checkin_date"))
+				require.True(t, db.Migrator().HasIndex(&Checkin{}, "idx_tenant_user_checkin_date"))
+				var def Tenant
+				require.NoError(t, db.Where("slug = ?", "default").First(&def).Error)
+				a := Tenant{Slug: "alpha", Name: "Alpha", Status: common.UserStatusEnabled}
+				b := Tenant{Slug: "beta", Name: "Beta", Status: common.UserStatusEnabled}
+				require.NoError(t, db.Create(&a).Error)
+				require.NoError(t, db.Create(&b).Error)
+				user := User{Id: 100, Username: "wallet-owner", AffCode: "reward257", Quota: 100}
+				require.NoError(t, CreateUserInDefaultTenant(&user))
+				for _, tenant := range []Tenant{a, b} {
+					require.NoError(t, db.Create(&TenantMembership{TenantID: tenant.ID, UserID: user.Id, Role: common.RoleCommonUser, Status: common.UserStatusEnabled}).Error)
+				}
+
+				award := operation_setting.CheckinSetting{Enabled: true, MinQuota: 30, MaxQuota: 30}
+				for _, tenant := range []Tenant{a, b} {
+					_, err := UserCheckin(tenant.ID, false, user.Id, award)
+					require.NoError(t, err)
+					_, err = UserCheckin(tenant.ID, false, user.Id, award)
+					require.ErrorContains(t, err, "Already checked in today")
+					stats, err := GetUserCheckinStats(tenant.ID, false, user.Id, today[:7])
+					require.NoError(t, err)
+					assert.EqualValues(t, 30, stats["total_quota"])
+					assert.EqualValues(t, 1, stats["total_checkins"])
+				}
+
+				code := Redemption{TenantID: b.ID, Key: "beta-reward", Name: "reward", Quota: 25}
+				require.NoError(t, code.Insert())
+				_, err := Redeem(a.ID, false, code.Key, user.Id)
+				require.ErrorIs(t, err, ErrRedeemFailed)
+				deleted, err := BatchDeleteRedemptions(a.ID, false, []int{code.Id})
+				require.NoError(t, err)
+				assert.Zero(t, deleted)
+				_, total, err := SearchRedemptions(a.ID, false, "reward", "", 0, 10)
+				require.NoError(t, err)
+				assert.Zero(t, total)
+
+				quota, err := Redeem(b.ID, false, code.Key, user.Id)
+				require.NoError(t, err)
+				assert.Equal(t, 25, quota)
+				_, err = Redeem(b.ID, false, code.Key, user.Id)
+				require.ErrorIs(t, err, ErrRedeemFailed)
+				walletA, err := GetTenantUserAccount(a.ID, user.Id)
+				require.NoError(t, err)
+				walletB, err := GetTenantUserAccount(b.ID, user.Id)
+				require.NoError(t, err)
+				assert.Equal(t, 30, walletA.Quota)
+				assert.Equal(t, 55, walletB.Quota)
+
+				if upgrade {
+					_, err := UserCheckin(def.ID, true, user.Id, award)
+					require.ErrorContains(t, err, "Already checked in today")
+					old, err := GetRedemptionById(def.ID, true, 51)
+					require.NoError(t, err)
+					assert.Equal(t, "legacy01234567890123456789012345", old.Key)
+					quota, err := Redeem(def.ID, true, old.Key, user.Id)
+					require.NoError(t, err)
+					assert.Equal(t, 10, quota)
+					legacyWallet, err := GetTenantUserAccount(def.ID, user.Id)
+					require.NoError(t, err)
+					assert.Equal(t, 110, legacyWallet.Quota)
+				}
+			})
+		}
+	}
 }

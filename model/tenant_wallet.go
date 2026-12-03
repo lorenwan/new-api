@@ -193,33 +193,7 @@ func IncreaseTenantUserQuota(tenantID, userID int, quota int, db bool) error {
 		return IncreaseUserQuota(userID, quota, false)
 	}
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		if _, err := EnsureTenantUserAccountWithTx(tx, tenantID, userID); err != nil {
-			return err
-		}
-		if tenant.Slug == "default" {
-			var user User
-			if err := lockForUpdate(tx).Select("id", "quota").First(&user, userID).Error; err != nil {
-				return err
-			}
-			if user.Quota > common.MaxWalletQuota-quota {
-				return ErrWalletQuotaLimitExceeded
-			}
-			after := user.Quota + quota
-			if err := tx.Model(&User{}).Where("id = ?", userID).Update("quota", after).Error; err != nil {
-				return err
-			}
-			return tx.Model(&TenantUserAccount{}).Where("tenant_id = ? AND user_id = ?", tenantID, userID).Update("quota", after).Error
-		}
-		result := tx.Model(&TenantUserAccount{}).
-			Where("tenant_id = ? AND user_id = ? AND quota <= ?", tenantID, userID, common.MaxWalletQuota-quota).
-			Update("quota", gorm.Expr("quota + ?", quota))
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected != 1 {
-			return ErrWalletQuotaLimitExceeded
-		}
-		return nil
+		return creditTenantWallet(tx, tenantID, userID, quota, tenant.Slug == "default")
 	})
 	if err != nil {
 		return err
@@ -230,6 +204,43 @@ func IncreaseTenantUserQuota(tenantID, userID int, quota int, db bool) error {
 				common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
 			}
 		})
+	}
+	return nil
+}
+
+// creditTenantWallet credits a wallet inside the same transaction as its business record.
+func creditTenantWallet(tx *gorm.DB, tenantID, userID, quota int, isDefault bool) error {
+	if quota < 0 {
+		return errors.New("quota cannot be negative")
+	}
+	if err := common.ValidateWalletQuota(quota); err != nil {
+		return err
+	}
+	if _, err := EnsureTenantUserAccountWithTx(tx, tenantID, userID); err != nil {
+		return err
+	}
+	if isDefault {
+		var user User
+		if err := lockForUpdate(tx).Select("id", "quota").First(&user, userID).Error; err != nil {
+			return err
+		}
+		if user.Quota > common.MaxWalletQuota-quota {
+			return ErrWalletQuotaLimitExceeded
+		}
+		after := user.Quota + quota
+		if err := tx.Model(&User{}).Where("id = ?", userID).Update("quota", after).Error; err != nil {
+			return err
+		}
+		return tx.Model(&TenantUserAccount{}).Where("tenant_id = ? AND user_id = ?", tenantID, userID).Update("quota", after).Error
+	}
+	result := tx.Model(&TenantUserAccount{}).
+		Where("tenant_id = ? AND user_id = ? AND quota <= ?", tenantID, userID, common.MaxWalletQuota-quota).
+		Update("quota", gorm.Expr("quota + ?", quota))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrWalletQuotaLimitExceeded
 	}
 	return nil
 }

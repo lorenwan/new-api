@@ -45,6 +45,7 @@ import { formatQuotaWithCurrency } from '@/lib/currency'
 import dayjs from '@/lib/dayjs'
 import { handleServerError } from '@/lib/handle-server-error'
 import { createServerError } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { cn } from '@/lib/utils'
 
 import { getCheckinStatus, performCheckin } from '../api'
@@ -85,7 +86,7 @@ export function CheckinCalendarCard({
     isLoading,
     refetch,
   } = useQuery({
-    queryKey: ['checkin-status', currentMonthStr],
+    queryKey: ['checkin-status', getCurrentTenantKey(), currentMonthStr],
     queryFn: async () => {
       const res = await getCheckinStatus(currentMonthStr)
       if (res.success && res.data) {

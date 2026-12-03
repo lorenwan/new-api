@@ -44,6 +44,7 @@ func GetStatus(c *gin.Context) {
 	// visibility and chat presets come from the explicitly requested tenant.
 	tenantValues := map[string]string{}
 	tenantScoped := false
+	checkinEnabled := operation_setting.GetCheckinSetting().Enabled
 	if slug, explicit := c.GetQuery("tenant"); explicit {
 		var tenant model.Tenant
 		if err := model.DB.Where("slug = ? AND status = ?", slug, common.UserStatusEnabled).First(&tenant).Error; err != nil {
@@ -54,6 +55,9 @@ func GetStatus(c *gin.Context) {
 		if err != nil {
 			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
 			return
+		}
+		if tenant.Slug != "default" {
+			checkinEnabled = model.TenantCheckinSetting(values).Enabled
 		}
 		tenantValues = values
 		tenantScoped = true
@@ -141,7 +145,7 @@ func GetStatus(c *gin.Context) {
 		"setup":                       constant.Setup,
 		"user_agreement_enabled":      legalSetting.UserAgreement != "",
 		"privacy_policy_enabled":      legalSetting.PrivacyPolicy != "",
-		"checkin_enabled":             operation_setting.GetCheckinSetting().Enabled,
+		"checkin_enabled":             checkinEnabled,
 		"log_export_enabled":          operation_setting.GetLogSetting().UserExportEnabled,
 		"log_max_range_days":          operation_setting.GetLogSetting().MaxRangeDays,
 		"quota_remind_enabled":        common.QuotaRemindEnabled,

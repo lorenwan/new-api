@@ -16,7 +16,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useParams, useSearch } from '@tanstack/react-router'
+
 import { SettingsPage } from '../components/settings-page'
+import { isTenantSettingsSectionPath } from '../option-scope'
 import type { BillingSettings } from '../types'
 import {
   BILLING_DEFAULT_SECTION,
@@ -113,8 +116,17 @@ const defaultBillingSettings: BillingSettings = {
 }
 
 export function BillingSettings() {
+  const { section } = useParams({
+    from: '/_authenticated/system-settings/billing/$section',
+  })
+  const { tenant } = useSearch({ strict: false })
   return (
     <SettingsPage
+      tenant={
+        isTenantSettingsSectionPath(`/system-settings/billing/${section}`)
+          ? tenant
+          : undefined
+      }
       routePath='/_authenticated/system-settings/billing/$section'
       defaultSettings={defaultBillingSettings}
       defaultSection={BILLING_DEFAULT_SECTION}

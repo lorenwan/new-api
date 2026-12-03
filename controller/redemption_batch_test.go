@@ -85,7 +85,7 @@ func TestDeleteRedemptionBatch(t *testing.T) {
 				common.SetDatabaseTypes(previousMain, previousLog)
 				common.RedisEnabled = previousRedis
 			})
-			for _, table := range []any{&model.User{}, &model.Redemption{}, &model.Tenant{}, &model.TenantMembership{}} {
+			for _, table := range []any{&model.User{}, &model.Redemption{}, &model.Tenant{}, &model.TenantMembership{}, &model.Option{}} {
 				require.False(t, db.Migrator().HasTable(table), "use an empty test database")
 				require.NoError(t, db.AutoMigrate(table))
 				t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(table)) })
@@ -93,6 +93,7 @@ func TestDeleteRedemptionBatch(t *testing.T) {
 			require.False(t, logDB.Migrator().HasTable(&model.AuditLog{}), "use an empty test log database")
 			require.NoError(t, logDB.AutoMigrate(&model.AuditLog{}))
 			t.Cleanup(func() { require.NoError(t, logDB.Migrator().DropTable(&model.AuditLog{})) })
+			require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()))
 			token := "redemption-audit-test-token"
 			admin := model.User{Username: "redemption-audit-admin", Password: "unused", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, Group: "default", AccessToken: &token}
 			require.NoError(t, db.Create(&admin).Error)
@@ -138,7 +139,7 @@ func TestDeleteRedemptionBatch(t *testing.T) {
 					assert.Equal(t, "redemption.delete_batch", events[0].Action)
 				})
 			}
-			_, err = model.BatchDeleteRedemptions(nil)
+			_, err = model.BatchDeleteRedemptions(0, true, nil)
 			require.Error(t, err)
 			requestedIDs := make([]int, 0, 17)
 			for _, code := range codes[:15] {
