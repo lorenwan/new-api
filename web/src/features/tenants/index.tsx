@@ -45,6 +45,8 @@ import {
 } from '@/lib/server-error-message'
 import type { Tenant } from '@/lib/tenant'
 
+import { DeploymentReconciliationSection } from './components/deployment-reconciliation-section'
+
 type Result<T> = { success: boolean; data: T; message?: string }
 
 type Membership = {
@@ -367,6 +369,7 @@ export function TenantManagement() {
         handleConfirm={removeUser}
       />
       <SecureVerificationDialog {...verification.dialogProps} />
+      <DeploymentReconciliationSection tenants={tenants.data?.items ?? []} />
     </Main>
   )
 }
