@@ -89,6 +89,7 @@ func (w *WalletFunding) Refund() error {
 // ---------------------------------------------------------------------------
 
 type SubscriptionFunding struct {
+	tenantID       int
 	requestId      string
 	userId         int
 	modelName      string
@@ -107,7 +108,7 @@ func (s *SubscriptionFunding) Source() string { return BillingSourceSubscription
 
 func (s *SubscriptionFunding) PreConsume(_ int) error {
 	// amount 参数被忽略，使用内部 s.amount（已在构造时根据 preConsumedQuota 计算）
-	res, err := model.PreConsumeUserSubscription(s.requestId, s.userId, s.modelName, 0, s.amount)
+	res, err := model.PreConsumeUserSubscription(s.requestId, s.userId, s.modelName, 0, s.amount, s.tenantID)
 	if err != nil {
 		return err
 	}
@@ -116,7 +117,7 @@ func (s *SubscriptionFunding) PreConsume(_ int) error {
 	s.AmountTotal = res.AmountTotal
 	s.AmountUsedAfter = res.AmountUsedAfter
 	// 获取订阅计划信息
-	if planInfo, err := model.GetSubscriptionPlanInfoByUserSubscriptionId(res.UserSubscriptionId); err == nil && planInfo != nil {
+	if planInfo, err := model.GetSubscriptionPlanInfoByUserSubscriptionId(res.UserSubscriptionId, s.tenantID); err == nil && planInfo != nil {
 		s.PlanId = planInfo.PlanId
 		s.PlanTitle = planInfo.PlanTitle
 	}
@@ -128,7 +129,7 @@ func (s *SubscriptionFunding) Settle(delta int) error {
 		s.settledDelta = 0
 		return nil
 	}
-	applied, err := model.SettleUserSubscriptionDelta(s.subscriptionId, int64(delta))
+	applied, err := model.SettleUserSubscriptionDelta(s.subscriptionId, int64(delta), s.tenantID)
 	if err != nil {
 		return err
 	}
@@ -141,7 +142,7 @@ func (s *SubscriptionFunding) Refund() error {
 		return nil
 	}
 	return refundWithRetry(func() error {
-		return model.RefundSubscriptionPreConsume(s.requestId)
+		return model.RefundSubscriptionPreConsume(s.requestId, s.tenantID)
 	})
 }
 

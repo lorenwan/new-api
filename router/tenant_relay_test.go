@@ -45,6 +45,10 @@ func TestTenantPricingManagementAndSyncRelayEndToEnd(t *testing.T) {
 		&model.AuthzRole{},
 		&model.Option{},
 		&model.TenantOption{},
+		&model.SubscriptionPlan{},
+		&model.SubscriptionOrder{},
+		&model.UserSubscription{},
+		&model.SubscriptionPreConsumeRecord{},
 	))
 	require.NoError(t, i18n.Init())
 	require.NoError(t, authz.Init(model.DB))
@@ -388,4 +392,44 @@ func TestTenantPricingManagementAndSyncRelayEndToEnd(t *testing.T) {
 	// Same user + same model on Beta still succeeds on its first request in the window.
 	rlB1 := doJSONRequest(t, engine, http.MethodPost, "/v1/chat/completions", "Bearer sk-"+keyBetaVip.Key, chatReq)
 	assert.Equal(t, http.StatusOK, rlB1.Code)
+
+	// 9. Subscription-only relay consumes and refunds the original tenant's subscription.
+	setting.ModelRequestRateLimitEnabled = false
+	require.NoError(t, model.PurgeSubscriptionPlanCache())
+	t.Cleanup(func() { _ = model.PurgeSubscriptionPlanCache() })
+	for _, tenant := range tenants[1:] {
+		plan := model.SubscriptionPlan{TenantID: tenant.ID, Title: "Shared subscription", Enabled: true, DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1, TotalAmount: 1_000_000}
+		require.NoError(t, model.DB.Create(&plan).Error)
+		_, err := model.AdminBindSubscription(caller.Id, plan.Id, "", tenant.ID)
+		require.NoError(t, err)
+		require.NoError(t, model.UpdateTenantUserBillingPreference(tenant.ID, caller.Id, "subscription_only"))
+	}
+	beforeA, err := model.GetTenantUserAccount(tenants[1].ID, caller.Id)
+	require.NoError(t, err)
+	beforeB, err := model.GetTenantUserAccount(tenants[2].ID, caller.Id)
+	require.NoError(t, err)
+	subRelay := doJSONRequest(t, engine, http.MethodPost, "/v1/chat/completions", "Bearer sk-"+keyAlphaAuto.Key, chatReq)
+	require.Equal(t, http.StatusOK, subRelay.Code, subRelay.Body.String())
+	subsA, err := model.GetAllActiveUserSubscriptions(caller.Id, tenants[1].ID)
+	require.NoError(t, err)
+	require.Len(t, subsA, 1)
+	assert.EqualValues(t, 400, subsA[0].Subscription.AmountUsed)
+	subsB, err := model.GetAllActiveUserSubscriptions(caller.Id, tenants[2].ID)
+	require.NoError(t, err)
+	require.Len(t, subsB, 1)
+	assert.Zero(t, subsB[0].Subscription.AmountUsed)
+	betaFailCount.Store(int64(common.RetryTimes + 1))
+	failedSubscription := doJSONRequest(t, engine, http.MethodPost, "/v1/chat/completions", "Bearer sk-"+keyBetaVip.Key, exprReq)
+	assert.GreaterOrEqual(t, failedSubscription.Code, 400)
+	require.Eventually(t, func() bool {
+		var sub model.UserSubscription
+		return model.DB.First(&sub, subsB[0].Subscription.Id).Error == nil && sub.AmountUsed == 0
+	}, 3*time.Second, 20*time.Millisecond)
+	afterA, err := model.GetTenantUserAccount(tenants[1].ID, caller.Id)
+	require.NoError(t, err)
+	afterB, err := model.GetTenantUserAccount(tenants[2].ID, caller.Id)
+	require.NoError(t, err)
+	assert.Equal(t, beforeA.Quota, afterA.Quota)
+	assert.Equal(t, beforeB.Quota, afterB.Quota)
+
 }

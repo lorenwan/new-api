@@ -21,6 +21,7 @@ import { useTranslation } from 'react-i18next'
 
 import { SectionPageLayout } from '@/components/layout'
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 import { SubscriptionsDialogs } from './components/subscriptions-dialogs'
 import { SubscriptionsPrimaryButtons } from './components/subscriptions-primary-buttons'
@@ -78,7 +79,7 @@ function SubscriptionsContent() {
 
 export function Subscriptions() {
   return (
-    <SubscriptionsProvider>
+    <SubscriptionsProvider key={getCurrentTenantKey()}>
       <SubscriptionsContent />
     </SubscriptionsProvider>
   )

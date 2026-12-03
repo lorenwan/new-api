@@ -380,9 +380,6 @@ func migrateDB() error {
 		&TwoFA{},
 		&TwoFABackupCode{},
 		&Checkin{},
-		&SubscriptionOrder{},
-		&UserSubscription{},
-		&SubscriptionPreConsumeRecord{},
 		&CustomOAuthProvider{},
 		&UserOAuthBinding{},
 		&PerfMetric{},
@@ -416,14 +413,27 @@ func migrateDB() error {
 	if err := InitializeExternalIdentityClaims(); err != nil {
 		return err
 	}
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+	return migrateTenantSubscriptionSchemas(DB)
+}
+
+func migrateTenantSubscriptionSchemas(db *gorm.DB) error {
+	if db.Dialector.Name() == "sqlite" {
 		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
 			return err
 		}
-	} else {
-		if err := DB.AutoMigrate(&SubscriptionPlan{}); err != nil {
+	} else if err := db.AutoMigrate(&SubscriptionPlan{}); err != nil {
+		return err
+	}
+	if !db.Migrator().HasIndex(&SubscriptionPlan{}, "TenantID") {
+		if err := db.Migrator().CreateIndex(&SubscriptionPlan{}, "TenantID"); err != nil {
 			return err
 		}
+	}
+	if err := db.AutoMigrate(&SubscriptionOrder{}, &UserSubscription{}, &SubscriptionPreConsumeRecord{}); err != nil {
+		return err
+	}
+	if db.Migrator().HasIndex(&SubscriptionPreConsumeRecord{}, "idx_subscription_pre_consume_records_request_id") {
+		return db.Migrator().DropIndex(&SubscriptionPreConsumeRecord{}, "idx_subscription_pre_consume_records_request_id")
 	}
 	return nil
 }
@@ -544,6 +554,7 @@ func ensureSubscriptionPlanTableSQLite() error {
 	if !DB.Migrator().HasTable(tableName) {
 		createSQL := `CREATE TABLE ` + "`" + tableName + "`" + ` (
 ` + "`id`" + ` integer,
+` + "`tenant_id`" + ` integer NOT NULL DEFAULT 0,
 ` + "`title`" + ` varchar(128) NOT NULL,
 ` + "`subtitle`" + ` varchar(255) DEFAULT '',
 ` + "`price_amount`" + ` decimal(10,6) NOT NULL,
@@ -581,6 +592,7 @@ PRIMARY KEY (` + "`id`" + `)
 		existing[c.Name] = struct{}{}
 	}
 	required := []sqliteColumnDef{
+		{Name: "tenant_id", DDL: "`tenant_id` integer NOT NULL DEFAULT 0"},
 		{Name: "title", DDL: "`title` varchar(128) NOT NULL"},
 		{Name: "subtitle", DDL: "`subtitle` varchar(255) DEFAULT ''"},
 		{Name: "price_amount", DDL: "`price_amount` decimal(10,6) NOT NULL"},

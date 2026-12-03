@@ -121,9 +121,14 @@ func isTenantSettingsRoute(c *gin.Context) bool {
 }
 
 func isTenantWalletRoute(c *gin.Context) bool {
+	if strings.HasPrefix(c.FullPath(), "/api/subscription/admin/") {
+		return true
+	}
 	switch c.FullPath() {
-	case "/api/subscription/self":
+	case "/api/subscription/self", "/api/subscription/plans":
 		return c.Request.Method == http.MethodGet
+	case "/api/subscription/balance/pay":
+		return c.Request.Method == http.MethodPost
 	case "/api/subscription/self/preference":
 		return c.Request.Method == http.MethodPut
 	default:

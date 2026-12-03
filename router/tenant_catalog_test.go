@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -445,4 +446,76 @@ func TestTenantChannelTestFetchModelsAndBalanceUseOwningChannel(t *testing.T) {
 	for _, entry := range betaRequests {
 		assert.NotContains(t, entry, "sk-alpha-live")
 	}
+}
+
+func TestTenantSubscriptionManagementAndFunding(t *testing.T) {
+	engine, tenants, alpha, beta, shared := setupTenantCatalogRouterTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionPlan{}, &model.SubscriptionOrder{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.TopUp{}))
+	require.NoError(t, model.PurgeSubscriptionPlanCache())
+	payment := operation_setting.GetPaymentSetting()
+	oldPayment := *payment
+	payment.ComplianceConfirmed = true
+	payment.ComplianceTermsVersion = operation_setting.CurrentComplianceTermsVersion
+	t.Cleanup(func() { *payment = oldPayment; _ = model.PurgeSubscriptionPlanCache() })
+	alphaAuth, betaAuth, sharedAuth := authBearerForUser(t, alpha.Id), authBearerForUser(t, beta.Id), authBearerForUser(t, shared.Id)
+	for _, tid := range []int{tenants[1].ID, tenants[2].ID} {
+		require.NoError(t, model.DB.Create(&model.TenantUserAccount{TenantID: tid, UserID: shared.Id, Quota: 1000000, BillingPreference: "subscription_only"}).Error)
+	}
+	type envelope struct {
+		Success bool                   `json:"success"`
+		Data    model.SubscriptionPlan `json:"data"`
+	}
+	created := make([]model.SubscriptionPlan, 0, 2)
+	for _, entry := range []struct{ auth, slug string }{{alphaAuth, "alpha"}, {betaAuth, "beta"}} {
+		rec := doJSONRequest(t, engine, http.MethodPost, "/api/subscription/admin/plans?tenant="+entry.slug, entry.auth, `{"plan":{"title":"same title","price_amount":1,"total_amount":100,"duration_unit":"month","duration_value":1,"enabled":true}}`)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		env := decodeAPIJSON[envelope](t, rec)
+		require.True(t, env.Success, rec.Body.String())
+		created = append(created, env.Data)
+	}
+	rec := doJSONRequest(t, engine, http.MethodGet, "/api/subscription/admin/plans?tenant=alpha", alphaAuth, "")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), fmt.Sprintf(`"id":%d`, created[0].Id))
+	assert.NotContains(t, rec.Body.String(), fmt.Sprintf(`"id":%d`, created[1].Id))
+	rec = doJSONRequest(t, engine, http.MethodPatch, fmt.Sprintf("/api/subscription/admin/plans/%d?tenant=alpha", created[1].Id), alphaAuth, `{"enabled":false}`)
+	assert.False(t, decodeAPIJSON[envelope](t, rec).Success)
+	rec = doJSONRequest(t, engine, http.MethodPost, "/api/subscription/balance/pay?tenant=alpha", sharedAuth, fmt.Sprintf(`{"plan_id":%d}`, created[1].Id))
+	assert.False(t, decodeAPIJSON[envelope](t, rec).Success)
+	for i, slug := range []string{"alpha", "beta"} {
+		rec = doJSONRequest(t, engine, http.MethodPost, "/api/subscription/balance/pay?tenant="+slug, sharedAuth, fmt.Sprintf(`{"plan_id":%d}`, created[i].Id))
+		require.True(t, decodeAPIJSON[envelope](t, rec).Success, rec.Body.String())
+	}
+	subsA, err := model.GetAllUserSubscriptions(shared.Id, tenants[1].ID)
+	require.NoError(t, err)
+	require.Len(t, subsA, 1)
+	subsB, err := model.GetAllUserSubscriptions(shared.Id, tenants[2].ID)
+	require.NoError(t, err)
+	require.Len(t, subsB, 1)
+	token := model.Token{UserId: shared.Id, Key: "subscription-funding-token", Name: "funding", Status: common.TokenStatusEnabled, RemainQuota: 1000, TenantID: tenants[1].ID}
+	require.NoError(t, model.DB.Create(&token).Error)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{TenantID: tenants[1].ID, TenantSlug: "alpha", UserId: shared.Id, RequestId: "funding-request", TokenId: token.Id, TokenKey: token.Key, ForcePreConsume: true}
+	session, apiErr := service.NewBillingSession(c, info, 10)
+	require.Nil(t, apiErr)
+	require.Equal(t, service.BillingSourceSubscription, info.BillingSource)
+	require.NoError(t, session.ReserveBeforeSubmit(20))
+	require.NoError(t, session.Settle(25))
+	require.NoError(t, session.Settle(25))
+	var a, b model.UserSubscription
+	require.NoError(t, model.DB.First(&a, subsA[0].Subscription.Id).Error)
+	require.NoError(t, model.DB.First(&b, subsB[0].Subscription.Id).Error)
+	assert.EqualValues(t, 25, a.AmountUsed)
+	assert.Zero(t, b.AmountUsed)
+	var updatedToken model.Token
+	require.NoError(t, model.DB.First(&updatedToken, token.Id).Error)
+	assert.Equal(t, 975, updatedToken.RemainQuota)
+	rec = doJSONRequest(t, engine, http.MethodPost, fmt.Sprintf("/api/subscription/admin/user_subscriptions/%d/invalidate?tenant=alpha", b.Id), alphaAuth, "")
+	assert.False(t, decodeAPIJSON[envelope](t, rec).Success)
+	rec = doJSONRequest(t, engine, http.MethodGet, "/api/subscription/self?tenant=beta", sharedAuth, "")
+	assert.Contains(t, rec.Body.String(), fmt.Sprintf(`"plan_id":%d`, created[1].Id))
+	assert.NotContains(t, rec.Body.String(), fmt.Sprintf(`"plan_id":%d`, created[0].Id))
+	// A tenant root has no authority over the other tenant's normal entry points.
+	rec = doJSONRequest(t, engine, http.MethodGet, "/api/subscription/admin/plans?tenant=beta", alphaAuth, "")
+	assert.Equal(t, http.StatusForbidden, rec.Code)
 }
