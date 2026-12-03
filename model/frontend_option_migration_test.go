@@ -425,6 +425,49 @@ func TestDefaultTenantOptionPublishConvergesOnLastCommittedValue(t *testing.T) {
 	assert.Equal(t, "second", common.OptionMap["Notice"], "the runtime must end on the last committed value")
 }
 
+// A background reload reads its snapshot before a concurrent save commits, but
+// applies the snapshot after the save published — the same interleaving the
+// periodic SyncOptions and a save can produce. The reload's apply step must
+// publish the committed value like the save path does, so the runtime ends on
+// the newer committed value instead of the reload's stale snapshot.
+func TestDefaultTenantOptionReloadPublishesLastCommittedValue(t *testing.T) {
+	db := useFrontendOptionMigrationDB(t)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, db.AutoMigrate(&Tenant{}, &Option{}, &TenantOption{}, &SystemTask{}))
+	defaultTenant := Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&defaultTenant).Error)
+	previousMap := common.OptionMap
+	t.Cleanup(func() { common.OptionMap = previousMap })
+	common.OptionMap = map[string]string{}
+
+	require.NoError(t, UpdateTenantOption(defaultTenant.ID, "Notice", "first"))
+	require.NoError(t, db.Create(&Option{Key: "About", Value: "about page"}).Error)
+
+	var interleaving bool
+	require.NoError(t, db.Callback().Query().After("gorm:after_query").Register("test:interleave_tenant_save", func(tx *gorm.DB) {
+		if interleaving || tx.Statement.Table != "options" {
+			return
+		}
+		interleaving = true
+		// The reload has just read its snapshot with "first"; the save commits
+		// and publishes before the reload reaches its apply step.
+		require.NoError(t, UpdateTenantOption(defaultTenant.ID, "Notice", "second"))
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, db.Callback().Query().Remove("test:interleave_tenant_save"))
+	})
+
+	require.NoError(t, LoadOptionsFromDatabase())
+	assert.Equal(t, "second", common.OptionMap["Notice"], "the reload must not revert the runtime to its stale snapshot")
+	assert.Equal(t, "about page", common.OptionMap["About"], "platform options keep publishing through the reload")
+	assert.Equal(t, "second", requireOptionValue(t, db, "Notice"))
+	var row TenantOption
+	require.NoError(t, db.Where("tenant_id = ? AND key = ?", defaultTenant.ID, "Notice").First(&row).Error)
+	assert.Equal(t, "second", row.Value)
+}
+
 // The JSON shape validation rejects numbers, booleans and null where the
 // configuration field expects an array, and arrays where it expects an object.
 func TestTenantOptionArrayValidationRejectsScalarPayloads(t *testing.T) {

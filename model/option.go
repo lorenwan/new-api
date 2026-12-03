@@ -220,6 +220,16 @@ func LoadOptionsFromDatabase() error {
 			passkeyOptions[option.Key] = option.Value
 			continue
 		}
+		if IsTenantOptionKey(option.Key) {
+			// The snapshot may predate a save that committed while this reload
+			// was running. Apply the committed value with the save path's
+			// freshness rule, so the reload running last cannot revert the
+			// runtime to the older value it read at its start.
+			if err := applyCommittedDefaultTenantOption(option.Key, option.Value); err != nil {
+				common.SysLog(common.LogText("failed to update option map: %s", err.Error()))
+			}
+			continue
+		}
 		err := updateOptionMap(option.Key, option.Value)
 		if err != nil {
 			common.SysLog(common.LogText("failed to update option map: %s", err.Error()))

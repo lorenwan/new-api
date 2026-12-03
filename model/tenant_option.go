@@ -134,25 +134,36 @@ func UpdateTenantOption(tenantID int, key, value string) error {
 	return publishDefaultTenantOption(key, value)
 }
 
-// defaultTenantOptionPublishMutex serializes the post-commit runtime refreshes
-// of default-tenant settings, so their publish steps cannot interleave.
+// defaultTenantOptionPublishMutex serializes the runtime refreshes of
+// default-tenant settings — the save path's post-commit publishes and the
+// background reload's applies — so their committed reads and map updates
+// cannot interleave.
 var defaultTenantOptionPublishMutex sync.Mutex
 
-// publishDefaultTenantOption refreshes the in-process runtime for one
-// default-tenant setting after its dual write committed. Two concurrent saves
-// commit in either order relative to their refreshes, so the publish re-reads
-// the committed legacy row under a lock: whichever save publishes last, the
+// applyCommittedDefaultTenantOption refreshes the in-process runtime for one
+// default-tenant setting to the value committed at this moment. Two saves
+// commit in either order relative to their refreshes, and a background reload
+// applies a snapshot read before a concurrent save committed, so the committed
+// legacy row is re-read under the lock: whichever refresh runs last, the
 // runtime ends on the newest committed value instead of reverting to an
 // older one.
-func publishDefaultTenantOption(key, value string) error {
+func applyCommittedDefaultTenantOption(key, value string) error {
 	defaultTenantOptionPublishMutex.Lock()
 	defer defaultTenantOptionPublishMutex.Unlock()
 	var option Option
 	if err := DB.Where(&Option{Key: key}).First(&option).Error; err == nil {
 		value = option.Value
 	}
-	BumpSyncTopic(SyncTopicOptions)
 	return updateOptionMap(key, value)
+}
+
+// publishDefaultTenantOption refreshes the in-process runtime for one
+// default-tenant setting after its dual write committed, and queues the option
+// reload that carries the change to the other nodes.
+func publishDefaultTenantOption(key, value string) error {
+	err := applyCommittedDefaultTenantOption(key, value)
+	BumpSyncTopic(SyncTopicOptions)
+	return err
 }
 
 // UpdateDefaultTenantOption stores one tenant-scoped setting for the default
