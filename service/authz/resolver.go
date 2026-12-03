@@ -32,12 +32,20 @@ func CanInTenant(tenantID, userID, systemRole int, permission Permission) bool {
 	if e == nil {
 		return false
 	}
-	globalEffect, hasGlobal := explicitSubjectEffect(e, UserSubject(userID), permission)
-	if hasGlobal && globalEffect == EffectDeny {
-		return false
-	}
 	overrides, err := tenantOverrides(TenantUserSubject(tenantID, userID), &permission)
 	if err != nil {
+		return false
+	}
+	return inTenantEffectAllows(e, userID, roles, overrides, permission)
+}
+
+// inTenantEffectAllows is the single composition of one permission inside a
+// tenant: a global deny wins, then the tenant's own override decides, then a
+// global allow, then the role baseline. CanInTenant and TenantCapabilities
+// share it so the displayed matrix cannot drift from the enforced verdict.
+func inTenantEffectAllows(e *casbin.SyncedEnforcer, userID int, roles []string, overrides PermissionsMap, permission Permission) bool {
+	globalEffect, hasGlobal := explicitSubjectEffect(e, UserSubject(userID), permission)
+	if hasGlobal && globalEffect == EffectDeny {
 		return false
 	}
 	if actions, ok := overrides[permission.Resource]; ok {
@@ -103,16 +111,10 @@ func TenantCapabilities(tenantID, userID, systemRole int) PermissionsMap {
 		for _, action := range resource.Actions {
 			allowed := slices.ContainsFunc(roles, isSuperuserRole)
 			if !allowed && err == nil && e != nil {
-				if value, ok := overrides[resource.Resource][action.Action]; ok {
-					allowed = value
-				} else {
-					for _, role := range roles {
-						if roleBaselineAllows(e, role, Permission{Resource: resource.Resource, Action: action.Action}) {
-							allowed = true
-							break
-						}
-					}
-				}
+				allowed = inTenantEffectAllows(e, userID, roles, overrides, Permission{
+					Resource: resource.Resource,
+					Action:   action.Action,
+				})
 			}
 			actions[action.Action] = allowed
 		}

@@ -356,6 +356,52 @@ func TestTenantPermissionRevocationDoesNotWaitForPolicyReload(t *testing.T) {
 	assert.Empty(t, ExplicitTenantUserOverrides(1, 42))
 }
 
+// The tenant permission matrix drives what the console displays, so it must
+// answer exactly like CanInTenant: a platform-level deny hides the action from
+// the matrix, a tenant-level grant still shows, and every cell matches the
+// verdict for the same subject and tenant.
+func TestTenantCapabilitiesMatchCanInTenant(t *testing.T) {
+	db := newAuthzTestDB(t)
+	require.NoError(t, Init(db))
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return SetTenantUserPermissionsInTx(tx, 1, 42, PermissionsMap{ResourceChannel: {ActionSensitiveWrite: true}})
+	}))
+	require.NoError(t, ReloadPolicy())
+	// User 42 loses a baseline permission platform-wide but keeps a tenant
+	// grant; user 43 gains a baseline-denied permission platform-wide.
+	require.NoError(t, SetUserPermissions(42, PermissionsMap{ResourceChannel: {ActionRead: false}}))
+	require.NoError(t, SetUserPermissions(43, PermissionsMap{ResourceChannel: {ActionSensitiveWrite: true}}))
+
+	matrix := TenantCapabilities(1, 42, common.RoleAdminUser)
+	assert.False(t, matrix[ResourceChannel][ActionRead], "a globally denied capability must be absent from the tenant matrix")
+	assert.True(t, matrix[ResourceChannel][ActionSensitiveWrite], "a tenant-level grant still shows in the matrix")
+
+	for _, tc := range []struct {
+		name             string
+		tenantID, userID int
+		systemRole       int
+	}{
+		{"globally revoked user with a tenant grant", 1, 42, common.RoleAdminUser},
+		{"globally revoked user in another tenant", 2, 42, common.RoleAdminUser},
+		{"globally granted user", 1, 43, common.RoleAdminUser},
+		{"plain admin", 1, 44, common.RoleAdminUser},
+		{"common user", 1, 45, common.RoleCommonUser},
+		{"root", 1, 46, common.RoleRootUser},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			matrix := TenantCapabilities(tc.tenantID, tc.userID, tc.systemRole)
+			for _, resource := range Catalog() {
+				for _, action := range resource.Actions {
+					permission := Permission{Resource: resource.Resource, Action: action.Action}
+					assert.Equal(t, CanInTenant(tc.tenantID, tc.userID, tc.systemRole, permission),
+						matrix[resource.Resource][action.Action],
+						"%s.%s must agree with CanInTenant", resource.Resource, action.Action)
+				}
+			}
+		})
+	}
+}
+
 func TestCanInTenantAppliesGlobalUserOverridesInsideTenantScope(t *testing.T) {
 	db := newAuthzTestDB(t)
 	require.NoError(t, Init(db))
