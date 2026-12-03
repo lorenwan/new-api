@@ -423,4 +423,39 @@ describe('legacy Suno audio clips', () => {
       { artifacts: [] }
     )
   })
+
+  test('accepts tenant-scoped v2 access tokens and rejects malformed v2 tokens', () => {
+    const v2Token = `v2.42.1700604800.${artifactAccessToken}`
+    const v2Url = `https://media.example.com/v1/tasks/task-public/artifacts/video-main/content?access=${v2Token}`
+    const parsed = parseTaskArtifactsResponse({
+      success: true,
+      data: {
+        artifacts: [
+          {
+            key: 'video-main',
+            type: 'video',
+            content_url: v2Url,
+          },
+        ],
+      },
+    })
+    assert.equal(parsed.artifacts[0]?.content_url, v2Url)
+
+    assert.throws(
+      () =>
+        parseTaskArtifactsResponse({
+          success: true,
+          data: {
+            artifacts: [
+              {
+                key: 'video-main',
+                type: 'video',
+                content_url: `https://media.example.com/v1/tasks/task-public/artifacts/video-main/content?access=v2.bad.1700604800.${artifactAccessToken}`,
+              },
+            ],
+          },
+        }),
+      TaskArtifactApiError
+    )
+  })
 })

@@ -2,15 +2,16 @@ package model
 
 type Midjourney struct {
 	Id          int    `json:"id"`
+	TenantID    int    `json:"tenant_id" gorm:"not null;default:0;index;index:idx_mj_tenant_user_mj,priority:1;index:idx_mj_tenant_submit,priority:1"`
 	Code        int    `json:"code"`
-	UserId      int    `json:"user_id" gorm:"index"`
+	UserId      int    `json:"user_id" gorm:"index;index:idx_mj_tenant_user_mj,priority:2"`
 	Action      string `json:"action" gorm:"type:varchar(40);index"`
-	MjId        string `json:"mj_id" gorm:"index"`
+	MjId        string `json:"mj_id" gorm:"type:varchar(191);index;index:idx_mj_tenant_user_mj,priority:3"`
 	Prompt      string `json:"prompt"`
 	PromptEn    string `json:"prompt_en"`
 	Description string `json:"description"`
 	State       string `json:"state"`
-	SubmitTime  int64  `json:"submit_time" gorm:"index"`
+	SubmitTime  int64  `json:"submit_time" gorm:"index;index:idx_mj_tenant_submit,priority:2"`
 	StartTime   int64  `json:"start_time" gorm:"index"`
 	FinishTime  int64  `json:"finish_time" gorm:"index"`
 	ImageUrl    string `json:"image_url"`
@@ -30,6 +31,7 @@ type Midjourney struct {
 
 // TaskQueryParams 用于包含所有搜索条件的结构体，可以根据需求添加更多字段
 type TaskQueryParams struct {
+	TenantID       int
 	ChannelID      string
 	MjID           string
 	StartTimestamp string
@@ -42,6 +44,10 @@ func GetAllUserTask(userId int, startIdx int, num int, queryParams TaskQueryPara
 
 	// 初始化查询构建器
 	query := DB.Where("user_id = ?", userId)
+	if queryParams.TenantID > 0 {
+		targetID, isDefault := ResolveTenantFilterTarget(DB, queryParams.TenantID)
+		query = applyTenantFilter(query, "", targetID, isDefault)
+	}
 
 	if queryParams.MjID != "" {
 		query = query.Where("mj_id = ?", queryParams.MjID)
@@ -69,6 +75,10 @@ func GetAllTasks(startIdx int, num int, queryParams TaskQueryParams) []*Midjourn
 
 	// 初始化查询构建器
 	query := DB
+	if queryParams.TenantID > 0 {
+		targetID, isDefault := ResolveTenantFilterTarget(DB, queryParams.TenantID)
+		query = applyTenantFilter(query, "", targetID, isDefault)
+	}
 
 	// 添加过滤条件
 	if queryParams.ChannelID != "" {
@@ -118,19 +128,55 @@ func HasUnfinishedMidjourneyTasks() bool {
 }
 
 func GetByOnlyMJId(mjId string) *Midjourney {
+	return GetByOnlyMJIdForTenant(0, mjId)
+}
+
+func GetByOnlyMJIdForTenant(tenantID int, mjId string) *Midjourney {
+	if mjId == "" {
+		return nil
+	}
 	var mj *Midjourney
-	var err error
-	err = DB.Where("mj_id = ?", mjId).First(&mj).Error
+	query := DB.Where("mj_id = ?", mjId)
+	if tenantID > 0 {
+		targetID, isDefault := ResolveTenantFilterTarget(DB, tenantID)
+		query = applyTenantFilter(query, "", targetID, isDefault)
+	}
+	err := query.First(&mj).Error
 	if err != nil {
 		return nil
 	}
 	return mj
 }
 
+func GetUniqueByOnlyMJId(mjId string) *Midjourney {
+	if mjId == "" {
+		return nil
+	}
+	var tasks []*Midjourney
+	if err := DB.Where("mj_id = ?", mjId).Order("id").Limit(2).Find(&tasks).Error; err != nil {
+		return nil
+	}
+	if len(tasks) != 1 {
+		return nil
+	}
+	return tasks[0]
+}
+
 func GetByMJId(userId int, mjId string) *Midjourney {
+	return GetByMJIdForTenant(0, userId, mjId)
+}
+
+func GetByMJIdForTenant(tenantID, userId int, mjId string) *Midjourney {
+	if mjId == "" {
+		return nil
+	}
 	var mj *Midjourney
-	var err error
-	err = DB.Where("user_id = ? and mj_id = ?", userId, mjId).First(&mj).Error
+	query := DB.Where("user_id = ? and mj_id = ?", userId, mjId)
+	if tenantID > 0 {
+		targetID, isDefault := ResolveTenantFilterTarget(DB, tenantID)
+		query = applyTenantFilter(query, "", targetID, isDefault)
+	}
+	err := query.First(&mj).Error
 	if err != nil {
 		return nil
 	}
@@ -138,9 +184,20 @@ func GetByMJId(userId int, mjId string) *Midjourney {
 }
 
 func GetByMJIds(userId int, mjIds []string) []*Midjourney {
+	return GetByMJIdsForTenant(0, userId, mjIds)
+}
+
+func GetByMJIdsForTenant(tenantID, userId int, mjIds []string) []*Midjourney {
+	if len(mjIds) == 0 {
+		return nil
+	}
 	var mj []*Midjourney
-	var err error
-	err = DB.Where("user_id = ? and mj_id in (?)", userId, mjIds).Find(&mj).Error
+	query := DB.Where("user_id = ? and mj_id in (?)", userId, mjIds)
+	if tenantID > 0 {
+		targetID, isDefault := ResolveTenantFilterTarget(DB, tenantID)
+		query = applyTenantFilter(query, "", targetID, isDefault)
+	}
+	err := query.Find(&mj).Error
 	if err != nil {
 		return nil
 	}
@@ -162,6 +219,9 @@ func UpdateProgress(id int, progress string) error {
 }
 
 func (midjourney *Midjourney) Insert() error {
+	if midjourney.TenantID == 0 {
+		midjourney.TenantID = resolveEffectiveTenantID(DB, 0)
+	}
 	var err error
 	err = DB.Create(midjourney).Error
 	return err
@@ -215,6 +275,10 @@ func MjBulkUpdateByTaskIds(taskIDs []int, params map[string]any) error {
 func CountAllTasks(queryParams TaskQueryParams) int64 {
 	var total int64
 	query := DB.Model(&Midjourney{})
+	if queryParams.TenantID > 0 {
+		targetID, isDefault := ResolveTenantFilterTarget(DB, queryParams.TenantID)
+		query = applyTenantFilter(query, "", targetID, isDefault)
+	}
 	if queryParams.ChannelID != "" {
 		query = query.Where("channel_id = ?", queryParams.ChannelID)
 	}
@@ -235,6 +299,10 @@ func CountAllTasks(queryParams TaskQueryParams) int64 {
 func CountAllUserTask(userId int, queryParams TaskQueryParams) int64 {
 	var total int64
 	query := DB.Model(&Midjourney{}).Where("user_id = ?", userId)
+	if queryParams.TenantID > 0 {
+		targetID, isDefault := ResolveTenantFilterTarget(DB, queryParams.TenantID)
+		query = applyTenantFilter(query, "", targetID, isDefault)
+	}
 	if queryParams.MjID != "" {
 		query = query.Where("mj_id = ?", queryParams.MjID)
 	}

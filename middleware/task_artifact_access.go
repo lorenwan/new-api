@@ -12,7 +12,11 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const TaskArtifactAccessContextKey = "task_artifact_access"
+const (
+	TaskArtifactAccessContextKey         = "task_artifact_access"
+	TaskArtifactAccessTenantIDContextKey = "task_artifact_access_tenant_id"
+	TaskArtifactAccessLegacyContextKey   = "task_artifact_access_legacy"
+)
 
 const (
 	taskArtifactAccessRawContextKey       = "task_artifact_access_raw"
@@ -196,7 +200,8 @@ func TokenOrTaskArtifactAccessAuth(taskParam, artifactParam string) gin.HandlerF
 		if ip == "" {
 			ip = "unknown"
 		}
-		if invalid || !service.VerifyTaskArtifactAccess(rawAccess, taskID, artifactKey) {
+		verified, tenantID, isLegacy := service.VerifyTaskArtifactAccessWithTenant(rawAccess, taskID, artifactKey, time.Now())
+		if invalid || !verified {
 			if !taskArtifactAnonymousLimiter.invalidAttempt(time.Now(), ip) {
 				writeTaskArtifactAccessLimited(c)
 				return
@@ -213,12 +218,21 @@ func TokenOrTaskArtifactAccessAuth(taskParam, artifactParam string) gin.HandlerF
 		defer release()
 
 		c.Set(TaskArtifactAccessContextKey, true)
+		c.Set(TaskArtifactAccessTenantIDContextKey, tenantID)
+		c.Set(TaskArtifactAccessLegacyContextKey, isLegacy)
 		c.Next()
 	}
 }
 
 func IsTaskArtifactAccess(c *gin.Context) bool {
 	return c != nil && c.GetBool(TaskArtifactAccessContextKey)
+}
+
+func TaskArtifactAccessScope(c *gin.Context) (tenantID int, isLegacy bool) {
+	if c == nil {
+		return 0, false
+	}
+	return c.GetInt(TaskArtifactAccessTenantIDContextKey), c.GetBool(TaskArtifactAccessLegacyContextKey)
 }
 
 func writeTaskArtifactAccessNotFound(c *gin.Context) {
