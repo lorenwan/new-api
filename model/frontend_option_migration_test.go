@@ -421,7 +421,7 @@ func TestDefaultTenantOptionPublishConvergesOnLastCommittedValue(t *testing.T) {
 
 	// The first committer's refresh runs after the second commit landed —
 	// exactly the interleaving two concurrent saves can produce.
-	require.NoError(t, publishDefaultTenantOption("Notice", "first"))
+	require.NoError(t, publishDefaultTenantOption("Notice"))
 	assert.Equal(t, "second", common.OptionMap["Notice"], "the runtime must end on the last committed value")
 }
 
@@ -431,41 +431,68 @@ func TestDefaultTenantOptionPublishConvergesOnLastCommittedValue(t *testing.T) {
 // publish the committed value like the save path does, so the runtime ends on
 // the newer committed value instead of the reload's stale snapshot.
 func TestDefaultTenantOptionReloadPublishesLastCommittedValue(t *testing.T) {
-	db := useFrontendOptionMigrationDB(t)
-	sqlDB, err := db.DB()
-	require.NoError(t, err)
-	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.AutoMigrate(&Tenant{}, &Option{}, &TenantOption{}, &SystemTask{}))
-	defaultTenant := Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
-	require.NoError(t, db.Create(&defaultTenant).Error)
-	previousMap := common.OptionMap
-	t.Cleanup(func() { common.OptionMap = previousMap })
-	common.OptionMap = map[string]string{}
+	readFailure := errors.New("committed tenant option unavailable")
+	for _, tc := range []struct {
+		name    string
+		readErr error
+	}{
+		{name: "uses the latest commit"},
+		{name: "preserves runtime and retries after a failed read", readErr: readFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := useFrontendOptionMigrationDB(t)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+			require.NoError(t, db.AutoMigrate(&Tenant{}, &Option{}, &TenantOption{}, &SystemTask{}))
+			defaultTenant := Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&defaultTenant).Error)
+			previousMap := common.OptionMap
+			t.Cleanup(func() { common.OptionMap = previousMap })
+			common.OptionMap = map[string]string{}
 
-	require.NoError(t, UpdateTenantOption(defaultTenant.ID, "Notice", "first"))
-	require.NoError(t, db.Create(&Option{Key: "About", Value: "about page"}).Error)
+			require.NoError(t, UpdateTenantOption(defaultTenant.ID, "Notice", "first"))
+			require.NoError(t, db.Create(&Option{Key: "About", Value: "about page"}).Error)
 
-	var interleaving bool
-	require.NoError(t, db.Callback().Query().After("gorm:after_query").Register("test:interleave_tenant_save", func(tx *gorm.DB) {
-		if interleaving || tx.Statement.Table != "options" {
-			return
-		}
-		interleaving = true
-		// The reload has just read its snapshot with "first"; the save commits
-		// and publishes before the reload reaches its apply step.
-		require.NoError(t, UpdateTenantOption(defaultTenant.ID, "Notice", "second"))
-	}))
-	t.Cleanup(func() {
-		require.NoError(t, db.Callback().Query().Remove("test:interleave_tenant_save"))
-	})
+			var interleaved bool
+			var failNextRead bool
+			require.NoError(t, db.Callback().Query().After("gorm:after_query").Register("test:interleave_tenant_save", func(tx *gorm.DB) {
+				if interleaved || tx.Statement.Table != "options" {
+					return
+				}
+				interleaved = true
+				// The reload read "first". The save publishes "second" before the reload applies.
+				require.NoError(t, UpdateTenantOption(defaultTenant.ID, "Notice", "second"))
+				failNextRead = tc.readErr != nil
+			}))
+			t.Cleanup(func() {
+				require.NoError(t, db.Callback().Query().Remove("test:interleave_tenant_save"))
+			})
+			require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:fail_committed_tenant_read", func(tx *gorm.DB) {
+				if _, single := tx.Statement.Dest.(*Option); single && tx.Statement.Table == "options" && failNextRead {
+					failNextRead = false
+					tx.AddError(tc.readErr)
+				}
+			}))
+			t.Cleanup(func() {
+				require.NoError(t, db.Callback().Query().Remove("test:fail_committed_tenant_read"))
+			})
 
-	require.NoError(t, LoadOptionsFromDatabase())
-	assert.Equal(t, "second", common.OptionMap["Notice"], "the reload must not revert the runtime to its stale snapshot")
-	assert.Equal(t, "about page", common.OptionMap["About"], "platform options keep publishing through the reload")
-	assert.Equal(t, "second", requireOptionValue(t, db, "Notice"))
-	var row TenantOption
-	require.NoError(t, db.Where("tenant_id = ? AND key = ?", defaultTenant.ID, "Notice").First(&row).Error)
-	assert.Equal(t, "second", row.Value)
+			err = LoadOptionsFromDatabase()
+			assert.ErrorIs(t, err, tc.readErr)
+			assert.Equal(t, "second", common.OptionMap["Notice"], "the reload must not revert the runtime to its stale snapshot")
+			assert.Equal(t, "about page", common.OptionMap["About"], "platform options keep publishing through the reload")
+			assert.Equal(t, "second", requireOptionValue(t, db, "Notice"))
+			var row TenantOption
+			require.NoError(t, db.Where("tenant_id = ? AND key = ?", defaultTenant.ID, "Notice").First(&row).Error)
+			assert.Equal(t, "second", row.Value)
+
+			if tc.readErr != nil {
+				require.NoError(t, LoadOptionsFromDatabase())
+				assert.Equal(t, "second", common.OptionMap["Notice"])
+			}
+		})
+	}
 }
 
 // The JSON shape validation rejects numbers, booleans and null where the

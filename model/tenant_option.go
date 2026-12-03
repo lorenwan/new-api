@@ -131,7 +131,7 @@ func UpdateTenantOption(tenantID int, key, value string) error {
 	if !refreshRuntime {
 		return nil
 	}
-	return publishDefaultTenantOption(key, value)
+	return publishDefaultTenantOption(key)
 }
 
 // defaultTenantOptionPublishMutex serializes the runtime refreshes of
@@ -147,21 +147,21 @@ var defaultTenantOptionPublishMutex sync.Mutex
 // legacy row is re-read under the lock: whichever refresh runs last, the
 // runtime ends on the newest committed value instead of reverting to an
 // older one.
-func applyCommittedDefaultTenantOption(key, value string) error {
+func applyCommittedDefaultTenantOption(key string) error {
 	defaultTenantOptionPublishMutex.Lock()
 	defer defaultTenantOptionPublishMutex.Unlock()
 	var option Option
-	if err := DB.Where(&Option{Key: key}).First(&option).Error; err == nil {
-		value = option.Value
+	if err := DB.Where(&Option{Key: key}).First(&option).Error; err != nil {
+		return fmt.Errorf("read committed tenant option %q: %w", key, err)
 	}
-	return updateOptionMap(key, value)
+	return updateOptionMap(key, option.Value)
 }
 
 // publishDefaultTenantOption refreshes the in-process runtime for one
 // default-tenant setting after its dual write committed, and queues the option
 // reload that carries the change to the other nodes.
-func publishDefaultTenantOption(key, value string) error {
-	err := applyCommittedDefaultTenantOption(key, value)
+func publishDefaultTenantOption(key string) error {
+	err := applyCommittedDefaultTenantOption(key)
 	BumpSyncTopic(SyncTopicOptions)
 	return err
 }

@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"maps"
 	"strconv"
 	"strings"
@@ -198,8 +199,8 @@ func InitOptionMap() {
 	}
 }
 
-// LoadOptionsFromDatabase applies every stored option. A failed read keeps
-// the options in memory as they are.
+// LoadOptionsFromDatabase applies stored options. A failed read leaves the
+// affected runtime values in place and allows the sync topic to retry.
 func LoadOptionsFromDatabase() error {
 	requestPolicyOptionMutex.Lock()
 	defer requestPolicyOptionMutex.Unlock()
@@ -214,6 +215,7 @@ func LoadOptionsFromDatabase() error {
 			common.SysError(common.LogText("invalid request policy: %s", err.Error()))
 		}
 	}()
+	var tenantOptionErr error
 	passkeyOptions := make(map[string]string)
 	for _, option := range options {
 		if IsPasskeyDomainOption(option.Key) {
@@ -225,9 +227,7 @@ func LoadOptionsFromDatabase() error {
 			// was running. Apply the committed value with the save path's
 			// freshness rule, so the reload running last cannot revert the
 			// runtime to the older value it read at its start.
-			if err := applyCommittedDefaultTenantOption(option.Key, option.Value); err != nil {
-				common.SysLog(common.LogText("failed to update option map: %s", err.Error()))
-			}
+			tenantOptionErr = errors.Join(tenantOptionErr, applyCommittedDefaultTenantOption(option.Key))
 			continue
 		}
 		err := updateOptionMap(option.Key, option.Value)
@@ -236,7 +236,7 @@ func LoadOptionsFromDatabase() error {
 		}
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
-	return nil
+	return tenantOptionErr
 }
 
 func SyncOptions(frequency int) {
