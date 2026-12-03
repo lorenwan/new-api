@@ -74,7 +74,16 @@ var (
 	modelEnableGroups     = make(map[string][]string)
 	modelQuotaTypeMap     = make(map[string]int)
 	modelEnableGroupsLock = sync.RWMutex{}
+
+	tenantPricingCache = make(map[int]*tenantPricingSnapshot)
 )
+
+type tenantPricingSnapshot struct {
+	pricing              []Pricing
+	vendors              []PricingVendor
+	supportedEndpointMap map[string]common.EndpointInfo
+	updatedAt            time.Time
+}
 
 var (
 	modelSupportEndpointTypes = make(map[string][]constant.EndpointType)
@@ -102,6 +111,63 @@ func InvalidatePricingCache() {
 	pricingMap = nil
 	vendorsList = nil
 	lastGetPricingTime = time.Time{}
+	clear(tenantPricingCache)
+}
+
+func getTenantPricingSnapshot(tenantID int) *tenantPricingSnapshot {
+	updatePricingLock.Lock()
+	defer updatePricingLock.Unlock()
+
+	if snap, ok := tenantPricingCache[tenantID]; ok && time.Since(snap.updatedAt) <= time.Minute*1 {
+		return snap
+	}
+
+	enableAbilities, err := GetTenantEnableAbilityWithChannels(tenantID, false)
+	if err != nil {
+		common.SysLog(common.LogText("GetTenantEnableAbilityWithChannels error: %v", err))
+		return &tenantPricingSnapshot{}
+	}
+	var allMeta []Model
+	_ = applyTenantFilter(DB, "", tenantID, false).Find(&allMeta).Error
+	var vendors []Vendor
+	_ = applyTenantFilter(DB, "", tenantID, false).Find(&vendors).Error
+
+	values, err := readTenantModelPricingMaps(DB, tenantID)
+	if err != nil {
+		common.SysLog(common.LogText("readTenantModelPricingMaps error: %v", err))
+		values = defaultPricingMaps()
+	}
+
+	pricing, vendorList, endpoints, _ := buildPricingData(enableAbilities, allMeta, vendors, pricingLookup{tenantValues: values})
+	snap := &tenantPricingSnapshot{
+		pricing:              pricing,
+		vendors:              vendorList,
+		supportedEndpointMap: endpoints,
+		updatedAt:            time.Now(),
+	}
+	tenantPricingCache[tenantID] = snap
+	return snap
+}
+
+func GetPricingForTenant(tenantID int, isDefault bool) []Pricing {
+	if isDefault || tenantID <= 0 {
+		return GetPricing()
+	}
+	return getTenantPricingSnapshot(tenantID).pricing
+}
+
+func GetVendorsForTenant(tenantID int, isDefault bool) []PricingVendor {
+	if isDefault || tenantID <= 0 {
+		return GetVendors()
+	}
+	return getTenantPricingSnapshot(tenantID).vendors
+}
+
+func GetSupportedEndpointMapForTenant(tenantID int, isDefault bool) map[string]common.EndpointInfo {
+	if isDefault || tenantID <= 0 {
+		return GetSupportedEndpointMap()
+	}
+	return getTenantPricingSnapshot(tenantID).supportedEndpointMap
 }
 
 // GetVendors 返回当前定价接口使用到的供应商信息
@@ -214,25 +280,200 @@ func appendPricingEndpoint(endpoints []string, endpoint string) []string {
 	return append(endpoints, endpoint)
 }
 
+type pricingLookup struct {
+	tenantValues map[string]map[string]any
+}
+
+func lookupFloat(values map[string]map[string]any, key, name string) (float64, bool) {
+	raw, ok := values[key][name]
+	if !ok {
+		return 0, false
+	}
+	v, ok := raw.(float64)
+	return v, ok
+}
+
+func lookupString(values map[string]map[string]any, key, name string) (string, bool) {
+	raw, ok := values[key][name]
+	if !ok {
+		return "", false
+	}
+	v, ok := raw.(string)
+	return v, ok
+}
+
+func (l pricingLookup) getModelPrice(model string) (float64, bool) {
+	if l.tenantValues == nil {
+		return ratio_setting.GetModelPrice(model, false)
+	}
+	return lookupFloat(l.tenantValues, "ModelPrice", ratio_setting.FormatMatchingModelName(model))
+}
+
+func (l pricingLookup) getModelRatio(model string) float64 {
+	if l.tenantValues == nil {
+		modelRatio, _, _ := ratio_setting.GetModelRatio(model)
+		return modelRatio
+	}
+	if v, ok := lookupFloat(l.tenantValues, "ModelRatio", ratio_setting.FormatMatchingModelName(model)); ok {
+		return v
+	}
+	return 37.5
+}
+
+func (l pricingLookup) getCompletionRatio(model string) float64 {
+	if l.tenantValues == nil {
+		return ratio_setting.GetCompletionRatio(model)
+	}
+	var configured *float64
+	if v, ok := lookupFloat(l.tenantValues, "CompletionRatio", ratio_setting.FormatMatchingModelName(model)); ok {
+		configured = &v
+	}
+	return ratio_setting.ResolveCompletionRatio(model, configured).Ratio
+}
+
+func (l pricingLookup) getCacheRatio(model string) (float64, bool) {
+	if l.tenantValues == nil {
+		return ratio_setting.GetCacheRatio(model)
+	}
+	return lookupFloat(l.tenantValues, "CacheRatio", model)
+}
+
+func (l pricingLookup) getCreateCacheRatio(model string) (float64, bool) {
+	if l.tenantValues == nil {
+		return ratio_setting.GetCreateCacheRatio(model)
+	}
+	return lookupFloat(l.tenantValues, "CreateCacheRatio", model)
+}
+
+func (l pricingLookup) getImageRatio(model string) (float64, bool) {
+	if l.tenantValues == nil {
+		return ratio_setting.GetImageRatio(model)
+	}
+	return lookupFloat(l.tenantValues, "ImageRatio", model)
+}
+
+func (l pricingLookup) getAudioRatio(model string) (float64, bool) {
+	if l.tenantValues == nil {
+		if ratio_setting.ContainsAudioRatio(model) {
+			return ratio_setting.GetAudioRatio(model), true
+		}
+		return 0, false
+	}
+	return lookupFloat(l.tenantValues, "AudioRatio", ratio_setting.FormatMatchingModelName(model))
+}
+
+func (l pricingLookup) getAudioCompletionRatio(model string) (float64, bool) {
+	if l.tenantValues == nil {
+		if ratio_setting.ContainsAudioCompletionRatio(model) {
+			return ratio_setting.GetAudioCompletionRatio(model), true
+		}
+		return 0, false
+	}
+	return lookupFloat(l.tenantValues, "AudioCompletionRatio", ratio_setting.FormatMatchingModelName(model))
+}
+
+func (l pricingLookup) getBillingMode(model string) string {
+	if l.tenantValues == nil {
+		return billing_setting.GetBillingMode(model)
+	}
+	if mode, ok := lookupString(l.tenantValues, "billing_setting.billing_mode", model); ok && mode != "" {
+		return mode
+	}
+	if _, builtin := billing_setting.GetBuiltinBillingExpr(model); builtin {
+		_, hasPrice := l.getModelPrice(model)
+		_, hasRatio := lookupFloat(l.tenantValues, "ModelRatio", ratio_setting.FormatMatchingModelName(model))
+		if !hasPrice && !hasRatio {
+			return billing_setting.BillingModeTieredExpr
+		}
+	}
+	return ""
+}
+
+func (l pricingLookup) getBillingExpr(model string) (string, bool) {
+	if l.tenantValues == nil {
+		return billing_setting.GetBillingExpr(model)
+	}
+	if expr, ok := lookupString(l.tenantValues, "billing_setting.billing_expr", model); ok {
+		return expr, true
+	}
+	return billing_setting.GetBuiltinBillingExpr(model)
+}
+
+func (l pricingLookup) hasPluginBillingExpr(pluginKey, model string) bool {
+	if l.tenantValues == nil {
+		_, configured := billing_setting.GetPluginBillingExpr(pluginKey, model)
+		return configured
+	}
+	_, configured := lookupString(l.tenantValues, billing_setting.PluginBillingExprOption, billing_setting.PluginBillingExprKey(pluginKey, model))
+	return configured
+}
+
+func (l pricingLookup) resolveTaskBillingExpr(pluginKey, model string) (string, bool, bool) {
+	if l.tenantValues == nil {
+		return billing_setting.ResolveTaskBillingExpr(pluginKey, model, "")
+	}
+	if pluginKey != "" {
+		if expr, found := lookupString(l.tenantValues, billing_setting.PluginBillingExprOption, billing_setting.PluginBillingExprKey(pluginKey, model)); found {
+			return expr, true, true
+		}
+	}
+	if l.getBillingMode(model) == billing_setting.BillingModeTieredExpr {
+		expr, ok := l.getBillingExpr(model)
+		return expr, false, ok
+	}
+	return "", false, false
+}
+
 func updatePricing() {
-	//modelRatios := common.GetModelRatios()
-	enableAbilities, err := GetAllEnableAbilityWithChannels()
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	enableAbilities, err := GetTenantEnableAbilityWithChannels(tenantID, isDefault)
 	if err != nil {
-		common.SysLog(common.LogText("GetAllEnableAbilityWithChannels error: %v", err))
+		common.SysLog(common.LogText("GetTenantEnableAbilityWithChannels error: %v", err))
 		return
 	}
 	// 预加载模型元数据与供应商一次，避免循环查询
 	var allMeta []Model
-	_ = DB.Find(&allMeta).Error
+	_ = applyTenantFilter(DB, "", tenantID, isDefault).Find(&allMeta).Error
+	var vendors []Vendor
+	_ = applyTenantFilter(DB, "", tenantID, isDefault).Find(&vendors).Error
+
+	newPricing, newVendors, newSupportedEndpoints, newSupportEndpointTypes := buildPricingData(
+		enableAbilities,
+		allMeta,
+		vendors,
+		pricingLookup{},
+	)
+
+	modelSupportEndpointTypes = newSupportEndpointTypes
+	supportedEndpointMap = newSupportedEndpoints
+	vendorsList = newVendors
+	pricingMap = newPricing
+
+	// 刷新缓存映射，供高并发快速查询
+	modelEnableGroupsLock.Lock()
+	modelEnableGroups = make(map[string][]string)
+	modelQuotaTypeMap = make(map[string]int)
+	for _, p := range pricingMap {
+		modelEnableGroups[p.ModelName] = p.EnableGroup
+		modelQuotaTypeMap[p.ModelName] = p.QuotaType
+	}
+	modelEnableGroupsLock.Unlock()
+
+	lastGetPricingTime = time.Now()
+}
+
+func buildPricingData(
+	enableAbilities []AbilityWithChannel,
+	allMeta []Model,
+	vendors []Vendor,
+	lookup pricingLookup,
+) ([]Pricing, []PricingVendor, map[string]common.EndpointInfo, map[string][]constant.EndpointType) {
 	names := make([]string, 0, len(enableAbilities))
 	for _, ability := range enableAbilities {
 		names = append(names, ability.Model)
 	}
 	metaMap := resolveModelMetadata(allMeta, names)
 
-	// 预加载供应商
-	var vendors []Vendor
-	_ = DB.Find(&vendors).Error
 	vendorMap := make(map[int]*Vendor)
 	for i := range vendors {
 		vendorMap[vendors[i].Id] = &vendors[i]
@@ -242,9 +483,9 @@ func updatePricing() {
 	initDefaultVendorMapping(metaMap, vendorMap, enableAbilities)
 
 	// 构建对前端友好的供应商列表
-	vendorsList = make([]PricingVendor, 0, len(vendorMap))
+	resultVendors := make([]PricingVendor, 0, len(vendorMap))
 	for _, v := range vendorMap {
-		vendorsList = append(vendorsList, PricingVendor{
+		resultVendors = append(resultVendors, PricingVendor{
 			ID:          v.Id,
 			Name:        v.Name,
 			Description: v.Description,
@@ -312,24 +553,24 @@ func updatePricing() {
 		}
 	}
 
-	modelSupportEndpointTypes = make(map[string][]constant.EndpointType)
+	resultSupportEndpointTypes := make(map[string][]constant.EndpointType)
 	for model, endpoints := range modelSupportEndpointsStr {
 		supportedEndpoints := make([]constant.EndpointType, 0)
 		for _, endpointStr := range endpoints {
 			endpointType := constant.EndpointType(endpointStr)
 			supportedEndpoints = append(supportedEndpoints, endpointType)
 		}
-		modelSupportEndpointTypes[model] = supportedEndpoints
+		resultSupportEndpointTypes[model] = supportedEndpoints
 	}
 
-	// 构建全局 supportedEndpointMap（默认 + 自定义覆盖）
-	supportedEndpointMap = make(map[string]common.EndpointInfo)
+	// 构建 supportedEndpointMap（默认 + 自定义覆盖）
+	resultSupportedEndpoints := make(map[string]common.EndpointInfo)
 	// 1. 默认端点
-	for _, endpoints := range modelSupportEndpointTypes {
+	for _, endpoints := range resultSupportEndpointTypes {
 		for _, et := range endpoints {
 			if info, ok := common.GetDefaultEndpointInfo(et); ok {
-				if _, exists := supportedEndpointMap[string(et)]; !exists {
-					supportedEndpointMap[string(et)] = info
+				if _, exists := resultSupportedEndpoints[string(et)]; !exists {
+					resultSupportedEndpoints[string(et)] = info
 				}
 			}
 		}
@@ -344,7 +585,7 @@ func updatePricing() {
 			for k, v := range raw {
 				switch val := v.(type) {
 				case string:
-					supportedEndpointMap[k] = common.EndpointInfo{Path: val, Method: "POST"}
+					resultSupportedEndpoints[k] = common.EndpointInfo{Path: val, Method: "POST"}
 				case map[string]any:
 					ep := common.EndpointInfo{Method: "POST"}
 					if p, ok := val["path"].(string); ok {
@@ -353,7 +594,7 @@ func updatePricing() {
 					if m, ok := val["method"].(string); ok {
 						ep.Method = strings.ToUpper(m)
 					}
-					supportedEndpointMap[k] = ep
+					resultSupportedEndpoints[k] = ep
 				default:
 					// ignore unsupported types
 				}
@@ -361,12 +602,12 @@ func updatePricing() {
 		}
 	}
 
-	pricingMap = make([]Pricing, 0)
+	resultPricing := make([]Pricing, 0)
 	for model, groups := range modelGroupsMap {
 		pricing := Pricing{
 			ModelName:              model,
 			EnableGroup:            groups.Items(),
-			SupportedEndpointTypes: modelSupportEndpointTypes[model],
+			SupportedEndpointTypes: resultSupportEndpointTypes[model],
 		}
 
 		// 补充模型元数据（描述、标签、供应商、状态）
@@ -380,41 +621,38 @@ func updatePricing() {
 			pricing.Tags = meta.Tags
 			pricing.VendorID = meta.VendorID
 		}
-		modelPrice, findPrice := ratio_setting.GetModelPrice(model, false)
+		modelPrice, findPrice := lookup.getModelPrice(model)
 		if findPrice {
 			pricing.ModelPrice = modelPrice
 			pricing.QuotaType = 1
 		} else {
-			modelRatio, _, _ := ratio_setting.GetModelRatio(model)
-			pricing.ModelRatio = modelRatio
-			pricing.CompletionRatio = ratio_setting.GetCompletionRatio(model)
+			pricing.ModelRatio = lookup.getModelRatio(model)
+			pricing.CompletionRatio = lookup.getCompletionRatio(model)
 			pricing.QuotaType = 0
 		}
-		if cacheRatio, ok := ratio_setting.GetCacheRatio(model); ok {
+		if cacheRatio, ok := lookup.getCacheRatio(model); ok {
 			pricing.CacheRatio = &cacheRatio
 		}
-		if createCacheRatio, ok := ratio_setting.GetCreateCacheRatio(model); ok {
+		if createCacheRatio, ok := lookup.getCreateCacheRatio(model); ok {
 			pricing.CreateCacheRatio = &createCacheRatio
 		}
-		if imageRatio, ok := ratio_setting.GetImageRatio(model); ok {
+		if imageRatio, ok := lookup.getImageRatio(model); ok {
 			pricing.ImageRatio = &imageRatio
 		}
-		if ratio_setting.ContainsAudioRatio(model) {
-			audioRatio := ratio_setting.GetAudioRatio(model)
+		if audioRatio, ok := lookup.getAudioRatio(model); ok {
 			pricing.AudioRatio = &audioRatio
 		}
-		if ratio_setting.ContainsAudioCompletionRatio(model) {
-			audioCompletionRatio := ratio_setting.GetAudioCompletionRatio(model)
+		if audioCompletionRatio, ok := lookup.getAudioCompletionRatio(model); ok {
 			pricing.AudioCompletionRatio = &audioCompletionRatio
 		}
-		if billingMode := billing_setting.GetBillingMode(model); billingMode == "tiered_expr" {
-			if expr, ok := billing_setting.GetBillingExpr(model); ok && strings.TrimSpace(expr) != "" {
+		if billingMode := lookup.getBillingMode(model); billingMode == "tiered_expr" {
+			if expr, ok := lookup.getBillingExpr(model); ok && strings.TrimSpace(expr) != "" {
 				pricing.BillingMode = billingMode
 				pricing.BillingExpr = expr
 			}
 		} else if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); resolved && target.Declared != "" {
-			if tailMode := billing_setting.GetBillingMode(target.Declared); tailMode == "tiered_expr" {
-				if expr, ok := billing_setting.GetBillingExpr(target.Declared); ok && strings.TrimSpace(expr) != "" {
+			if tailMode := lookup.getBillingMode(target.Declared); tailMode == "tiered_expr" {
+				if expr, ok := lookup.getBillingExpr(target.Declared); ok && strings.TrimSpace(expr) != "" {
 					pricing.BillingMode = tailMode
 					pricing.BillingExpr = expr
 				}
@@ -436,7 +674,7 @@ func updatePricing() {
 		providers := pluginGeneration.PluginsByModel(model)
 		hasProviderOverride, relayed := false, false
 		for _, provider := range providers {
-			if _, configured := billing_setting.GetPluginBillingExpr(provider.Meta.Key, model); configured {
+			if lookup.hasPluginBillingExpr(provider.Meta.Key, model) {
 				hasProviderOverride = true
 			}
 			relayed = relayed || provider.Meta.RelaysModel(model)
@@ -454,12 +692,12 @@ func updatePricing() {
 				if schema == nil {
 					schema = map[string]jsplugin.UsageFieldSchema{}
 				}
-				expression, overridden, hasExpression := billing_setting.ResolveTaskBillingExpr(provider.Meta.Key, model, "")
+				expression, overridden, hasExpression := lookup.resolveTaskBillingExpr(provider.Meta.Key, model)
 				relaysModel := provider.Meta.RelaysModel(model)
 				mode := billing_setting.BillingModeRatio
 				// Inherited ratio pricing prices the provider's tasks per call
 				// only; with just a token ratio its tasks have no price.
-				if hasExpression || billing_setting.GetBillingMode(model) == billing_setting.BillingModeTieredExpr || relaysModel && !perCall {
+				if hasExpression || lookup.getBillingMode(model) == billing_setting.BillingModeTieredExpr || relaysModel && !perCall {
 					mode = billing_setting.BillingModeTieredExpr
 				}
 				if mode == billing_setting.BillingModeTieredExpr && (!billing_setting.TaskExprCompatible(expression, schema) || !billing_setting.TaskPriceExpr(expression, overridden, relaysModel)) {
@@ -475,25 +713,15 @@ func updatePricing() {
 			// reject it.
 			pricing.OrdinaryPricing = (relayed || ordinaryChannelModels[model]) && !(tieredModel && billingexpr.UsedVars(pricing.BillingExpr)["u"])
 		}
-		pricingMap = append(pricingMap, pricing)
+		resultPricing = append(resultPricing, pricing)
 	}
 
 	// 防止大更新后数据不通用
-	if len(pricingMap) > 0 {
-		pricingMap[0].PricingVersion = "5a90f2b86c08bd983a9a2e6d66c255f4eaef9c4bc934386d2b6ae84ef0ff1f1f"
+	if len(resultPricing) > 0 {
+		resultPricing[0].PricingVersion = "5a90f2b86c08bd983a9a2e6d66c255f4eaef9c4bc934386d2b6ae84ef0ff1f1f"
 	}
 
-	// 刷新缓存映射，供高并发快速查询
-	modelEnableGroupsLock.Lock()
-	modelEnableGroups = make(map[string][]string)
-	modelQuotaTypeMap = make(map[string]int)
-	for _, p := range pricingMap {
-		modelEnableGroups[p.ModelName] = p.EnableGroup
-		modelQuotaTypeMap[p.ModelName] = p.QuotaType
-	}
-	modelEnableGroupsLock.Unlock()
-
-	lastGetPricingTime = time.Now()
+	return resultPricing, resultVendors, resultSupportedEndpoints, resultSupportEndpointTypes
 }
 
 // GetSupportedEndpointMap 返回全局端点到路径的映射

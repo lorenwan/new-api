@@ -20,6 +20,7 @@ import { createFileRoute, redirect } from '@tanstack/react-router'
 import z from 'zod'
 
 import { Rankings } from '@/features/rankings'
+import { resolveAuthentication } from '@/lib/auth-session'
 import { getModuleAccessForGuard } from '@/lib/nav-modules'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -33,14 +34,20 @@ const rankingsSearchSchema = z.object({
 export const Route = createFileRoute('/rankings/')({
   validateSearch: rankingsSearchSchema,
   beforeLoad: async ({ context, location }) => {
+    const tenantKey =
+      new URL(location.href, window.location.origin).searchParams.get(
+        'tenant'
+      ) || 'default'
     const access = await getModuleAccessForGuard(
       context.queryClient,
-      'rankings'
+      'rankings',
+      tenantKey
     )
     if (!access.enabled) {
       throw redirect({ to: '/' })
     }
     if (access.requireAuth) {
+      await resolveAuthentication()
       const { auth } = useAuthStore.getState()
       if (!auth.user) {
         throw redirect({

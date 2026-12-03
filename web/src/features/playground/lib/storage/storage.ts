@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { MESSAGE_STATUS, STORAGE_KEYS } from '../../constants'
@@ -54,13 +55,24 @@ function getUserStorageKey(key: string): string | null {
     localStorage.removeItem(legacyKey)
   }
   const userId = useAuthStore.getState().auth.user?.id
-  return userId == null ? null : `${key}:${userId}`
+  if (userId == null) return null
+  return `${key}:${userId}:${getCurrentTenantKey()}`
 }
 
-function readStoredValue(baseKey: string): unknown | null {
+function getStoredItem(baseKey: string): string | null {
   const key = getUserStorageKey(baseKey)
   if (!key) return null
   const saved = localStorage.getItem(key)
+  if (saved != null) return saved
+  const userId = useAuthStore.getState().auth.user?.id
+  if (userId != null && getCurrentTenantKey() === 'default') {
+    return localStorage.getItem(`${baseKey}:${userId}`)
+  }
+  return null
+}
+
+function readStoredValue(baseKey: string): unknown | null {
+  const saved = getStoredItem(baseKey)
   if (!saved) return null
 
   return JSON.parse(saved) as unknown
@@ -69,7 +81,7 @@ function readStoredValue(baseKey: string): unknown | null {
 function readStoredMessagesValue(): unknown | null {
   const key = getUserStorageKey(STORAGE_KEYS.MESSAGES)
   if (!key) return null
-  const saved = localStorage.getItem(key)
+  const saved = getStoredItem(STORAGE_KEYS.MESSAGES)
   if (!saved) return null
 
   if (saved.length > MAX_STORED_MESSAGES_BYTES) {

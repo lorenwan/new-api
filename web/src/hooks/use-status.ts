@@ -19,24 +19,23 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQuery } from '@tanstack/react-query'
 
 import type { SystemStatus } from '@/features/auth/types'
-import { readCachedStatus, statusQueryOptions } from '@/lib/status-query'
+import { getStatusQueryOptions, readCachedStatus } from '@/lib/status-query'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 /** Seed value from the persisted snapshot, so the first render is not empty. */
-function getInitialStatus(): SystemStatus | undefined {
-  return (readCachedStatus() as SystemStatus | null) ?? undefined
+function getInitialStatus(tenantKey: string): SystemStatus | undefined {
+  return (readCachedStatus(tenantKey) as SystemStatus | null) ?? undefined
 }
 
 /**
- * Subscribe to the shared `/api/status` query.
- *
- * Every caller reads the same cache entry, so mounting this hook in several
- * components costs one request. See `statusQueryOptions` for cache lifetimes.
+ * Subscribe to the shared `/api/status` query for the active tenant.
  */
 export function useStatus() {
+  const tenantKey = getCurrentTenantKey()
   const { data, isLoading, error } = useQuery({
-    ...statusQueryOptions,
+    ...getStatusQueryOptions(tenantKey),
     // Use localStorage data as initial data
-    placeholderData: getInitialStatus(),
+    placeholderData: getInitialStatus(tenantKey),
   })
 
   return {

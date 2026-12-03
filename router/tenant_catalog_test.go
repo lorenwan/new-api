@@ -520,3 +520,40 @@ func TestTenantSubscriptionManagementAndFunding(t *testing.T) {
 	rec = doJSONRequest(t, engine, http.MethodGet, "/api/subscription/admin/plans?tenant=beta", alphaAuth, "")
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 }
+
+func TestTenantPublicPricingIsolation(t *testing.T) {
+	engine, tenants, _, _, _ := setupTenantCatalogRouterTest(t)
+	model.InvalidatePricingCache()
+	t.Cleanup(model.InvalidatePricingCache)
+
+	defaultCh := &model.Channel{TenantID: tenants[0].ID, Name: "default-ch", Type: 1, Key: "sk-default", Models: "default-only-model", Group: "default", Status: common.ChannelStatusEnabled}
+	alphaCh := &model.Channel{TenantID: tenants[1].ID, Name: "alpha-ch", Type: 1, Key: "sk-alpha", Models: "alpha-only-model", Group: "default", Status: common.ChannelStatusEnabled}
+	betaCh := &model.Channel{TenantID: tenants[2].ID, Name: "beta-ch", Type: 1, Key: "sk-beta", Models: "beta-only-model", Group: "default", Status: common.ChannelStatusEnabled}
+	require.NoError(t, defaultCh.Insert())
+	require.NoError(t, alphaCh.Insert())
+	require.NoError(t, betaCh.Insert())
+	model.InitChannelCache()
+	model.InvalidatePricingCache()
+
+	// Default tenant (both bare URL and ?tenant=default) shows only default-only-model.
+	for _, url := range []string{"/api/pricing", "/api/pricing?tenant=default"} {
+		rec := doJSONRequest(t, engine, http.MethodGet, url, "", "")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "default-only-model")
+		assert.NotContains(t, rec.Body.String(), "alpha-only-model")
+		assert.NotContains(t, rec.Body.String(), "beta-only-model")
+	}
+
+	// Tenant alpha shows only alpha-only-model.
+	recAlpha := doJSONRequest(t, engine, http.MethodGet, "/api/pricing?tenant=alpha", "", "")
+	require.Equal(t, http.StatusOK, recAlpha.Code, recAlpha.Body.String())
+	assert.Contains(t, recAlpha.Body.String(), "alpha-only-model")
+	assert.NotContains(t, recAlpha.Body.String(), "default-only-model")
+	assert.NotContains(t, recAlpha.Body.String(), "beta-only-model")
+
+	// Tenant beta shows only beta-only-model.
+	recBeta := doJSONRequest(t, engine, http.MethodGet, "/api/pricing?tenant=beta", "", "")
+	require.Equal(t, http.StatusOK, recBeta.Code, recBeta.Body.String())
+	assert.Contains(t, recBeta.Body.String(), "beta-only-model")
+	assert.NotContains(t, recBeta.Body.String(), "alpha-only-model")
+}

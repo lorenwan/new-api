@@ -20,6 +20,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { SSE } from 'sse.js'
 
 import { getFreshAuthHeaders } from '@/lib/api'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 import { API_ENDPOINTS, ERROR_MESSAGES } from '../constants'
 import {
@@ -191,12 +192,18 @@ export function useStreamRequest() {
   if (!controllerRef.current) {
     controllerRef.current = createStreamRequestController({
       getHeaders: getFreshAuthHeaders,
-      createSource: (payload, headers) =>
-        new SSE(API_ENDPOINTS.CHAT_COMPLETIONS, {
+      createSource: (payload, headers) => {
+        const tenant = getCurrentTenantKey()
+        const url =
+          tenant !== 'default'
+            ? `${API_ENDPOINTS.CHAT_COMPLETIONS}?tenant=${encodeURIComponent(tenant)}`
+            : API_ENDPOINTS.CHAT_COMPLETIONS
+        return new SSE(url, {
           headers,
           method: 'POST',
           payload: JSON.stringify(payload),
-        }) as StreamEventSource,
+        }) as StreamEventSource
+      },
       setStreaming: setIsStreaming,
     })
   }

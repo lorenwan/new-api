@@ -77,7 +77,6 @@ function captureTenant(
     '/api/oauth/',
     '/api/verify',
     '/api/setup',
-    '/api/status',
     '/api/user/setting',
   ]
   if (globalPaths.some((prefix) => path.startsWith(prefix))) return

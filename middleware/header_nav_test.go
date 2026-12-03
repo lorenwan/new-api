@@ -263,3 +263,50 @@ func TestHeaderNavPublicRouteRejectsExpiredInternalAccessToken(t *testing.T) {
 	require.Equal(t, http.StatusUnauthorized, response.Code)
 	require.Contains(t, response.Body.String(), "AUTH_TOKEN_EXPIRED")
 }
+
+func TestHeaderNavModuleAuthUsesTenantHeaderNavModules(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	withHeaderNavModules(t, `{"pricing":{"enabled":true,"requireAuth":false},"rankings":{"enabled":true,"requireAuth":false}}`)
+	model.CaptureTenantOptionDefaults()
+	t.Cleanup(model.CaptureTenantOptionDefaults)
+
+	require.NoError(t, model.DB.AutoMigrate(&model.Tenant{}, &model.TenantOption{}))
+	defTenant := model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	tenantA := model.Tenant{Slug: "alpha", Name: "Alpha", Status: common.UserStatusEnabled}
+	tenantB := model.Tenant{Slug: "beta", Name: "Beta", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Where("slug = ?", "default").FirstOrCreate(&defTenant).Error)
+	require.NoError(t, model.DB.Where("slug = ?", "alpha").FirstOrCreate(&tenantA).Error)
+	require.NoError(t, model.DB.Where("slug = ?", "beta").FirstOrCreate(&tenantB).Error)
+
+	require.NoError(t, model.UpdateTenantOption(tenantA.ID, "HeaderNavModules", `{"pricing":{"enabled":false,"requireAuth":false},"rankings":{"enabled":true,"requireAuth":true}}`))
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/api/pricing", HeaderNavModuleAuth("pricing"), func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"success": true})
+	})
+	router.GET("/api/rankings", HeaderNavModuleAuth("rankings"), func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"success": true})
+	})
+
+	// Default tenant allows public pricing and rankings.
+	for _, path := range []string{"/api/pricing", "/api/rankings", "/api/pricing?tenant=default"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		assert.Equal(t, http.StatusOK, rec.Code, path)
+	}
+
+	// Tenant A disables pricing and requires auth for rankings.
+	recPricingA := httptest.NewRecorder()
+	router.ServeHTTP(recPricingA, httptest.NewRequest(http.MethodGet, "/api/pricing?tenant=alpha", nil))
+	assert.Equal(t, http.StatusForbidden, recPricingA.Code)
+
+	recRankingsA := httptest.NewRecorder()
+	router.ServeHTTP(recRankingsA, httptest.NewRequest(http.MethodGet, "/api/rankings?tenant=alpha", nil))
+	assert.Equal(t, http.StatusUnauthorized, recRankingsA.Code)
+
+	// Unconfigured tenant B falls back to program defaults (publicly enabled).
+	recPricingB := httptest.NewRecorder()
+	router.ServeHTTP(recPricingB, httptest.NewRequest(http.MethodGet, "/api/pricing?tenant=beta", nil))
+	assert.Equal(t, http.StatusOK, recPricingB.Code)
+}

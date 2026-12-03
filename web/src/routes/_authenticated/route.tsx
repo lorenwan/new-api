@@ -27,6 +27,7 @@ import { AuthenticatedLayout } from '@/components/layout'
 import { TenantSwitcher } from '@/components/tenant-switcher'
 import { GeneralError } from '@/features/errors/general-error'
 import { resolveAuthentication } from '@/lib/auth-session'
+import { getStatusQueryOptions } from '@/lib/status-query'
 import { getTenantSelf, getTenants, type Tenant } from '@/lib/tenant'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -92,7 +93,7 @@ function TenantRouteError({ error }: ErrorComponentProps) {
 }
 
 export const Route = createFileRoute('/_authenticated')({
-  beforeLoad: async ({ location, cause }) => {
+  beforeLoad: async ({ context, location, cause }) => {
     // The root guard may have skipped its refresh because no session hint was
     // present. That skip is an optimization for public pages and must not
     // decide a protected route, so resolve against the server before
@@ -147,6 +148,9 @@ export const Route = createFileRoute('/_authenticated')({
       auth.setUser(self)
       localStorage.setItem(`last-tenant:${auth.user.id}`, selected.slug)
     }
+    await context.queryClient
+      .ensureQueryData(getStatusQueryOptions(selected.slug))
+      .catch(() => null)
     return { tenants, platformRoot, selectedTenant: selected.slug }
   },
   component: TenantLayout,
