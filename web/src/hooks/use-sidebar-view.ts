@@ -26,6 +26,7 @@ import type {
   ResolvedSidebarView,
   SidebarBadges,
 } from '@/components/layout/types'
+import { isTenantSettingsSectionPath } from '@/features/system-settings/option-scope'
 import { useModelPricingIssueBadge } from '@/features/system-settings/models/pricing-issues'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
@@ -85,7 +86,9 @@ export function useSidebarView(): ResolvedSidebarView {
           items: group.items.flatMap((item) => {
             if (!item.items) return []
             const items = item.items.filter(
-              (child) => child.url === '/system-settings/site/notice'
+              (child) =>
+                child.url !== undefined &&
+                isTenantSettingsSectionPath(child.url)
             )
             return items.length ? [{ ...item, items }] : []
           }),

@@ -361,13 +361,19 @@ describe('tenant settings navigation', () => {
         <RouterProvider router={router} />
       </QueryClientProvider>
     )
-    expect(screen.getByText('/system-settings/site/notice')).toBeInTheDocument()
-    expect(
-      screen.queryByText('/system-settings/site/system-info')
-    ).not.toBeInTheDocument()
-    expect(
-      screen.queryByText('/system-settings/billing/model-pricing')
-    ).not.toBeInTheDocument()
+    await screen.findByText('/system-settings/site/notice')
+    const shown = () =>
+      screen.queryAllByText(/^\/system-settings\//).map((item) => item.textContent)
+    expect(shown()).toEqual([
+      '/system-settings/site/notice',
+      '/system-settings/site/header-navigation',
+      '/system-settings/site/sidebar-modules',
+      '/system-settings/content/announcements',
+      '/system-settings/content/api-info',
+      '/system-settings/content/faq',
+      '/system-settings/content/uptime-kuma',
+      '/system-settings/content/chat',
+    ])
     expect(get).not.toHaveBeenCalledWith('/api/option/model_pricing/issues')
   })
 })
