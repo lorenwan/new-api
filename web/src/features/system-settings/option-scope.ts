@@ -73,6 +73,18 @@ const TENANT_OPTION_KEYS = new Set([
   'payment_setting.epay_platform_public_key',
   'payment_setting.amount_options',
   'payment_setting.amount_discount',
+  // Stripe top-up
+  'StripeApiSecret',
+  'StripeWebhookSecret',
+  'StripePriceId',
+  'StripeUnitPrice',
+  'StripeMinTopUp',
+  'StripePromotionCodesEnabled',
+  // Creem top-up
+  'CreemApiKey',
+  'CreemProducts',
+  'CreemTestMode',
+  'CreemWebhookSecret',
   // Module visibility
   'HeaderNavModules',
   'SidebarModulesAdmin',

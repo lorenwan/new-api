@@ -141,7 +141,8 @@ func isTenantPaymentRoute(c *gin.Context) bool {
 	switch c.FullPath() {
 	case "/api/user/topup/self", "/api/user/topup":
 		return c.Request.Method == http.MethodGet
-	case "/api/user/topup/complete", "/api/user/pay", "/api/user/amount":
+	case "/api/user/topup/complete", "/api/user/pay", "/api/user/amount",
+		"/api/user/stripe/pay", "/api/user/stripe/amount", "/api/user/creem/pay":
 		return c.Request.Method == http.MethodPost
 	default:
 		return false

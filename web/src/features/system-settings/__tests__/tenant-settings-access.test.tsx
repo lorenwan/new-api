@@ -38,8 +38,10 @@ import { Route as ContentIndexRoute } from '@/routes/_authenticated/system-setti
 import { Route as SystemSettingsRoute } from '@/routes/_authenticated/system-settings/route'
 
 import { SettingsPageProvider } from '../components/settings-page-context'
-import { useUpdateOption } from '../hooks/use-update-option'
 import { FAQSection } from '../content/faq-section'
+import { useUpdateOption } from '../hooks/use-update-option'
+import { PaymentSettingsSection } from '../integrations/payment-settings-section'
+import { isTenantOptionKey } from '../option-scope'
 import { SiteSettings } from '../site'
 
 type SettingsBeforeLoad = (context: {
@@ -286,5 +288,131 @@ describe('tenant settings read and write scope', () => {
         params: { tenant: 'a' },
       })
     )
+  })
+})
+
+function PaymentSectionFixture() {
+  const [actions, setActions] = useState<HTMLDivElement | null>(null)
+  return (
+    <SettingsPageProvider actionsContainer={actions}>
+      <div ref={setActions} />
+      <PaymentSettingsSection
+        defaultValues={{
+          PayAddress: '',
+          EpayId: '',
+          EpayKey: '',
+          EpaySignType: 'MD5',
+          EpayMerchantPrivateKey: '',
+          EpayPlatformPublicKey: '',
+          Price: 7.3,
+          MinTopUp: 1,
+          CustomCallbackAddress: '',
+          PayMethods: '[]',
+          AmountOptions: '[]',
+          AmountDiscount: '{}',
+          StripeApiSecret: '',
+          StripeWebhookSecret: '',
+          StripePriceId: '',
+          StripeUnitPrice: 8,
+          StripeMinTopUp: 1,
+          StripePromotionCodesEnabled: false,
+          CreemApiKey: '',
+          CreemWebhookSecret: '',
+          CreemTestMode: false,
+          CreemProducts: '[]',
+        }}
+        waffoDefaultValues={{
+          WaffoEnabled: false,
+          WaffoApiKey: '',
+          WaffoPrivateKey: '',
+          WaffoPublicCert: '',
+          WaffoSandboxPublicCert: '',
+          WaffoSandboxApiKey: '',
+          WaffoSandboxPrivateKey: '',
+          WaffoSandbox: false,
+          WaffoMerchantId: '',
+          WaffoCurrency: 'USD',
+          WaffoUnitPrice: 1,
+          WaffoMinTopUp: 1,
+          WaffoNotifyUrl: '',
+          WaffoReturnUrl: '',
+          WaffoPayMethods: '[]',
+        }}
+        waffoPancakeDefaultValues={{
+          WaffoPancakeMerchantID: '',
+          WaffoPancakePrivateKey: '',
+          WaffoPancakeReturnURL: '',
+        }}
+        complianceDefaults={{
+          confirmed: true,
+          termsVersion: 'v1',
+          confirmedAt: 1,
+          confirmedBy: 1,
+        }}
+      />
+    </SettingsPageProvider>
+  )
+}
+
+describe('tenant payment settings tabs and option scope', () => {
+  it('classifies Stripe and Creem options as tenant-scoped while keeping Waffo platform-only', () => {
+    for (const key of [
+      'StripeApiSecret',
+      'StripeWebhookSecret',
+      'StripePriceId',
+      'StripeUnitPrice',
+      'StripeMinTopUp',
+      'StripePromotionCodesEnabled',
+      'CreemApiKey',
+      'CreemProducts',
+      'CreemTestMode',
+      'CreemWebhookSecret',
+    ]) {
+      expect(isTenantOptionKey(key)).toBe(true)
+    }
+    expect(isTenantOptionKey('WaffoApiKey')).toBe(false)
+    expect(isTenantOptionKey('WaffoEnabled')).toBe(false)
+  })
+
+  it('exposes Stripe and Creem tabs to tenant root while hiding Waffo tabs', () => {
+    useAuthStore.getState().auth.setUser({
+      id: 2,
+      username: 'tenant-root',
+      role: ROLE.SUPER_ADMIN,
+      platform_root: false,
+    })
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <PaymentSectionFixture />
+      </QueryClientProvider>
+    )
+    expect(screen.getByRole('tab', { name: 'General' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Epay' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Stripe' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Creem' })).toBeInTheDocument()
+    expect(
+      screen.queryByRole('tab', { name: 'Waffo Pancake' })
+    ).not.toBeInTheDocument()
+    expect(screen.queryByRole('tab', { name: 'Waffo' })).not.toBeInTheDocument()
+  })
+
+  it('exposes all six payment tabs to platform root', () => {
+    useAuthStore.getState().auth.setUser({
+      id: 1,
+      username: 'platform-root',
+      role: ROLE.SUPER_ADMIN,
+      platform_root: true,
+    })
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <PaymentSectionFixture />
+      </QueryClientProvider>
+    )
+    expect(screen.getByRole('tab', { name: 'Stripe' })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Creem' })).toBeInTheDocument()
+    expect(
+      screen.getByRole('tab', { name: 'Waffo Pancake' })
+    ).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: 'Waffo' })).toBeInTheDocument()
   })
 })

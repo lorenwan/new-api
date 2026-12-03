@@ -34,22 +34,59 @@ func GetTopUpInfo(c *gin.Context) {
 		return
 	}
 	if !isDefault {
+		stripeSettings, sErr := model.GetTenantStripeSettings(tenantID, false)
+		if sErr != nil {
+			common.ApiError(c, sErr)
+			return
+		}
+		creemSettings, cErr := model.GetTenantCreemSettings(tenantID, false)
+		if cErr != nil {
+			common.ApiError(c, cErr)
+			return
+		}
 		epayEnabled := epaySettings.IsEpayTopUpEnabled(complianceConfirmed)
+		stripeEnabled := stripeSettings.IsTopUpEnabled(complianceConfirmed)
+		creemEnabled := creemSettings.IsTopUpEnabled(complianceConfirmed)
 		payMethods := []map[string]string{}
 		if epayEnabled {
-			payMethods = epaySettings.PayMethods
+			for _, m := range epaySettings.PayMethods {
+				payMethods = append(payMethods, maps.Clone(m))
+			}
+		}
+		if stripeEnabled {
+			hasStripe := false
+			for _, m := range payMethods {
+				if m["type"] == model.PaymentMethodStripe {
+					hasStripe = true
+					break
+				}
+			}
+			if !hasStripe {
+				payMethods = append(payMethods, map[string]string{
+					"name":      "Stripe",
+					"type":      model.PaymentMethodStripe,
+					"color":     "#635BFF",
+					"min_topup": strconv.Itoa(stripeSettings.MinTopUp),
+				})
+			}
+		}
+		var creemProducts any = []any{}
+		if err := common.UnmarshalJsonStr(creemSettings.Products, &creemProducts); err != nil {
+			creemProducts = creemSettings.Products
 		}
 		common.ApiSuccess(c, gin.H{
 			"enable_online_topup":              epayEnabled,
-			"enable_stripe_topup":              false,
-			"enable_creem_topup":               false,
+			"enable_stripe_topup":              stripeEnabled,
+			"enable_creem_topup":               creemEnabled,
 			"enable_waffo_topup":               false,
 			"enable_waffo_pancake_topup":       false,
 			"enable_redemption":                complianceConfirmed,
 			"payment_compliance_confirmed":     complianceConfirmed,
 			"payment_compliance_terms_version": operation_setting.CurrentComplianceTermsVersion,
+			"creem_products":                   creemProducts,
 			"pay_methods":                      payMethods,
 			"min_topup":                        epaySettings.MinTopUp,
+			"stripe_min_topup":                 stripeSettings.MinTopUp,
 			"amount_options":                   epaySettings.AmountOptions,
 			"discount":                         epaySettings.AmountDiscount,
 			"topup_link":                       epaySettings.TopUpLink,
@@ -372,9 +409,13 @@ func paymentError(c *gin.Context, err error) {
 }
 
 func rejectInvalidCreditedQuota(c *gin.Context, userId int, quota decimal.Decimal) bool {
+	return rejectInvalidCreditedQuotaForTenant(c, 0, true, userId, quota)
+}
+
+func rejectInvalidCreditedQuotaForTenant(c *gin.Context, tenantID int, isDefault bool, userId int, quota decimal.Decimal) bool {
 	creditedQuota, err := validateCreditedQuota(quota)
 	if err == nil {
-		err = model.ValidateTopUpQuotaCapacity(userId, creditedQuota)
+		err = model.ValidateTopUpQuotaCapacityForTenant(tenantID, isDefault, userId, creditedQuota)
 	}
 	if err != nil {
 		paymentError(c, err)
@@ -655,13 +696,39 @@ func resolveLegacyOrderFallbackClient(tradeNo string) (*epay.Client, int) {
 func TenantPaymentCallback(c *gin.Context) {
 	merchantRef := strings.TrimSpace(c.Param("merchant_ref"))
 	operation := strings.TrimSpace(c.Param("operation"))
-	if operation != "epay_notify" {
+	switch operation {
+	case "epay_notify", "stripe_webhook", "creem_webhook":
+	default:
 		c.String(http.StatusNotFound, "fail")
 		return
 	}
 	merchant, err := model.GetTenantPaymentMerchantByCallbackRef(merchantRef)
-	if err != nil || merchant.Provider != model.PaymentProviderEpay || (merchant.Status != model.MerchantStatusActive && merchant.Status != model.MerchantStatusRotated) {
-		logger.LogWarn(c.Request.Context(), common.LogText("Tenant payment callback rejected unknown or inactive merchant_ref=%q client_ip=%s", merchantRef, c.ClientIP()))
+	if err != nil || (merchant.Status != model.MerchantStatusActive && merchant.Status != model.MerchantStatusRotated) {
+		logger.LogWarn(c.Request.Context(), common.LogText("Tenant payment callback rejected unknown or inactive merchant_ref=%q operation=%q client_ip=%s", merchantRef, operation, c.ClientIP()))
+		if operation == "epay_notify" {
+			_, _ = c.Writer.Write([]byte("fail"))
+		} else {
+			c.AbortWithStatus(http.StatusForbidden)
+		}
+		return
+	}
+	switch operation {
+	case "stripe_webhook":
+		if merchant.Provider != model.PaymentProviderStripe {
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
+		handleTenantStripeWebhook(c, merchant)
+		return
+	case "creem_webhook":
+		if merchant.Provider != model.PaymentProviderCreem {
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
+		handleTenantCreemWebhook(c, merchant)
+		return
+	}
+	if merchant.Provider != model.PaymentProviderEpay {
 		_, _ = c.Writer.Write([]byte("fail"))
 		return
 	}

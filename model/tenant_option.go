@@ -72,6 +72,18 @@ var tenantOptionKeys = map[string]struct{}{
 	"payment_setting.amount_options":                  {},
 	"payment_setting.amount_discount":                 {},
 
+	// Stripe and Creem payment gateways
+	"StripeApiSecret":             {},
+	"StripeWebhookSecret":         {},
+	"StripePriceId":               {},
+	"StripeUnitPrice":             {},
+	"StripeMinTopUp":              {},
+	"StripePromotionCodesEnabled": {},
+	"CreemApiKey":                 {},
+	"CreemProducts":               {},
+	"CreemTestMode":               {},
+	"CreemWebhookSecret":          {},
+
 	// Module visibility
 	"HeaderNavModules":    {},
 	"SidebarModulesAdmin": {},
@@ -332,9 +344,23 @@ func validateTenantOptionForTenant(tenantID int, isDefault bool, key, value stri
 		return validateJSONOptionShape(key, value, true)
 	case "Chats":
 		return validateJSONOptionShape(key, value, false)
-	case "checkin_setting.enabled", "DefaultUseAutoGroup":
+	case "checkin_setting.enabled", "DefaultUseAutoGroup", "StripePromotionCodesEnabled", "CreemTestMode":
 		if _, err := strconv.ParseBool(value); err != nil {
 			return common.NewMessage("Invalid parameters")
+		}
+	case "StripeUnitPrice":
+		parsed, err := strconv.ParseFloat(value, 64)
+		if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 {
+			return common.NewMessage("Invalid parameters")
+		}
+	case "StripeMinTopUp":
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed < 0 {
+			return common.NewMessage("Invalid parameters")
+		}
+	case "CreemProducts":
+		if err := validateJSONOptionShape(key, value, false); err != nil {
+			return err
 		}
 	case "GroupRatio":
 		if err := validateJSONOptionShape(key, value, true); err != nil {

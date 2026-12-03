@@ -219,8 +219,8 @@ func TestTenantPaymentMerchantsAndEpayEndToEnd(t *testing.T) {
 	require.Equal(t, http.StatusOK, getBetaOpt.Code)
 	assert.NotContains(t, getBetaOpt.Body.String(), betaMerchantPriv)
 
-	// Unmigrated platform payment options (e.g. Stripe) remain rejected on non-default tenants.
-	platDenied := putOpt(alphaAuth, "alpha", "StripeApiSecret", "sk_test_alpha")
+	// Unmigrated platform payment options (e.g. Waffo) remain rejected on non-default tenants.
+	platDenied := putOpt(alphaAuth, "alpha", "WaffoApiKey", "waffo_alpha_key")
 	assert.Equal(t, http.StatusBadRequest, platDenied.Code)
 
 	// 1) TopUpInfo and Amount calculation per tenant.

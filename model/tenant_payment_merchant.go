@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"gorm.io/gorm"
 )
@@ -325,4 +326,204 @@ func GetActiveTenantPaymentMerchant(tenantID int, provider, environment string) 
 		return nil, err
 	}
 	return &merchant, nil
+}
+
+// StripeMerchantConfig holds tenant Stripe gateway credentials captured into
+// TenantPaymentMerchant bindings.
+type StripeMerchantConfig struct {
+	ApiSecret     string `json:"api_secret,omitempty"`
+	WebhookSecret string `json:"webhook_secret,omitempty"`
+	PriceId       string `json:"price_id"`
+}
+
+// TenantStripeSettings holds effective Stripe top-up settings for one tenant.
+type TenantStripeSettings struct {
+	StripeMerchantConfig
+	UnitPrice             float64
+	MinTopUp              int
+	PromotionCodesEnabled bool
+	TopupGroupRatio       map[string]float64
+	AmountDiscount        map[int]float64
+}
+
+func (s *TenantStripeSettings) IsWebhookConfigured() bool {
+	return s != nil && strings.TrimSpace(s.WebhookSecret) != ""
+}
+
+func (s *TenantStripeSettings) IsTopUpEnabled(complianceConfirmed bool) bool {
+	if !complianceConfirmed || s == nil {
+		return false
+	}
+	return strings.TrimSpace(s.ApiSecret) != "" &&
+		strings.TrimSpace(s.WebhookSecret) != "" &&
+		strings.TrimSpace(s.PriceId) != ""
+}
+
+func (s *TenantStripeSettings) TopupGroupRatioFor(group string) float64 {
+	if s != nil {
+		if ratio, ok := s.TopupGroupRatio[group]; ok {
+			return ratio
+		}
+	}
+	return 1
+}
+
+func MarshalStripeMerchantConfig(cfg StripeMerchantConfig) (string, error) {
+	raw, err := common.Marshal(cfg)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func ParseStripeMerchantConfig(raw string) (StripeMerchantConfig, error) {
+	var cfg StripeMerchantConfig
+	if err := common.UnmarshalJsonStr(raw, &cfg); err != nil {
+		return StripeMerchantConfig{}, err
+	}
+	return cfg, nil
+}
+
+func GetTenantStripeSettings(tenantID int, isDefault bool) (*TenantStripeSettings, error) {
+	if isDefault || tenantID <= 0 {
+		epaySettings, _ := GetTenantEpaySettings(tenantID, true)
+		common.OptionMapRWMutex.RLock()
+		out := &TenantStripeSettings{
+			StripeMerchantConfig: StripeMerchantConfig{
+				ApiSecret:     setting.StripeApiSecret,
+				WebhookSecret: setting.StripeWebhookSecret,
+				PriceId:       setting.StripePriceId,
+			},
+			UnitPrice:             setting.StripeUnitPrice,
+			MinTopUp:              setting.StripeMinTopUp,
+			PromotionCodesEnabled: setting.StripePromotionCodesEnabled,
+			TopupGroupRatio:       common.DefaultTopupGroupRatioCopy(),
+			AmountDiscount:        map[int]float64{},
+		}
+		if epaySettings != nil {
+			out.TopupGroupRatio = epaySettings.TopupGroupRatio
+			out.AmountDiscount = epaySettings.AmountDiscount
+		}
+		common.OptionMapRWMutex.RUnlock()
+		return out, nil
+	}
+
+	opts, err := TenantOptions(tenantID)
+	if err != nil {
+		return nil, err
+	}
+	epaySettings, err := GetTenantEpaySettings(tenantID, false)
+	if err != nil {
+		return nil, err
+	}
+	out := &TenantStripeSettings{
+		StripeMerchantConfig: StripeMerchantConfig{
+			ApiSecret:     opts["StripeApiSecret"],
+			WebhookSecret: opts["StripeWebhookSecret"],
+			PriceId:       opts["StripePriceId"],
+		},
+		UnitPrice:       8.0,
+		MinTopUp:        1,
+		TopupGroupRatio: epaySettings.TopupGroupRatio,
+		AmountDiscount:  epaySettings.AmountDiscount,
+	}
+	if raw, ok := opts["StripeUnitPrice"]; ok {
+		if parsed, parseErr := strconv.ParseFloat(strings.TrimSpace(raw), 64); parseErr == nil {
+			out.UnitPrice = parsed
+		}
+	}
+	if raw, ok := opts["StripeMinTopUp"]; ok {
+		if parsed, parseErr := strconv.Atoi(strings.TrimSpace(raw)); parseErr == nil {
+			out.MinTopUp = parsed
+		}
+	}
+	if raw, ok := opts["StripePromotionCodesEnabled"]; ok {
+		if parsed, parseErr := strconv.ParseBool(strings.TrimSpace(raw)); parseErr == nil {
+			out.PromotionCodesEnabled = parsed
+		}
+	}
+	return out, nil
+}
+
+// CreemMerchantConfig holds tenant Creem gateway credentials captured into
+// TenantPaymentMerchant bindings.
+type CreemMerchantConfig struct {
+	ApiKey        string `json:"api_key,omitempty"`
+	WebhookSecret string `json:"webhook_secret,omitempty"`
+	TestMode      bool   `json:"test_mode"`
+}
+
+// TenantCreemSettings holds effective Creem top-up settings for one tenant.
+type TenantCreemSettings struct {
+	CreemMerchantConfig
+	Products string
+}
+
+func (s *TenantCreemSettings) IsWebhookConfigured() bool {
+	return s != nil && strings.TrimSpace(s.WebhookSecret) != ""
+}
+
+func (s *TenantCreemSettings) IsTopUpEnabled(complianceConfirmed bool) bool {
+	if !complianceConfirmed || s == nil {
+		return false
+	}
+	products := strings.TrimSpace(s.Products)
+	return strings.TrimSpace(s.ApiKey) != "" && products != "" && products != "[]"
+}
+
+func (s *TenantCreemSettings) IsWebhookEnabled(complianceConfirmed bool) bool {
+	return s.IsTopUpEnabled(complianceConfirmed) && s.IsWebhookConfigured()
+}
+
+func MarshalCreemMerchantConfig(cfg CreemMerchantConfig) (string, error) {
+	raw, err := common.Marshal(cfg)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func ParseCreemMerchantConfig(raw string) (CreemMerchantConfig, error) {
+	var cfg CreemMerchantConfig
+	if err := common.UnmarshalJsonStr(raw, &cfg); err != nil {
+		return CreemMerchantConfig{}, err
+	}
+	return cfg, nil
+}
+
+func GetTenantCreemSettings(tenantID int, isDefault bool) (*TenantCreemSettings, error) {
+	if isDefault || tenantID <= 0 {
+		common.OptionMapRWMutex.RLock()
+		out := &TenantCreemSettings{
+			CreemMerchantConfig: CreemMerchantConfig{
+				ApiKey:        setting.CreemApiKey,
+				WebhookSecret: setting.CreemWebhookSecret,
+				TestMode:      setting.CreemTestMode,
+			},
+			Products: setting.CreemProducts,
+		}
+		common.OptionMapRWMutex.RUnlock()
+		return out, nil
+	}
+
+	opts, err := TenantOptions(tenantID)
+	if err != nil {
+		return nil, err
+	}
+	out := &TenantCreemSettings{
+		CreemMerchantConfig: CreemMerchantConfig{
+			ApiKey:        opts["CreemApiKey"],
+			WebhookSecret: opts["CreemWebhookSecret"],
+		},
+		Products: "[]",
+	}
+	if raw, ok := opts["CreemProducts"]; ok && strings.TrimSpace(raw) != "" {
+		out.Products = raw
+	}
+	if raw, ok := opts["CreemTestMode"]; ok {
+		if parsed, parseErr := strconv.ParseBool(strings.TrimSpace(raw)); parseErr == nil {
+			out.TestMode = parsed
+		}
+	}
+	return out, nil
 }

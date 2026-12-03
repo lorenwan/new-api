@@ -199,6 +199,10 @@ func GetTopUpByTradeNo(tradeNo string) *TopUp {
 }
 
 func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, targetStatus string) error {
+	return UpdatePendingTopUpStatusForScope(tradeNo, expectedPaymentProvider, targetStatus, 0, 0, true)
+}
+
+func UpdatePendingTopUpStatusForScope(tradeNo string, expectedPaymentProvider string, targetStatus string, expectedTenantID int, expectedMerchantID int, legacyCallback bool) error {
 	if tradeNo == "" {
 		return errors.New("payment order number not provided")
 	}
@@ -215,6 +219,15 @@ func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, ta
 		}
 		if expectedPaymentProvider != "" && topUp.PaymentProvider != expectedPaymentProvider {
 			return ErrPaymentMethodMismatch
+		}
+		if !orderMatchesCallbackTenant(tx, topUp.TenantID, expectedTenantID, legacyCallback) {
+			return ErrPaymentTenantMismatch
+		}
+		if expectedMerchantID > 0 && topUp.PaymentMerchantID > 0 && topUp.PaymentMerchantID != expectedMerchantID {
+			return ErrPaymentMerchantMismatch
+		}
+		if !legacyCallback && topUp.TenantID > 0 && expectedMerchantID == 0 {
+			return ErrPaymentMerchantMismatch
 		}
 		if topUp.Status != common.TopUpStatusPending {
 			return ErrTopUpStatusInvalid
@@ -319,11 +332,18 @@ func RechargeEpayWithVerification(tradeNo string, actualPaymentMethod string, ca
 }
 
 func Recharge(referenceId string, customerId string, callerIp string) (err error) {
+	_, err = RechargeStripeWithVerification(referenceId, customerId, callerIp, 0, 0, true)
+	return err
+}
+
+func RechargeStripeWithVerification(referenceId string, customerId string, callerIp string, expectedTenantID int, expectedMerchantID int, legacyCallback bool) (alreadyDone bool, err error) {
 	if referenceId == "" {
-		return errors.New("payment order number not provided")
+		return false, errors.New("payment order number not provided")
 	}
 
 	var quota int
+	var creditTenantID int
+	var creditIsDefault bool
 	topUp := &TopUp{}
 
 	refCol := "`trade_no`"
@@ -334,15 +354,29 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		err := lockForUpdate(tx).Where(refCol+" = ?", referenceId).First(topUp).Error
 		if err != nil {
-			return errors.New("top-up order not found")
+			return ErrTopUpNotFound
 		}
 
 		if topUp.PaymentProvider != PaymentProviderStripe {
 			return ErrPaymentMethodMismatch
 		}
+		if !orderMatchesCallbackTenant(tx, topUp.TenantID, expectedTenantID, legacyCallback) {
+			return ErrPaymentTenantMismatch
+		}
+		if expectedMerchantID > 0 && topUp.PaymentMerchantID > 0 && topUp.PaymentMerchantID != expectedMerchantID {
+			return ErrPaymentMerchantMismatch
+		}
+		if !legacyCallback && topUp.TenantID > 0 && expectedMerchantID == 0 {
+			return ErrPaymentMerchantMismatch
+		}
+
+		if topUp.Status == common.TopUpStatusSuccess {
+			alreadyDone = true
+			return nil
+		}
 
 		if topUp.Status != common.TopUpStatusPending {
-			return errors.New("invalid top-up order status")
+			return ErrTopUpStatusInvalid
 		}
 
 		topUp.CompleteTime = common.GetTimestamp()
@@ -358,20 +392,40 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 		if err != nil || quota <= 0 {
 			return ErrInvalidTopUpQuota
 		}
-		return creditTopUpQuota(tx, topUp.UserId, quota, map[string]any{
-			"stripe_customer": customerId,
-		})
+
+		creditTenantID = resolveEffectiveTenantID(tx, topUp.TenantID)
+		creditIsDefault = isDefaultTenantOrder(tx, creditTenantID)
+		if err := creditTopUpQuotaForTenant(tx, creditTenantID, creditIsDefault, topUp.UserId, quota); err != nil {
+			return err
+		}
+		if creditIsDefault && customerId != "" {
+			if err := tx.Model(&User{}).Where("id = ?", topUp.UserId).Update("stripe_customer", customerId).Error; err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 
 	if err != nil {
-		common.SysError(common.LogText("topup failed: %s", err.Error()))
-		return errors.New("top-up failed")
+		if !errors.Is(err, ErrTopUpNotFound) &&
+			!errors.Is(err, ErrPaymentMethodMismatch) &&
+			!errors.Is(err, ErrPaymentMerchantMismatch) &&
+			!errors.Is(err, ErrPaymentTenantMismatch) &&
+			!errors.Is(err, ErrTopUpStatusInvalid) {
+			common.SysError(common.LogText("topup failed: %s", err.Error()))
+		}
+		return false, err
 	}
-	syncCreditUserQuotaCache(topUp.UserId, quota, common.LogText("stripe topup"))
+	if alreadyDone {
+		return true, nil
+	}
+	if creditIsDefault {
+		syncCreditUserQuotaCache(topUp.UserId, quota, common.LogText("stripe topup"))
+	}
 
-	RecordTopupLog(topUp.UserId, common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quota), "amount": topUp.Amount}), callerIp, topUp.PaymentMethod, PaymentMethodStripe)
+	RecordTopupLogForTenant(creditTenantID, topUp.UserId, common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quota), "amount": topUp.Amount}), callerIp, topUp.PaymentMethod, PaymentMethodStripe)
 
-	return nil
+	return false, nil
 }
 
 // topUpQueryWindowSeconds 限制充值记录查询的时间窗口（秒）。
@@ -652,11 +706,18 @@ func ManualCompleteTopUpForTenant(tenantID int, isDefault bool, tradeNo string, 
 	return nil
 }
 func RechargeCreem(referenceId string, customerEmail string, customerName string, callerIp string) (err error) {
+	_, err = RechargeCreemWithVerification(referenceId, customerEmail, customerName, callerIp, 0, 0, true)
+	return err
+}
+
+func RechargeCreemWithVerification(referenceId string, customerEmail string, customerName string, callerIp string, expectedTenantID int, expectedMerchantID int, legacyCallback bool) (alreadyDone bool, err error) {
 	if referenceId == "" {
-		return errors.New("payment order number not provided")
+		return false, errors.New("payment order number not provided")
 	}
 
 	var quota int
+	var creditTenantID int
+	var creditIsDefault bool
 	topUp := &TopUp{}
 
 	refCol := "`trade_no`"
@@ -667,15 +728,29 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		err := lockForUpdate(tx).Where(refCol+" = ?", referenceId).First(topUp).Error
 		if err != nil {
-			return errors.New("top-up order not found")
+			return ErrTopUpNotFound
 		}
 
 		if topUp.PaymentProvider != PaymentProviderCreem {
 			return ErrPaymentMethodMismatch
 		}
+		if !orderMatchesCallbackTenant(tx, topUp.TenantID, expectedTenantID, legacyCallback) {
+			return ErrPaymentTenantMismatch
+		}
+		if expectedMerchantID > 0 && topUp.PaymentMerchantID > 0 && topUp.PaymentMerchantID != expectedMerchantID {
+			return ErrPaymentMerchantMismatch
+		}
+		if !legacyCallback && topUp.TenantID > 0 && expectedMerchantID == 0 {
+			return ErrPaymentMerchantMismatch
+		}
+
+		if topUp.Status == common.TopUpStatusSuccess {
+			alreadyDone = true
+			return nil
+		}
 
 		if topUp.Status != common.TopUpStatusPending {
-			return errors.New("invalid top-up order status")
+			return ErrTopUpStatusInvalid
 		}
 
 		topUp.CompleteTime = common.GetTimestamp()
@@ -691,36 +766,49 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 			return ErrInvalidTopUpQuota
 		}
 
-		// 构建更新字段，优先使用邮箱，如果邮箱为空则使用用户名
-		updateFields := map[string]any{}
+		creditTenantID = resolveEffectiveTenantID(tx, topUp.TenantID)
+		creditIsDefault = isDefaultTenantOrder(tx, creditTenantID)
+		if err := creditTopUpQuotaForTenant(tx, creditTenantID, creditIsDefault, topUp.UserId, quota); err != nil {
+			return err
+		}
 
-		// 如果有客户邮箱，尝试更新用户邮箱（仅当用户邮箱为空时）
-		if customerEmail != "" {
-			// 先检查用户当前邮箱是否为空
+		// 如果有客户邮箱，仅在默认租户且用户邮箱为空时补写全局用户邮箱
+		if creditIsDefault && customerEmail != "" {
 			var user User
 			err = tx.Where("id = ?", topUp.UserId).First(&user).Error
 			if err != nil {
 				return err
 			}
-
-			// 如果用户邮箱为空，则更新为支付时使用的邮箱
 			if user.Email == "" {
-				updateFields["email"] = customerEmail
+				if err := tx.Model(&User{}).Where("id = ?", topUp.UserId).Update("email", customerEmail).Error; err != nil {
+					return err
+				}
 			}
 		}
 
-		return creditTopUpQuota(tx, topUp.UserId, quota, updateFields)
+		return nil
 	})
 
 	if err != nil {
-		common.SysError(common.LogText("creem topup failed: %s", err.Error()))
-		return errors.New("top-up failed")
+		if !errors.Is(err, ErrTopUpNotFound) &&
+			!errors.Is(err, ErrPaymentMethodMismatch) &&
+			!errors.Is(err, ErrPaymentMerchantMismatch) &&
+			!errors.Is(err, ErrPaymentTenantMismatch) &&
+			!errors.Is(err, ErrTopUpStatusInvalid) {
+			common.SysError(common.LogText("creem topup failed: %s", err.Error()))
+		}
+		return false, err
 	}
-	syncCreditUserQuotaCache(topUp.UserId, quota, common.LogText("creem topup"))
+	if alreadyDone {
+		return true, nil
+	}
+	if creditIsDefault {
+		syncCreditUserQuotaCache(topUp.UserId, quota, common.LogText("creem topup"))
+	}
 
-	RecordTopupLog(topUp.UserId, common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Creem", "quota": quota, "amount": fmt.Sprintf("%.2f", topUp.Money)}), callerIp, topUp.PaymentMethod, PaymentMethodCreem)
+	RecordTopupLogForTenant(creditTenantID, topUp.UserId, common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Creem", "quota": quota, "amount": fmt.Sprintf("%.2f", topUp.Money)}), callerIp, topUp.PaymentMethod, PaymentMethodCreem)
 
-	return nil
+	return false, nil
 }
 
 func RechargeWaffo(tradeNo string, callerIp string) (err error) {

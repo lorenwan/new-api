@@ -941,15 +941,15 @@ export function PaymentSettingsSection({
                 className={
                   isPlatformRoot
                     ? 'grid min-w-[44rem] grid-cols-6'
-                    : 'grid min-w-[16rem] grid-cols-2'
+                    : 'grid min-w-[30rem] grid-cols-4'
                 }
               >
                 <TabsTrigger value='general'>{t('General')}</TabsTrigger>
                 <TabsTrigger value='epay'>Epay</TabsTrigger>
+                <TabsTrigger value='stripe'>{t('Stripe')}</TabsTrigger>
+                <TabsTrigger value='creem'>Creem</TabsTrigger>
                 {isPlatformRoot && (
                   <>
-                    <TabsTrigger value='stripe'>{t('Stripe')}</TabsTrigger>
-                    <TabsTrigger value='creem'>Creem</TabsTrigger>
                     <TabsTrigger value='waffo-pancake'>
                       Waffo Pancake
                     </TabsTrigger>
@@ -1412,12 +1412,10 @@ export function PaymentSettingsSection({
               </div>
             </TabsContent>
 
-            {isPlatformRoot && (
-              <>
-                <TabsContent
-                  value='stripe'
-                  className={paymentTabContentClassName}
-                >
+            <TabsContent
+              value='stripe'
+              className={paymentTabContentClassName}
+            >
               <div className='space-y-4'>
                 <div>
                   <h3 className='text-lg font-medium'>{t('Stripe Gateway')}</h3>
@@ -1768,10 +1766,12 @@ export function PaymentSettingsSection({
               </div>
             </TabsContent>
 
-            <TabsContent
-              value='waffo-pancake'
-              className={paymentTabContentClassName}
-            >
+            {isPlatformRoot && (
+              <>
+                <TabsContent
+                  value='waffo-pancake'
+                  className={paymentTabContentClassName}
+                >
               <WaffoPancakeSettingsSection
                 defaultValues={waffoPancakeDefaultValues}
                 values={waffoPancakeValues}
