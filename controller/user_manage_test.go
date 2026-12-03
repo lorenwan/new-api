@@ -475,6 +475,11 @@ func TestManageUserQuotaMiddlewareKeepsOneOperationPerRequest(t *testing.T) {
 	pat := "quota-middleware-test-token"
 	operator := model.User{Id: 9999, Username: "root-operator", Role: common.RoleRootUser, Status: common.UserStatusEnabled, AuthVersion: 1, AccessToken: &pat, Quota: 1000}
 	require.NoError(t, db.Create(&operator).Error)
+	// The middleware resolves the default tenant for the manage route, so the
+	// quota adjustment requires the operator's own default-tenant membership.
+	var defaultTenant model.Tenant
+	require.NoError(t, db.Where("slug = ?", "default").First(&defaultTenant).Error)
+	require.NoError(t, db.Create(&model.TenantMembership{TenantID: defaultTenant.ID, UserID: operator.Id, Role: common.RoleRootUser, Group: "default", Status: common.UserStatusEnabled}).Error)
 	router := gin.New()
 	router.Use(middleware.RequestId(), middleware.AccessTokenAudit())
 	router.POST("/api/user/manage", middleware.AdminAuth(), ManageUser)
@@ -937,6 +942,74 @@ func TestDefaultTenantUserListKeepsLegacyWalletUntilMigration(t *testing.T) {
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 	item := response["data"].(map[string]any)["items"].([]any)[0].(map[string]any)
 	assert.EqualValues(t, 777, item["quota"])
+}
+
+// The add_quota action inside a tenant scope adjusts the legacy wallet only
+// for users who belong to the acting tenant, and the target's in-tenant role
+// decides whether the adjustment is allowed at all.
+func TestTenantQuotaAdjustmentValidatesTargetMembershipAndTenantRole(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		operatorTenantRole int
+		targetGlobalRole   int
+		targetDefaultRole  int
+		wantSuccess        bool
+		wantQuota          int
+		wantFailureReason  string
+	}{
+		{name: "target outside the default tenant is rejected", operatorTenantRole: common.RoleRootUser, targetGlobalRole: common.RoleCommonUser, targetDefaultRole: 0, wantQuota: 1000, wantFailureReason: "target_not_found"},
+		{name: "in-tenant root is protected from a tenant admin", operatorTenantRole: common.RoleAdminUser, targetGlobalRole: common.RoleCommonUser, targetDefaultRole: common.RoleRootUser, wantQuota: 1000, wantFailureReason: "permission_denied"},
+		{name: "same-tenant adjustment succeeds", operatorTenantRole: common.RoleAdminUser, targetGlobalRole: common.RoleCommonUser, targetDefaultRole: common.RoleCommonUser, wantSuccess: true, wantQuota: 1500},
+		{name: "in-tenant role wins over the global role", operatorTenantRole: common.RoleAdminUser, targetGlobalRole: common.RoleRootUser, targetDefaultRole: common.RoleCommonUser, wantSuccess: true, wantQuota: 1500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupManageUserTestDB(t)
+			require.NoError(t, db.AutoMigrate(&model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}))
+			tenants := []model.Tenant{{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}, {Slug: "other", Name: "Other", Status: common.UserStatusEnabled}}
+			require.NoError(t, db.Create(&tenants).Error)
+			operator := model.User{Username: "tenant-operator", Password: "password", AffCode: "tenant-operator", Role: common.RoleAdminUser, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&operator).Error)
+			require.NoError(t, db.Create(&model.TenantMembership{TenantID: tenants[0].ID, UserID: operator.Id, Role: tc.operatorTenantRole, Group: "default", Status: common.UserStatusEnabled}).Error)
+			target := model.User{Username: "wallet-owner", Password: "password", AffCode: "wallet-owner", Role: tc.targetGlobalRole, Quota: 1000, Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&target).Error)
+			if tc.targetDefaultRole != 0 {
+				require.NoError(t, db.Create(&model.TenantMembership{TenantID: tenants[0].ID, UserID: target.Id, Role: tc.targetDefaultRole, Group: "default", Status: common.UserStatusEnabled}).Error)
+			}
+			require.NoError(t, db.Create(&model.TenantMembership{TenantID: tenants[1].ID, UserID: target.Id, Role: common.RoleCommonUser, Group: "default", Status: common.UserStatusEnabled}).Error)
+			require.NoError(t, db.Create(&model.TenantUserAccount{TenantID: tenants[1].ID, UserID: target.Id, Quota: 55}).Error)
+
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/api/user/manage", strings.NewReader(fmt.Sprintf(`{"id":%d,"action":"add_quota","mode":"add","value":500}`, target.Id)))
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set("id", operator.Id)
+			c.Set("username", operator.Username)
+			c.Set("platform_role", operator.Role)
+			c.Set("role", tc.operatorTenantRole)
+			c.Set(common.RequestIdKey, "tenant-quota-request")
+			c.Set("tenant_scope", middleware.TenantScope{Tenant: tenants[0], Role: tc.operatorTenantRole})
+			ManageUser(c)
+
+			assert.Contains(t, recorder.Body.String(), fmt.Sprintf(`"success":%t`, tc.wantSuccess))
+			require.NoError(t, db.First(&target, target.Id).Error)
+			assert.Equal(t, tc.wantQuota, target.Quota)
+			// The adjustment never touches other tenants' accounts.
+			var otherAccount model.TenantUserAccount
+			require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[1].ID, target.Id).First(&otherAccount).Error)
+			assert.Equal(t, 55, otherAccount.Quota)
+			if !tc.wantSuccess {
+				var audit model.AuditLog
+				require.NoError(t, model.LOG_DB.Where("action LIKE ?", "user.quota%").First(&audit).Error)
+				assert.False(t, audit.Success)
+				params, err := common.Marshal(audit.Other.Op.Params)
+				require.NoError(t, err)
+				assert.Contains(t, string(params), `"failure_reason":"`+tc.wantFailureReason+`"`)
+				var logCount int64
+				require.NoError(t, model.LOG_DB.Model(&model.Log{}).Count(&logCount).Error)
+				assert.Zero(t, logCount)
+			}
+		})
+	}
 }
 
 func TestTenantDeleteRevokesOnlySelectedTenantKeys(t *testing.T) {
