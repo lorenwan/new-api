@@ -2,15 +2,24 @@ package controller
 
 import (
 	"bytes"
-	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/ionet"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+)
+
+var (
+	newIoClient           = ionet.NewClient
+	newIoEnterpriseClient = ionet.NewEnterpriseClient
 )
 
 func getIoAPIKey(c *gin.Context) (string, bool) {
@@ -44,7 +53,7 @@ func getIoClient(c *gin.Context) (*ionet.Client, bool) {
 	if !ok {
 		return nil, false
 	}
-	return ionet.NewClient(apiKey), true
+	return newIoClient(apiKey), true
 }
 
 func getIoEnterpriseClient(c *gin.Context) (*ionet.Client, bool) {
@@ -52,7 +61,7 @@ func getIoEnterpriseClient(c *gin.Context) (*ionet.Client, bool) {
 	if !ok {
 		return nil, false
 	}
-	return ionet.NewEnterpriseClient(apiKey), true
+	return newIoEnterpriseClient(apiKey), true
 }
 
 func TestIoNetConnection(c *gin.Context) {
@@ -66,7 +75,7 @@ func TestIoNetConnection(c *gin.Context) {
 		return
 	}
 	if len(bytes.TrimSpace(rawBody)) > 0 {
-		if err := json.Unmarshal(rawBody, &req); err != nil {
+		if err := common.Unmarshal(rawBody, &req); err != nil {
 			common.ApiErrorMsg(c, "invalid request payload")
 			return
 		}
@@ -84,7 +93,7 @@ func TestIoNetConnection(c *gin.Context) {
 		apiKey = storedKey
 	}
 
-	client := ionet.NewEnterpriseClient(apiKey)
+	client := newIoEnterpriseClient(apiKey)
 	result, err := client.GetMaxGPUsPerContainer()
 	if err != nil {
 		if apiErr, ok := err.(*ionet.APIError); ok {
@@ -203,103 +212,227 @@ func computeStatusCounts(total int, deployments []ionet.Deployment) map[string]i
 	return counts
 }
 
+func resolveDeploymentTenant(c *gin.Context) (int, bool) {
+	if c != nil {
+		if raw, ok := c.Get("tenant_scope"); ok {
+			scope := raw.(middleware.TenantScope)
+			return scope.Tenant.ID, scope.Tenant.Slug == "default"
+		}
+	}
+	return model.ResolveTenantFilterTarget(model.DB, 0)
+}
+
+func requireOwnedDeployment(c *gin.Context, deploymentID string) bool {
+	tenantID, isDefault := resolveDeploymentTenant(c)
+	_, err := model.GetTenantDeploymentForTenant(model.DeploymentProviderIoNet, deploymentID, tenantID, isDefault)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"message": "deployment does not belong to current tenant",
+			})
+			return false
+		}
+		common.ApiError(c, err)
+		return false
+	}
+	return true
+}
+
+func fetchTenantDeployments(client *ionet.Client, ownedIDs []string) ([]ionet.Deployment, error) {
+	if len(ownedIDs) == 0 {
+		return nil, nil
+	}
+	ownedSet := make(map[string]struct{}, len(ownedIDs))
+	for _, id := range ownedIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			ownedSet[trimmed] = struct{}{}
+		}
+	}
+	if len(ownedSet) == 0 {
+		return nil, nil
+	}
+
+	const (
+		externalPageSize = 100
+		maxExternalPages = 100
+	)
+	matched := make([]ionet.Deployment, 0, len(ownedSet))
+	seen := make(map[string]struct{}, len(ownedSet))
+	fetched := 0
+
+	for page := 1; page <= maxExternalPages; page++ {
+		dl, err := client.ListDeployments(&ionet.ListDeploymentsOptions{
+			Page:      page,
+			PageSize:  externalPageSize,
+			SortBy:    "created_at",
+			SortOrder: "desc",
+		})
+		if err != nil {
+			return nil, err
+		}
+		if dl == nil || len(dl.Deployments) == 0 {
+			break
+		}
+		for _, d := range dl.Deployments {
+			if _, ok := ownedSet[d.ID]; ok {
+				if _, dup := seen[d.ID]; !dup {
+					seen[d.ID] = struct{}{}
+					matched = append(matched, d)
+				}
+			}
+		}
+		fetched += len(dl.Deployments)
+		if len(matched) >= len(ownedSet) || (dl.Total > 0 && fetched >= dl.Total) {
+			break
+		}
+	}
+	return matched, nil
+}
+
+func paginateDeployments(deployments []ionet.Deployment, page, pageSize int) []ionet.Deployment {
+	if page < 1 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 10
+	}
+	start := (page - 1) * pageSize
+	if start >= len(deployments) {
+		return []ionet.Deployment{}
+	}
+	end := min(start+pageSize, len(deployments))
+	return deployments[start:end]
+}
+
 func GetAllDeployments(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
-	client, ok := getIoEnterpriseClient(c)
-	if !ok {
-		return
-	}
-
-	status := c.Query("status")
-	opts := &ionet.ListDeploymentsOptions{
-		Status:    strings.ToLower(strings.TrimSpace(status)),
-		Page:      pageInfo.GetPage(),
-		PageSize:  pageInfo.GetPageSize(),
-		SortBy:    "created_at",
-		SortOrder: "desc",
-	}
-
-	dl, err := client.ListDeployments(opts)
+	tenantID, isDefault := resolveDeploymentTenant(c)
+	ownedIDs, err := model.ListTenantDeploymentIDs(model.DeploymentProviderIoNet, tenantID, isDefault)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 
-	items := make([]map[string]any, 0, len(dl.Deployments))
-	for _, d := range dl.Deployments {
+	status := strings.ToLower(strings.TrimSpace(c.Query("status")))
+	if len(ownedIDs) == 0 {
+		common.ApiSuccess(c, gin.H{
+			"page":          pageInfo.GetPage(),
+			"page_size":     pageInfo.GetPageSize(),
+			"total":         0,
+			"items":         []map[string]any{},
+			"status_counts": computeStatusCounts(0, nil),
+		})
+		return
+	}
+
+	client, ok := getIoEnterpriseClient(c)
+	if !ok {
+		return
+	}
+
+	allOwned, err := fetchTenantDeployments(client, ownedIDs)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	statusCounts := computeStatusCounts(len(allOwned), allOwned)
+	filtered := allOwned
+	if status != "" && status != "all" {
+		filtered = make([]ionet.Deployment, 0, len(allOwned))
+		for _, d := range allOwned {
+			if strings.ToLower(strings.TrimSpace(d.Status)) == status {
+				filtered = append(filtered, d)
+			}
+		}
+	}
+
+	paged := paginateDeployments(filtered, pageInfo.GetPage(), pageInfo.GetPageSize())
+	items := make([]map[string]any, 0, len(paged))
+	for _, d := range paged {
 		items = append(items, mapIoNetDeployment(d))
 	}
 
 	data := gin.H{
 		"page":          pageInfo.GetPage(),
 		"page_size":     pageInfo.GetPageSize(),
-		"total":         dl.Total,
+		"total":         len(filtered),
 		"items":         items,
-		"status_counts": computeStatusCounts(dl.Total, dl.Deployments),
+		"status_counts": statusCounts,
 	}
 	common.ApiSuccess(c, data)
 }
 
 func SearchDeployments(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
-	client, ok := getIoEnterpriseClient(c)
-	if !ok {
-		return
-	}
-
-	status := strings.ToLower(strings.TrimSpace(c.Query("status")))
-	keyword := strings.TrimSpace(c.Query("keyword"))
-
-	dl, err := client.ListDeployments(&ionet.ListDeploymentsOptions{
-		Status:    status,
-		Page:      pageInfo.GetPage(),
-		PageSize:  pageInfo.GetPageSize(),
-		SortBy:    "created_at",
-		SortOrder: "desc",
-	})
+	tenantID, isDefault := resolveDeploymentTenant(c)
+	ownedIDs, err := model.ListTenantDeploymentIDs(model.DeploymentProviderIoNet, tenantID, isDefault)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 
-	filtered := make([]ionet.Deployment, 0, len(dl.Deployments))
-	if keyword == "" {
-		filtered = dl.Deployments
-	} else {
-		kw := strings.ToLower(keyword)
-		for _, d := range dl.Deployments {
-			if strings.Contains(strings.ToLower(d.Name), kw) {
-				filtered = append(filtered, d)
-			}
+	status := strings.ToLower(strings.TrimSpace(c.Query("status")))
+	keyword := strings.TrimSpace(c.Query("keyword"))
+	if len(ownedIDs) == 0 {
+		common.ApiSuccess(c, gin.H{
+			"page":      pageInfo.GetPage(),
+			"page_size": pageInfo.GetPageSize(),
+			"total":     0,
+			"items":     []map[string]any{},
+		})
+		return
+	}
+
+	client, ok := getIoEnterpriseClient(c)
+	if !ok {
+		return
+	}
+
+	allOwned, err := fetchTenantDeployments(client, ownedIDs)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	kw := strings.ToLower(keyword)
+	filtered := make([]ionet.Deployment, 0, len(allOwned))
+	for _, d := range allOwned {
+		if status != "" && status != "all" && strings.ToLower(strings.TrimSpace(d.Status)) != status {
+			continue
 		}
+		if kw != "" && !strings.Contains(strings.ToLower(d.Name), kw) {
+			continue
+		}
+		filtered = append(filtered, d)
 	}
 
-	items := make([]map[string]any, 0, len(filtered))
-	for _, d := range filtered {
+	paged := paginateDeployments(filtered, pageInfo.GetPage(), pageInfo.GetPageSize())
+	items := make([]map[string]any, 0, len(paged))
+	for _, d := range paged {
 		items = append(items, mapIoNetDeployment(d))
-	}
-
-	total := dl.Total
-	if keyword != "" {
-		total = len(filtered)
 	}
 
 	data := gin.H{
 		"page":      pageInfo.GetPage(),
 		"page_size": pageInfo.GetPageSize(),
-		"total":     total,
+		"total":     len(filtered),
 		"items":     items,
 	}
 	common.ApiSuccess(c, data)
 }
 
 func GetDeployment(c *gin.Context) {
-	client, ok := getIoEnterpriseClient(c)
+	deploymentID, ok := requireDeploymentID(c)
 	if !ok {
 		return
 	}
+	if !requireOwnedDeployment(c, deploymentID) {
+		return
+	}
 
-	deploymentID, ok := requireDeploymentID(c)
+	client, ok := getIoEnterpriseClient(c)
 	if !ok {
 		return
 	}
@@ -343,12 +476,15 @@ func GetDeployment(c *gin.Context) {
 }
 
 func UpdateDeploymentName(c *gin.Context) {
-	client, ok := getIoEnterpriseClient(c)
+	deploymentID, ok := requireDeploymentID(c)
 	if !ok {
 		return
 	}
+	if !requireOwnedDeployment(c, deploymentID) {
+		return
+	}
 
-	deploymentID, ok := requireDeploymentID(c)
+	client, ok := getIoEnterpriseClient(c)
 	if !ok {
 		return
 	}
@@ -388,6 +524,9 @@ func UpdateDeploymentName(c *gin.Context) {
 		return
 	}
 
+	tenantID, isDefault := resolveDeploymentTenant(c)
+	_ = model.UpdateTenantDeploymentResourceName(model.DeploymentProviderIoNet, deploymentID, tenantID, isDefault, updateReq.Name)
+
 	data := gin.H{
 		"status":  resp.Status,
 		"message": resp.Message,
@@ -398,12 +537,15 @@ func UpdateDeploymentName(c *gin.Context) {
 }
 
 func UpdateDeployment(c *gin.Context) {
-	client, ok := getIoEnterpriseClient(c)
+	deploymentID, ok := requireDeploymentID(c)
 	if !ok {
 		return
 	}
+	if !requireOwnedDeployment(c, deploymentID) {
+		return
+	}
 
-	deploymentID, ok := requireDeploymentID(c)
+	client, ok := getIoEnterpriseClient(c)
 	if !ok {
 		return
 	}
@@ -428,12 +570,15 @@ func UpdateDeployment(c *gin.Context) {
 }
 
 func ExtendDeployment(c *gin.Context) {
-	client, ok := getIoEnterpriseClient(c)
+	deploymentID, ok := requireDeploymentID(c)
 	if !ok {
 		return
 	}
+	if !requireOwnedDeployment(c, deploymentID) {
+		return
+	}
 
-	deploymentID, ok := requireDeploymentID(c)
+	client, ok := getIoEnterpriseClient(c)
 	if !ok {
 		return
 	}
@@ -466,13 +611,18 @@ func ExtendDeployment(c *gin.Context) {
 	common.ApiSuccess(c, data)
 }
 
+var bindTenantDeploymentWithReconcile = model.BindTenantDeploymentWithReconcile
+
 func DeleteDeployment(c *gin.Context) {
-	client, ok := getIoEnterpriseClient(c)
+	deploymentID, ok := requireDeploymentID(c)
 	if !ok {
 		return
 	}
+	if !requireOwnedDeployment(c, deploymentID) {
+		return
+	}
 
-	deploymentID, ok := requireDeploymentID(c)
+	client, ok := getIoEnterpriseClient(c)
 	if !ok {
 		return
 	}
@@ -491,6 +641,24 @@ func DeleteDeployment(c *gin.Context) {
 	common.ApiSuccess(c, data)
 }
 
+func buildDeploymentRequestSummary(req ionet.DeploymentRequest) string {
+	summary := map[string]any{
+		"resource_private_name": strings.TrimSpace(req.ResourcePrivateName),
+		"duration_hours":        req.DurationHours,
+		"gpus_per_container":    req.GPUsPerContainer,
+		"hardware_id":           req.HardwareID,
+		"location_ids":          req.LocationIDs,
+		"replica_count":         req.ContainerConfig.ReplicaCount,
+		"traffic_port":          req.ContainerConfig.TrafficPort,
+		"image_url":             req.RegistryConfig.ImageURL,
+	}
+	encoded, err := common.Marshal(summary)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
 func CreateDeployment(c *gin.Context) {
 	client, ok := getIoEnterpriseClient(c)
 	if !ok {
@@ -503,14 +671,68 @@ func CreateDeployment(c *gin.Context) {
 		return
 	}
 
-	resp, err := client.DeployContainer(&req)
+	tenantID, _ := resolveDeploymentTenant(c)
+	if tenantID <= 0 {
+		common.ApiErrorMsg(c, "tenant is required")
+		return
+	}
+	userID := c.GetInt("id")
+
+	intent, err := model.CreateDeploymentReconciliationIntent(
+		tenantID,
+		userID,
+		model.DeploymentProviderIoNet,
+		req.ResourcePrivateName,
+		buildDeploymentRequestSummary(req),
+	)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 
+	resp, err := client.DeployContainer(&req)
+	if err != nil {
+		_ = model.MarkDeploymentReconciliationExternalFailed(intent.ID, err.Error())
+		common.ApiError(c, err)
+		return
+	}
+
+	externalID := strings.TrimSpace(resp.DeploymentID)
+	if externalID == "" {
+		_ = model.MarkDeploymentReconciliationBindFailed(intent.ID, "", "external deployment returned empty deployment_id")
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"message": "external deployment returned empty deployment_id",
+			"data": gin.H{
+				"reconcile_id": intent.ID,
+			},
+		})
+		return
+	}
+
+	if _, bindErr := bindTenantDeploymentWithReconcile(
+		tenantID,
+		userID,
+		model.DeploymentProviderIoNet,
+		externalID,
+		req.ResourcePrivateName,
+		intent.ID,
+	); bindErr != nil {
+		_ = model.MarkDeploymentReconciliationBindFailed(intent.ID, externalID, bindErr.Error())
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"message": "deployment created externally, but local tenant binding failed; recorded for reconciliation",
+			"data": gin.H{
+				"deployment_id": externalID,
+				"reconcile_id":  intent.ID,
+				"status":        resp.Status,
+			},
+		})
+		return
+	}
+
 	data := gin.H{
-		"deployment_id": resp.DeploymentID,
+		"deployment_id": externalID,
 		"status":        resp.Status,
 		"message":       "Deployment created successfully",
 	}
@@ -644,12 +866,15 @@ func CheckClusterNameAvailability(c *gin.Context) {
 }
 
 func GetDeploymentLogs(c *gin.Context) {
-	client, ok := getIoClient(c)
+	deploymentID, ok := requireDeploymentID(c)
 	if !ok {
 		return
 	}
+	if !requireOwnedDeployment(c, deploymentID) {
+		return
+	}
 
-	deploymentID, ok := requireDeploymentID(c)
+	client, ok := getIoClient(c)
 	if !ok {
 		return
 	}
@@ -701,12 +926,15 @@ func GetDeploymentLogs(c *gin.Context) {
 }
 
 func ListDeploymentContainers(c *gin.Context) {
-	client, ok := getIoEnterpriseClient(c)
+	deploymentID, ok := requireDeploymentID(c)
 	if !ok {
 		return
 	}
+	if !requireOwnedDeployment(c, deploymentID) {
+		return
+	}
 
-	deploymentID, ok := requireDeploymentID(c)
+	client, ok := getIoEnterpriseClient(c)
 	if !ok {
 		return
 	}
@@ -756,17 +984,20 @@ func ListDeploymentContainers(c *gin.Context) {
 }
 
 func GetContainerDetails(c *gin.Context) {
-	client, ok := getIoEnterpriseClient(c)
-	if !ok {
-		return
-	}
-
 	deploymentID, ok := requireDeploymentID(c)
 	if !ok {
 		return
 	}
+	if !requireOwnedDeployment(c, deploymentID) {
+		return
+	}
 
 	containerID, ok := requireContainerID(c)
+	if !ok {
+		return
+	}
+
+	client, ok := getIoEnterpriseClient(c)
 	if !ok {
 		return
 	}

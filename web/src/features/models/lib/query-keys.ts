@@ -62,7 +62,8 @@ export const prefillGroupsQueryKeys = {
  */
 export const deploymentsQueryKeys = {
   all: ['deployments'] as const,
-  lists: () => [...deploymentsQueryKeys.all, 'list'] as const,
+  lists: () =>
+    [...deploymentsQueryKeys.all, getCurrentTenantKey(), 'list'] as const,
   list: (filters: {
     keyword?: string
     status?: string
@@ -70,5 +71,5 @@ export const deploymentsQueryKeys = {
     page_size?: number
   }) => [...deploymentsQueryKeys.lists(), filters] as const,
   detail: (id: string | number) =>
-    [...deploymentsQueryKeys.all, 'detail', id] as const,
+    [...deploymentsQueryKeys.all, getCurrentTenantKey(), 'detail', id] as const,
 }
