@@ -739,6 +739,21 @@ func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) 
 				return err
 			}
 		}
+		// The unscoped pricing pipeline backs the default tenant, so its
+		// effective values also stay in the tenant option store.
+		defaultID, err := defaultTenantID(tx)
+		if err != nil {
+			return err
+		}
+		for _, key := range modelPricingOptionKeys {
+			encoded, err := common.Marshal(values[key])
+			if err != nil {
+				return err
+			}
+			if err := upsertTenantOptionRow(tx, defaultID, key, string(encoded)); err != nil {
+				return err
+			}
+		}
 		committed = values
 		return nil
 	})

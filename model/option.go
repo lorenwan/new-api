@@ -190,6 +190,9 @@ func InitOptionMap() {
 	maps.Copy(common.OptionMap, modelConfigs)
 
 	common.OptionMapRWMutex.Unlock()
+	// Tenant-scoped settings fall back to these program built-in values on a
+	// tenant without a stored row, so record them before stored options apply.
+	CaptureTenantOptionDefaults()
 	if err := LoadOptionsFromDatabase(); err != nil {
 		common.SysError(common.LogText("failed to load options from database: %s", err.Error()))
 	}
@@ -299,10 +302,24 @@ func UpdateOption(key string, value string) error {
 	if IsModelPricingOption(key) {
 		return UpdateModelPricingOptions(map[string]string{key: value})
 	}
+	// Unscoped writes of tenant settings land on the default tenant, which
+	// keeps the legacy options store and the in-memory runtime in step.
+	if IsTenantOptionKey(key) {
+		defaultID, err := defaultTenantID(DB)
+		if err != nil {
+			return err
+		}
+		return UpdateTenantOption(defaultID, key, value)
+	}
 	if err := validateOptionValue(key, value); err != nil {
 		return err
 	}
-	// Save to database first
+	return saveOptionRow(key, value)
+}
+
+// saveOptionRow persists one legacy option row and publishes it to the
+// in-memory runtime and the other nodes.
+func saveOptionRow(key string, value string) error {
 	option := Option{
 		Key: key,
 	}
@@ -359,7 +376,23 @@ func UpdateOptionsBulk(values map[string]string) error {
 	}
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		defaultID := 0
+		for key := range values {
+			if IsTenantOptionKey(key) {
+				id, err := defaultTenantID(tx)
+				if err != nil {
+					return err
+				}
+				defaultID = id
+				break
+			}
+		}
 		for k, v := range values {
+			if IsTenantOptionKey(k) {
+				if err := upsertTenantOptionRow(tx, defaultID, k, v); err != nil {
+					return err
+				}
+			}
 			option := Option{Key: k}
 			if err := tx.FirstOrCreate(&option, Option{Key: k}).Error; err != nil {
 				return err
@@ -395,6 +428,9 @@ func updateOptionMap(key string, value string) (err error) {
 	}
 	common.OptionMapRWMutex.Lock()
 	defer common.OptionMapRWMutex.Unlock()
+	if common.OptionMap == nil {
+		common.OptionMap = make(map[string]string)
+	}
 	common.OptionMap[key] = value
 
 	// 检查是否是模型配置 - 使用更规范的方式处理

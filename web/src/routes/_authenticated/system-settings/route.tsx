@@ -23,13 +23,25 @@ import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 export const Route = createFileRoute('/_authenticated/system-settings')({
-  beforeLoad: () => {
+  beforeLoad: ({ location }) => {
     const { auth } = useAuthStore.getState()
 
     if (auth.user?.role !== ROLE.SUPER_ADMIN) {
       throw redirect({
         to: '/403',
       })
+    }
+    if (
+      auth.user.platform_root === false &&
+      ![
+        '/system-settings',
+        '/system-settings/',
+        '/system-settings/site',
+        '/system-settings/site/',
+        '/system-settings/site/notice',
+      ].includes(location.pathname)
+    ) {
+      throw redirect({ to: '/403' })
     }
   },
   component: SystemSettings,

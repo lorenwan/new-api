@@ -15,7 +15,6 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
-	"github.com/QuantumNous/new-api/setting/console_setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -82,6 +81,15 @@ func buildCompletionRatioMetaValue(optionValues map[string]string) string {
 	return string(jsonBytes)
 }
 
+func isSensitiveOptionKey(key string) bool {
+	return strings.HasSuffix(key, "Token") ||
+		strings.HasSuffix(key, "Secret") ||
+		strings.HasSuffix(key, "Key") ||
+		strings.HasSuffix(key, "secret") ||
+		strings.HasSuffix(key, "api_key") ||
+		strings.HasSuffix(key, "private_key")
+}
+
 func GetOptions(c *gin.Context) {
 	if raw, ok := c.Get("tenant_scope"); ok {
 		scope := raw.(middleware.TenantScope)
@@ -92,14 +100,18 @@ func GetOptions(c *gin.Context) {
 		}
 		options := make([]*model.Option, 0, len(values))
 		for key, value := range values {
+			if isSensitiveOptionKey(key) {
+				continue
+			}
 			options = append(options, &model.Option{Key: key, Value: value})
 		}
 		common.ApiSuccess(c, options)
 		return
 	}
 
-	var defaultNotice string
-	if c.Query("scope") != "platform" {
+	platformOnly := c.Query("scope") == "platform"
+	defaultTenantValues := map[string]string{}
+	if !platformOnly {
 		var tenant model.Tenant
 		if err := model.DB.Where("slug = ?", "default").First(&tenant).Error; err != nil {
 			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
@@ -110,29 +122,25 @@ func GetOptions(c *gin.Context) {
 			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
 			return
 		}
-		defaultNotice = values["Notice"]
+		defaultTenantValues = values
 	}
 	var options []*model.Option
 	optionValues := make(map[string]string)
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
-		if k == "Notice" {
-			if c.Query("scope") == "platform" {
+		if model.IsTenantOptionKey(k) {
+			if platformOnly {
 				continue
 			}
-			v = defaultNotice
+			// The unscoped legacy entry serves platform settings together with
+			// the default tenant's business settings.
+			v = defaultTenantValues[k]
 		}
 		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" {
 			continue
 		}
 		value := common.Interface2String(v)
-		isSensitiveKey := strings.HasSuffix(k, "Token") ||
-			strings.HasSuffix(k, "Secret") ||
-			strings.HasSuffix(k, "Key") ||
-			strings.HasSuffix(k, "secret") ||
-			strings.HasSuffix(k, "api_key") ||
-			strings.HasSuffix(k, "private_key")
-		if isSensitiveKey {
+		if isSensitiveOptionKey(k) {
 			continue
 		}
 		options = append(options, &model.Option{
@@ -220,6 +228,30 @@ func writePasskeyDomainSettingsError(c *gin.Context, err error) {
 	common.ApiError(c, err)
 }
 
+func optionStringValue(raw any) string {
+	switch value := raw.(type) {
+	case bool:
+		return common.Interface2String(value)
+	case float64:
+		return common.Interface2String(value)
+	case int:
+		return common.Interface2String(value)
+	default:
+		return fmt.Sprintf("%v", value)
+	}
+}
+
+func confirmRewardCompliance(c *gin.Context, key, value string) bool {
+	if key != "QuotaForInviter" && key != "QuotaForInvitee" {
+		return true
+	}
+	if isPositiveOptionValue(value) && !operation_setting.IsPaymentComplianceConfirmed() {
+		common.ApiErrorT(c, "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
+		return false
+	}
+	return true
+}
+
 func UpdateOption(c *gin.Context) {
 	var option OptionUpdateRequest
 	err := common.DecodeJson(c.Request.Body, &option)
@@ -227,71 +259,46 @@ func UpdateOption(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
+	value := optionStringValue(option.Value)
+	platformScope := c.Query("scope") == "platform"
 	if raw, ok := c.Get("tenant_scope"); ok {
-		value, valid := option.Value.(string)
-		if !valid || option.Key != "Notice" {
-			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
-			return
-		}
 		scope := raw.(middleware.TenantScope)
-		if err := model.UpdateTenantOption(scope.Tenant.ID, option.Key, value); err != nil {
-			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
-			return
-		}
-		common.ApiSuccess(c, nil)
-		return
-	}
-	if option.Key == "Notice" {
-		value, valid := option.Value.(string)
-		if !valid || c.Query("scope") == "platform" {
+		if platformScope || !model.IsTenantOptionKey(option.Key) {
 			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 			return
 		}
-		var tenant model.Tenant
-		if err := model.DB.Where("slug = ?", "default").First(&tenant).Error; err != nil {
-			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+		if !confirmRewardCompliance(c, option.Key, value) {
 			return
 		}
-		if err := model.UpdateTenantOption(tenant.ID, option.Key, value); err != nil {
-			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
-			return
-		}
-		common.ApiSuccess(c, nil)
-		return
-	}
-	switch option.Value.(type) {
-	case bool:
-		option.Value = common.Interface2String(option.Value.(bool))
-	case float64:
-		option.Value = common.Interface2String(option.Value.(float64))
-	case int:
-		option.Value = common.Interface2String(option.Value.(int))
-	default:
-		option.Value = fmt.Sprintf("%v", option.Value)
-	}
-	switch option.Key {
-	case "QuotaForInviter", "QuotaForInvitee":
-		if isPositiveOptionValue(option.Value.(string)) && !operation_setting.IsPaymentComplianceConfirmed() {
-			common.ApiErrorT(c, "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
-			return
-		}
-	default:
-		if isPaymentComplianceOptionKey(option.Key) {
-			common.ApiErrorT(c, "Compliance confirmation fields cannot be changed through the general settings API")
-			return
-		}
-		// The request plugin API validates each instance config.
-		if option.Key == request_plugin_setting.InstancesOption {
-			common.ApiErrorT(c, "Request plugin instances cannot be changed through the general settings API")
-			return
-		}
-	}
-	if option.Key == "TaskPublicAddress" && option.Value.(string) != "" {
-		if err := service.ValidateTaskArtifactBaseURL(option.Value.(string)); err != nil {
+		if err := model.UpdateTenantOption(scope.Tenant.ID, option.Key, value); err != nil {
 			common.ApiError(c, err)
 			return
 		}
+		// The admin write audit middleware records the operator, key and tenant.
+		common.ApiSuccess(c, nil)
+		return
 	}
+	if model.IsTenantOptionKey(option.Key) {
+		if platformScope {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		// Pricing keeps the legacy pricing pipeline below: it validates the
+		// full draft and mirrors the default tenant. Other business settings
+		// are stored for the default tenant directly.
+		if !model.IsModelPricingOption(option.Key) {
+			if !confirmRewardCompliance(c, option.Key, value) {
+				return
+			}
+			if err := model.UpdateDefaultTenantOption(option.Key, value); err != nil {
+				common.ApiError(c, err)
+				return
+			}
+			common.ApiSuccess(c, nil)
+			return
+		}
+	}
+	option.Value = value
 	switch option.Key {
 	case "GitHubOAuthEnabled":
 		if option.Value == "true" && common.GitHubClientId == "" {
@@ -342,12 +349,6 @@ func UpdateOption(c *gin.Context) {
 			common.ApiErrorT(c, "The Classic frontend has been removed. The theme can only be set to default")
 			return
 		}
-	case "GroupRatio":
-		err = ratio_setting.CheckGroupRatio(option.Value.(string))
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
 	case "gemini.safety_settings":
 		err = model_setting.ValidateGeminiSafetySettings(option.Value.(string))
 		if err != nil {
@@ -356,12 +357,6 @@ func UpdateOption(c *gin.Context) {
 		}
 	case "claude.default_max_tokens":
 		err = model_setting.ValidateClaudeDefaultMaxTokens(option.Value.(string))
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-	case operation_setting.ToolPriceOptionKey:
-		err = operation_setting.ValidateToolPricesJSON(option.Value.(string))
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -455,27 +450,18 @@ func UpdateOption(c *gin.Context) {
 				return
 			}
 		}
-	case "console_setting.api_info":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "ApiInfo")
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-	case "console_setting.announcements":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "Announcements")
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-	case "console_setting.faq":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "FAQ")
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-	case "console_setting.uptime_kuma_groups":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "UptimeKumaGroups")
-		if err != nil {
+	}
+	if isPaymentComplianceOptionKey(option.Key) {
+		common.ApiErrorT(c, "Compliance confirmation fields cannot be changed through the general settings API")
+		return
+	}
+	// The request plugin API validates each instance config.
+	if option.Key == request_plugin_setting.InstancesOption {
+		common.ApiErrorT(c, "Request plugin instances cannot be changed through the general settings API")
+		return
+	}
+	if option.Key == "TaskPublicAddress" && option.Value.(string) != "" {
+		if err := service.ValidateTaskArtifactBaseURL(option.Value.(string)); err != nil {
 			common.ApiError(c, err)
 			return
 		}
@@ -500,7 +486,7 @@ func UpdateOption(c *gin.Context) {
 		}
 		return
 	}
-	// 出于安全考虑只记录被修改的配置项名称，不记录配置值（可能含密钥等敏感信息）。
+	// 出于安全原因只记录被修改的配置项名称，不记录配置值（可能包含密钥等敏感信息）。
 	recordManageAudit(c, "option.update", map[string]any{
 		"key": option.Key,
 	})

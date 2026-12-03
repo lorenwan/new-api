@@ -184,7 +184,9 @@ func TestTenantOptionsAreIsolated(t *testing.T) {
 	oldDB := DB
 	DB = db
 	t.Cleanup(func() { DB = oldDB })
-	require.NoError(t, db.AutoMigrate(&TenantOption{}))
+	require.NoError(t, db.AutoMigrate(&Tenant{}, &Option{}, &TenantOption{}))
+	require.NoError(t, db.Create(&Tenant{Slug: "a", Name: "A", Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, db.Create(&Tenant{Slug: "b", Name: "B", Status: common.UserStatusEnabled}).Error)
 
 	values, err := TenantOptions(1)
 	require.NoError(t, err)
@@ -219,4 +221,107 @@ func TestDefaultTenantOptionBackfillPreservesChanges(t *testing.T) {
 	require.NoError(t, backfillDefaultTenantOptions(db))
 	require.NoError(t, db.First(&option, "tenant_id = ? AND key = ?", tenant.ID, "Notice").Error)
 	assert.Equal(t, "changed", option.Value)
+}
+
+func TestTenantOptionClassificationMatchesSettingsDomains(t *testing.T) {
+	for _, key := range []string{
+		"ModelPrice", "ModelRatio", "CompletionRatio", "GroupRatio",
+		"PayAddress", "EpayKey", "TopupGroupRatio", "QuotaForNewUser",
+		"Notice", "console_setting.announcements", "Chats",
+		"HeaderNavModules", "SidebarModulesAdmin",
+		"billing_setting.billing_expr", "tool_price_setting.prices",
+	} {
+		assert.True(t, IsTenantOptionKey(key), key)
+	}
+	for _, key := range []string{
+		"SystemName", "Logo", "ServerAddress", "PasswordLoginEnabled",
+		"GitHubClientId", "SMTPServer", "QuotaPerUnit", "RetryTimes",
+		"payment_setting.compliance_confirmed", "log_setting.max_range_days",
+		"performance_setting.batch_size",
+	} {
+		assert.False(t, IsTenantOptionKey(key), key)
+	}
+}
+
+func TestNewTenantUsesProgramDefaultsAndExplicitZeroStays(t *testing.T) {
+	db := useFrontendOptionMigrationDB(t)
+	require.NoError(t, db.AutoMigrate(&Tenant{}, &TenantOption{}))
+	defaultTenant := Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&defaultTenant).Error)
+	fresh := Tenant{Slug: "acme", Name: "Acme", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&fresh).Error)
+	require.NoError(t, db.Create(&Option{Key: "Notice", Value: "legacy"}).Error)
+	require.NoError(t, db.Create(&Option{Key: "GroupRatio", Value: `{"default":2}`}).Error)
+	require.NoError(t, backfillDefaultTenantOptions(db))
+
+	previousMap := common.OptionMap
+	t.Cleanup(func() { common.OptionMap = previousMap })
+	common.OptionMap = map[string]string{
+		"Notice":     "",
+		"MinTopUp":   "1",
+		"GroupRatio": `{"default":1}`,
+	}
+	CaptureTenantOptionDefaults()
+
+	values, err := TenantOptions(fresh.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "", values["Notice"])
+	assert.Equal(t, "1", values["MinTopUp"])
+	assert.JSONEq(t, `{"default":1}`, values["GroupRatio"])
+	values, err = TenantOptions(defaultTenant.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "legacy", values["Notice"])
+	assert.JSONEq(t, `{"default":2}`, values["GroupRatio"])
+
+	require.NoError(t, UpdateTenantOption(fresh.ID, "GroupRatio", `{"default":0}`))
+	require.NoError(t, UpdateTenantOption(fresh.ID, "MinTopUp", "0"))
+	values, err = TenantOptions(fresh.ID)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"default":0}`, values["GroupRatio"])
+	assert.Equal(t, "0", values["MinTopUp"])
+	values, err = TenantOptions(defaultTenant.ID)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"default":2}`, values["GroupRatio"])
+}
+
+func TestDefaultTenantBackfillCopiesEveryLegacyBusinessSetting(t *testing.T) {
+	db := useFrontendOptionMigrationDB(t)
+	require.NoError(t, db.AutoMigrate(&Tenant{}, &TenantOption{}))
+	tenant := Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&tenant).Error)
+	require.NoError(t, db.Create(&Option{Key: "ModelRatio", Value: `{"gpt-4o":1}`}).Error)
+	require.NoError(t, db.Create(&Option{Key: "EpayId", Value: "merchant"}).Error)
+	require.NoError(t, db.Create(&Option{Key: "HeaderNavModules", Value: `{"home":true}`}).Error)
+	require.NoError(t, db.Create(&Option{Key: "SystemName", Value: "Platform Name"}).Error)
+
+	require.NoError(t, backfillDefaultTenantOptions(db))
+	var rows []TenantOption
+	require.NoError(t, db.Where("tenant_id = ?", tenant.ID).Find(&rows).Error)
+	got := map[string]string{}
+	for _, row := range rows {
+		got[row.Key] = row.Value
+	}
+	assert.JSONEq(t, `{"gpt-4o":1}`, got["ModelRatio"])
+	assert.Equal(t, "merchant", got["EpayId"])
+	assert.JSONEq(t, `{"home":true}`, got["HeaderNavModules"])
+	assert.NotContains(t, got, "SystemName")
+	assert.NotContains(t, got, "Notice")
+}
+
+func TestDefaultTenantOptionWriteKeepsLegacyRuntimeInStep(t *testing.T) {
+	db := useFrontendOptionMigrationDB(t)
+	require.NoError(t, db.AutoMigrate(&Tenant{}, &Option{}, &TenantOption{}, &SystemTask{}))
+	tenant := Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&tenant).Error)
+	other := Tenant{Slug: "acme", Name: "Acme", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&other).Error)
+	previousMap := common.OptionMap
+	t.Cleanup(func() { common.OptionMap = previousMap })
+	common.OptionMap = map[string]string{}
+
+	require.NoError(t, UpdateTenantOption(tenant.ID, "Notice", "default value"))
+	assert.Equal(t, "default value", common.OptionMap["Notice"])
+	require.NoError(t, UpdateTenantOption(other.ID, "Notice", "acme value"))
+	assert.Equal(t, "default value", common.OptionMap["Notice"])
+	assert.Equal(t, "default value", requireOptionValue(t, db, "Notice"))
 }

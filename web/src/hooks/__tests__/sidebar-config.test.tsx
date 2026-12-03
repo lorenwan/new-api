@@ -320,3 +320,54 @@ describe('model pricing badge', () => {
     expect(badgedEntries()).toHaveLength(0)
   })
 })
+
+describe('tenant settings navigation', () => {
+  it('shows only migrated tenant settings to a tenant root', async () => {
+    const get = vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: [] },
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['status'], { SidebarModulesAdmin: '' })
+    useAuthStore.getState().auth.setUser({
+      id: 1,
+      username: 'root',
+      role: ROLE.SUPER_ADMIN,
+      platform_root: false,
+    })
+    function Entries() {
+      const { navGroups } = useSidebarView()
+      return (
+        <div>
+          {navGroups
+            .flatMap((group) => group.items)
+            .flatMap((item) => item.items ?? [])
+            .map((item) => (
+              <span key={item.url}>{item.url}</span>
+            ))}
+        </div>
+      )
+    }
+    const router = createRouter({
+      routeTree: createRootRoute({ component: Entries }),
+      history: createMemoryHistory({
+        initialEntries: ['/system-settings/site/notice'],
+      }),
+    })
+    await router.load()
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    )
+    expect(screen.getByText('/system-settings/site/notice')).toBeInTheDocument()
+    expect(
+      screen.queryByText('/system-settings/site/system-info')
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText('/system-settings/billing/model-pricing')
+    ).not.toBeInTheDocument()
+    expect(get).not.toHaveBeenCalledWith('/api/option/model_pricing/issues')
+  })
+})
