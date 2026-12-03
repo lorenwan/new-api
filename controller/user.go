@@ -493,20 +493,39 @@ func GetSelf(c *gin.Context) {
 		responseData["group"] = scope.Group
 		userRole = scope.Role
 		if scope.Tenant.Slug != "default" {
-			var account model.TenantUserAccount
-			err := model.DB.Where("tenant_id = ? AND user_id = ?", scope.Tenant.ID, id).First(&account).Error
+			account, err := model.GetTenantUserAccount(scope.Tenant.ID, id)
 			if err != nil && !(errors.Is(err, gorm.ErrRecordNotFound) && user.Role == common.RoleRootUser) {
 				common.ApiError(c, err)
 				return
 			}
-			responseData["quota"] = account.Quota
-			responseData["used_quota"] = account.UsedQuota
-			responseData["request_count"] = account.RequestCount
-			responseData["aff_count"] = account.AffCount
-			responseData["aff_quota"] = account.AffQuota
-			responseData["aff_history_quota"] = account.AffHistoryQuota
-			responseData["inviter_id"] = account.InviterID
+			if account != nil {
+				responseData["quota"] = account.Quota
+				responseData["used_quota"] = account.UsedQuota
+				responseData["request_count"] = account.RequestCount
+				responseData["aff_count"] = account.AffCount
+				responseData["aff_quota"] = account.AffQuota
+				responseData["aff_history_quota"] = account.AffHistoryQuota
+				responseData["inviter_id"] = account.InviterID
+			} else {
+				responseData["quota"] = 0
+				responseData["used_quota"] = 0
+				responseData["request_count"] = 0
+				responseData["aff_count"] = 0
+				responseData["aff_quota"] = 0
+				responseData["aff_history_quota"] = 0
+				responseData["inviter_id"] = 0
+			}
 			responseData["stripe_customer"] = ""
+		}
+		pref, err := model.GetTenantUserBillingPreference(scope.Tenant.ID, id)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		userSetting := user.GetSetting()
+		userSetting.BillingPreference = pref
+		if settingBytes, err := common.Marshal(userSetting); err == nil {
+			responseData["setting"] = string(settingBytes)
 		}
 	}
 	// The authenticated role is loaded from GetUserCache. It should equal the

@@ -30,16 +30,16 @@ type TenantMembership struct {
 }
 
 type TenantUserAccount struct {
-	TenantID          int `gorm:"primaryKey"`
-	UserID            int `gorm:"primaryKey"`
-	Quota             int
-	UsedQuota         int
-	RequestCount      int
-	BillingPreference string
-	AffCount          int
-	AffQuota          int
-	AffHistoryQuota   int
-	InviterID         int
+	TenantID          int    `gorm:"primaryKey"`
+	UserID            int    `gorm:"primaryKey"`
+	Quota             int    `gorm:"type:bigint;default:0"`
+	UsedQuota         int    `gorm:"type:bigint;default:0"`
+	RequestCount      int    `gorm:"default:0"`
+	BillingPreference string `gorm:"type:varchar(32);default:''"`
+	AffCount          int    `gorm:"default:0"`
+	AffQuota          int    `gorm:"type:bigint;default:0"`
+	AffHistoryQuota   int    `gorm:"type:bigint;default:0"`
+	InviterID         int    `gorm:"default:0"`
 }
 
 func createDefaultTenantAccount(tx *gorm.DB, user *User) error {
@@ -51,7 +51,22 @@ func createDefaultTenantAccount(tx *gorm.DB, user *User) error {
 	if err := tx.Create(&membership).Error; err != nil {
 		return err
 	}
-	account := TenantUserAccount{TenantID: tenant.ID, UserID: user.Id, Quota: user.Quota, UsedQuota: user.UsedQuota, RequestCount: user.RequestCount, AffCount: user.AffCount, AffQuota: user.AffQuota, AffHistoryQuota: user.AffHistoryQuota, InviterID: user.InviterId}
+	pref := ""
+	if user.Setting != "" {
+		pref = common.NormalizeBillingPreference(user.GetSetting().BillingPreference)
+	}
+	account := TenantUserAccount{
+		TenantID:          tenant.ID,
+		UserID:            user.Id,
+		Quota:             user.Quota,
+		UsedQuota:         user.UsedQuota,
+		RequestCount:      user.RequestCount,
+		BillingPreference: pref,
+		AffCount:          user.AffCount,
+		AffQuota:          user.AffQuota,
+		AffHistoryQuota:   user.AffHistoryQuota,
+		InviterID:         user.InviterId,
+	}
 	return tx.Create(&account).Error
 }
 

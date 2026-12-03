@@ -244,12 +244,6 @@ func manageTenantUser(c *gin.Context, scope middleware.TenantScope, input Manage
 		return
 	}
 	if input.Action == "add_quota" {
-		// The legacy wallet stays authoritative for the default tenant until
-		// tenant billing is migrated; other tenants get theirs in ticket 06.
-		if scope.Tenant.Slug != "default" {
-			common.ApiErrorT(c, "Invalid parameters")
-			return
-		}
 		manageUserQuota(c, input)
 		return
 	}

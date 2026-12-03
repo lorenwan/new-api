@@ -14,7 +14,7 @@ import (
 func RejectUnmigratedTenantRoutes() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		tenant, hasTenant := c.GetQuery("tenant")
-		if hasTenant && (isGlobalUserSecurityRoute(c) || c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && c.FullPath() != "/api/notice" && c.FullPath() != "/api/status" && tenant != "default")) {
+		if hasTenant && (isGlobalUserSecurityRoute(c) || c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && !isTenantWalletRoute(c) && c.FullPath() != "/api/notice" && c.FullPath() != "/api/status" && tenant != "default")) {
 			abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
 			return
 		}
@@ -79,6 +79,17 @@ func isTenantSelfRoute(c *gin.Context) bool {
 // Only the general options endpoint has tenant-aware handlers.
 func isTenantSettingsRoute(c *gin.Context) bool {
 	return c.FullPath() == "/api/option/" && (c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPut)
+}
+
+func isTenantWalletRoute(c *gin.Context) bool {
+	switch c.FullPath() {
+	case "/api/subscription/self":
+		return c.Request.Method == http.MethodGet
+	case "/api/subscription/self/preference":
+		return c.Request.Method == http.MethodPut
+	default:
+		return false
+	}
 }
 
 // Only handlers that enforce object and field ownership may use tenant roles.

@@ -54,6 +54,7 @@ import {
 
 import type { User } from '../../types'
 import { useUsersColumns } from '../users-columns'
+import { UsersMutateDrawer } from '../users-mutate-drawer'
 import { UsersProvider } from '../users-provider'
 import { UsersTable } from '../users-table'
 
@@ -441,4 +442,87 @@ it('labels raw quota mode as tokens without introducing a currency symbol', () =
   expect(
     within(screen.getAllByRole('cell')[0]).getByText('200')
   ).toBeInTheDocument()
+})
+
+it('lets tenant admins adjust a user quota in tenant mode and sends the tenant scope', async () => {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  clients.push(client)
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/group/') {
+      return { data: { success: true, data: ['default'] } }
+    }
+    if (url === '/api/authz/catalog') {
+      return { data: { success: true, data: { resources: [] } } }
+    }
+    if (url === '/api/user/7') {
+      return {
+        data: {
+          success: true,
+          data: {
+            id: 7,
+            username: 'acme-member',
+            display_name: 'Acme Member',
+            role: 1,
+            status: 1,
+            quota: 500000,
+            used_quota: 0,
+            request_count: 0,
+            group: 'default',
+          },
+        },
+      }
+    }
+    return { data: { success: true, data: [] } }
+  })
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+
+  render(
+    <I18nextProvider i18n={i18n}>
+      <QueryClientProvider client={client}>
+        <UsersProvider scope={{ tenant: 'acme' }}>
+          <UsersMutateDrawer
+            open
+            onOpenChange={() => {}}
+            currentRow={
+              {
+                id: 7,
+                username: 'acme-member',
+                display_name: 'Acme Member',
+                role: 1,
+                status: 1,
+                quota: 500000,
+                used_quota: 0,
+                request_count: 0,
+                group: 'default',
+              } as User
+            }
+          />
+        </UsersProvider>
+      </QueryClientProvider>
+    </I18nextProvider>
+  )
+
+  const adjustButton = await screen.findByRole('button', {
+    name: 'Adjust Quota',
+  })
+  await userEvent.click(adjustButton)
+  const dialog = await screen.findByRole('dialog', { name: 'Adjust Quota' })
+  await userEvent.type(within(dialog).getByRole('spinbutton'), '2')
+  await userEvent.click(within(dialog).getByRole('button', { name: 'Confirm' }))
+
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/api/user/manage',
+      expect.objectContaining({
+        id: 7,
+        action: 'add_quota',
+        mode: 'add',
+      }),
+      { params: { tenant: 'acme' } }
+    )
+  )
 })

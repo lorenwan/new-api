@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -51,19 +52,46 @@ func GetSubscriptionPlans(c *gin.Context) {
 
 func GetSubscriptionSelf(c *gin.Context) {
 	userId := c.GetInt("id")
-	settingMap, _ := model.GetUserSetting(userId, false)
-	pref := common.NormalizeBillingPreference(settingMap.BillingPreference)
+	var (
+		pref                string
+		allSubscriptions    []model.SubscriptionSummary
+		activeSubscriptions []model.SubscriptionSummary
+	)
+	if value, ok := c.Get("tenant_scope"); ok {
+		scope := value.(middleware.TenantScope)
+		resolvedPref, err := model.GetTenantUserBillingPreference(scope.Tenant.ID, userId)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		pref = resolvedPref
+		if scope.Tenant.Slug == "default" {
+			allSubscriptions, err = model.GetAllUserSubscriptions(userId)
+			if err != nil {
+				allSubscriptions = []model.SubscriptionSummary{}
+			}
+			activeSubscriptions, err = model.GetAllActiveUserSubscriptions(userId)
+			if err != nil {
+				activeSubscriptions = []model.SubscriptionSummary{}
+			}
+		} else {
+			allSubscriptions = []model.SubscriptionSummary{}
+			activeSubscriptions = []model.SubscriptionSummary{}
+		}
+	} else {
+		settingMap, _ := model.GetUserSetting(userId, false)
+		pref = common.NormalizeBillingPreference(settingMap.BillingPreference)
 
-	// Get all subscriptions (including expired)
-	allSubscriptions, err := model.GetAllUserSubscriptions(userId)
-	if err != nil {
-		allSubscriptions = []model.SubscriptionSummary{}
-	}
+		var err error
+		allSubscriptions, err = model.GetAllUserSubscriptions(userId)
+		if err != nil {
+			allSubscriptions = []model.SubscriptionSummary{}
+		}
 
-	// Get active subscriptions for backward compatibility
-	activeSubscriptions, err := model.GetAllActiveUserSubscriptions(userId)
-	if err != nil {
-		activeSubscriptions = []model.SubscriptionSummary{}
+		activeSubscriptions, err = model.GetAllActiveUserSubscriptions(userId)
+		if err != nil {
+			activeSubscriptions = []model.SubscriptionSummary{}
+		}
 	}
 
 	common.ApiSuccess(c, gin.H{
@@ -81,6 +109,16 @@ func UpdateSubscriptionPreference(c *gin.Context) {
 		return
 	}
 	pref := common.NormalizeBillingPreference(req.BillingPreference)
+
+	if value, ok := c.Get("tenant_scope"); ok {
+		scope := value.(middleware.TenantScope)
+		if err := model.UpdateTenantUserBillingPreference(scope.Tenant.ID, userId, pref); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		common.ApiSuccess(c, gin.H{"billing_preference": pref})
+		return
+	}
 
 	user, err := model.GetUserById(userId, true)
 	if err != nil {

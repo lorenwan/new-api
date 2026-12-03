@@ -1110,3 +1110,230 @@ func TestRejoinTenantAppliesNewlyAssignedRoleGroupAndKeepsAccount(t *testing.T) 
 	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[1].ID, user.Id).First(&untouched).Error)
 	assert.Equal(t, common.UserStatusEnabled, untouched.Status)
 }
+
+func TestTenantWalletIsolationAndQuotaAdjustment(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}, &model.Token{}))
+	tenants := []model.Tenant{
+		{Slug: "default", Name: "Default", Status: common.UserStatusEnabled},
+		{Slug: "acme", Name: "Acme", Status: common.UserStatusEnabled},
+		{Slug: "beta", Name: "Beta", Status: common.UserStatusEnabled},
+	}
+	require.NoError(t, db.Create(&tenants).Error)
+
+	operator := model.User{Username: "wallet-admin", Password: "password", AffCode: "wallet-admin", Role: common.RoleCommonUser, Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&operator).Error)
+	require.NoError(t, db.Create(&model.TenantMembership{TenantID: tenants[1].ID, UserID: operator.Id, Role: common.RoleAdminUser, Group: "default", Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, db.Create(&model.TenantMembership{TenantID: tenants[2].ID, UserID: operator.Id, Role: common.RoleCommonUser, Group: "default", Status: common.UserStatusEnabled}).Error)
+
+	target := model.User{Username: "multi-wallet-user", Password: "password", AffCode: "multi-wallet", Role: common.RoleCommonUser, Quota: 300, UsedQuota: 10, RequestCount: 1, Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&target).Error)
+	for _, tenant := range tenants {
+		require.NoError(t, db.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: target.Id, Role: common.RoleCommonUser, Group: "default", Status: common.UserStatusEnabled}).Error)
+	}
+	require.NoError(t, db.Create(&model.TenantUserAccount{TenantID: tenants[0].ID, UserID: target.Id, Quota: 300, UsedQuota: 10, RequestCount: 1}).Error)
+	require.NoError(t, db.Create(&model.TenantUserAccount{TenantID: tenants[1].ID, UserID: target.Id, Quota: 100, UsedQuota: 20, RequestCount: 2, BillingPreference: "wallet_only"}).Error)
+	require.NoError(t, db.Create(&model.TenantUserAccount{TenantID: tenants[2].ID, UserID: target.Id, Quota: 500, UsedQuota: 30, RequestCount: 3}).Error)
+
+	adjust := func(tenant model.Tenant, role int, body string) map[string]any {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/user/manage", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set("id", operator.Id)
+		c.Set("username", operator.Username)
+		c.Set("platform_role", operator.Role)
+		c.Set("role", role)
+		c.Set(common.RequestIdKey, "wallet-req")
+		c.Set("tenant_scope", middleware.TenantScope{Tenant: tenant, Role: role})
+		ManageUser(c)
+		var response map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		return response
+	}
+
+	// Adjust acme wallet via add, subtract, override; beta and global users.quota remain untouched.
+	require.Equal(t, true, adjust(tenants[1], common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"action":"add_quota","mode":"add","value":250}`, target.Id))["success"])
+	require.Equal(t, true, adjust(tenants[1], common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"action":"add_quota","mode":"subtract","value":50}`, target.Id))["success"])
+	require.Equal(t, true, adjust(tenants[1], common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"action":"add_quota","mode":"override","value":420}`, target.Id))["success"])
+	// Verify 64-bit quota column support (> 32-bit int32 max) and reset back to 420.
+	const largeQuota = int(1 << 40)
+	require.Equal(t, true, adjust(tenants[1], common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"action":"add_quota","mode":"override","value":%d}`, target.Id, largeQuota))["success"])
+	var largeAcc model.TenantUserAccount
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[1].ID, target.Id).First(&largeAcc).Error)
+	assert.Equal(t, largeQuota, largeAcc.Quota)
+	require.Equal(t, true, adjust(tenants[1], common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"action":"add_quota","mode":"override","value":420}`, target.Id))["success"])
+
+	// Boundary checks: zero add and exceeding MaxWalletQuota are rejected.
+	zeroRes := adjust(tenants[1], common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"action":"add_quota","mode":"add","value":0}`, target.Id))
+	assert.Equal(t, false, zeroRes["success"])
+	overflowRes := adjust(tenants[1], common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"action":"add_quota","mode":"add","value":%d}`, target.Id, common.MaxWalletQuota))
+	assert.Equal(t, false, overflowRes["success"])
+
+	var acmeAcc, betaAcc, defAcc model.TenantUserAccount
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[1].ID, target.Id).First(&acmeAcc).Error)
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[2].ID, target.Id).First(&betaAcc).Error)
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[0].ID, target.Id).First(&defAcc).Error)
+	assert.Equal(t, 420, acmeAcc.Quota)
+	assert.Equal(t, 500, betaAcc.Quota)
+	var reloadedTarget model.User
+	require.NoError(t, db.First(&reloadedTarget, target.Id).Error)
+	assert.Equal(t, 300, reloadedTarget.Quota)
+
+	// Default tenant adjustment keeps legacy users.quota and tenant_user_accounts.quota aligned.
+	require.Equal(t, true, adjust(tenants[0], common.RoleRootUser, fmt.Sprintf(`{"id":%d,"action":"add_quota","mode":"add","value":40}`, target.Id))["success"])
+	require.NoError(t, db.First(&reloadedTarget, target.Id).Error)
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[0].ID, target.Id).First(&defAcc).Error)
+	assert.Equal(t, 340, reloadedTarget.Quota)
+	assert.Equal(t, 340, defAcc.Quota)
+
+	// Remove and rejoin acme preserves acme balance, usage and billing preference while beta stays independent.
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return model.RemoveTenantMemberWithTx(tx, tenants[1].ID, target.Id)
+	}))
+	recorder := httptest.NewRecorder()
+	assignCtx, _ := gin.CreateTestContext(recorder)
+	assignCtx.Request = httptest.NewRequest(http.MethodPut, fmt.Sprintf("/api/tenants/%d/users/%d", tenants[1].ID, target.Id), strings.NewReader(fmt.Sprintf(`{"role":%d,"group":"vip","status":%d}`, common.RoleCommonUser, common.UserStatusEnabled)))
+	assignCtx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(tenants[1].ID)}, {Key: "user_id", Value: strconv.Itoa(target.Id)}}
+	AssignTenantUser(assignCtx)
+	var assignRes map[string]any
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &assignRes))
+	require.Equal(t, true, assignRes["success"])
+
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[1].ID, target.Id).First(&acmeAcc).Error)
+	assert.Equal(t, 420, acmeAcc.Quota)
+	assert.Equal(t, 20, acmeAcc.UsedQuota)
+	assert.Equal(t, "wallet_only", acmeAcc.BillingPreference)
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[2].ID, target.Id).First(&betaAcc).Error)
+	assert.Equal(t, 500, betaAcc.Quota)
+}
+
+func TestTenantWalletConcurrentQuotaAdjustments(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}))
+	tenant := model.Tenant{Slug: "concurrent-a", Name: "Concurrent A", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&tenant).Error)
+	user := model.User{Username: "conc-wallet", Password: "password", AffCode: "conc-wallet", Role: common.RoleCommonUser, Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&user).Error)
+	require.NoError(t, db.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: user.Id, Role: common.RoleCommonUser, Group: "default", Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, db.Create(&model.TenantUserAccount{TenantID: tenant.ID, UserID: user.Id, Quota: 1000}).Error)
+
+	const workers = 10
+	type concResult struct {
+		adjustment *model.UserQuotaAdjustment
+		delta      int
+		err        error
+	}
+	results := make(chan concResult, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			mode, val, delta := "add", 100, 100
+			if idx%2 == 1 {
+				mode, val, delta = "subtract", 40, -40
+			}
+			adj, err := model.AdjustTenantUserQuota(tenant.ID, user.Id, common.RoleAdminUser, mode, val)
+			results <- concResult{adjustment: adj, delta: delta, err: err}
+		}(i)
+	}
+	wg.Wait()
+	close(results)
+
+	expectedFinal := 1000
+	committedCount := 0
+	for res := range results {
+		if res.err != nil {
+			require.True(t, common.UsingMainDatabase(common.DatabaseTypeSQLite), "row-locking databases must serialize all adjustments: %v", res.err)
+			assert.Contains(t, strings.ToLower(res.err.Error()), "locked")
+			assert.Nil(t, res.adjustment)
+			continue
+		}
+		require.NotNil(t, res.adjustment)
+		assert.Equal(t, res.delta, res.adjustment.After-res.adjustment.Before)
+		expectedFinal += res.delta
+		committedCount++
+	}
+	require.Positive(t, committedCount)
+	if !common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		assert.Equal(t, workers, committedCount)
+		assert.Equal(t, 1300, expectedFinal)
+	}
+	var account model.TenantUserAccount
+	require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenant.ID, user.Id).First(&account).Error)
+	assert.Equal(t, expectedFinal, account.Quota)
+}
+
+func TestTenantBillingPreferenceIsolation(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}, &model.SubscriptionPlan{}, &model.UserSubscription{}))
+	tenants := []model.Tenant{
+		{Slug: "default", Name: "Default", Status: common.UserStatusEnabled},
+		{Slug: "acme", Name: "Acme", Status: common.UserStatusEnabled},
+		{Slug: "beta", Name: "Beta", Status: common.UserStatusEnabled},
+	}
+	require.NoError(t, db.Create(&tenants).Error)
+	user := model.User{Username: "pref-user", Password: "password", AffCode: "pref-user", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1}
+	require.NoError(t, db.Create(&user).Error)
+	for _, tenant := range tenants {
+		require.NoError(t, db.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: user.Id, Role: common.RoleCommonUser, Group: "default", Status: common.UserStatusEnabled}).Error)
+		require.NoError(t, db.Create(&model.TenantUserAccount{TenantID: tenant.ID, UserID: user.Id, Quota: tenant.ID * 100}).Error)
+	}
+	plan := model.SubscriptionPlan{Title: "Default Plan", UpgradeGroup: "default", Enabled: true}
+	require.NoError(t, db.Create(&plan).Error)
+	require.NoError(t, db.Create(&model.UserSubscription{UserId: user.Id, PlanId: plan.Id, Status: "active", StartTime: common.GetTimestamp() - 60, EndTime: common.GetTimestamp() + 3600}).Error)
+
+	_, credential := createAccessTokenTestSession(t, user.Id, "pref-session")
+	r := gin.New()
+	r.Use(middleware.RejectUnmigratedTenantRoutes())
+	userGroup := r.Group("/api/user")
+	userGroup.Use(middleware.UserAuth())
+	userGroup.GET("/self", GetSelf)
+	subGroup := r.Group("/api/subscription")
+	subGroup.Use(middleware.UserAuth())
+	subGroup.GET("/self", GetSubscriptionSelf)
+	subGroup.PUT("/self/preference", UpdateSubscriptionPreference)
+
+	doReq := func(method, path, body string) map[string]any {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+credential)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var payload map[string]any
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &payload))
+		return payload
+	}
+
+	putRes := doReq(http.MethodPut, "/api/subscription/self/preference?tenant=acme", `{"billing_preference":"wallet_only"}`)
+	require.Equal(t, true, putRes["success"])
+	assert.Equal(t, "wallet_only", putRes["data"].(map[string]any)["billing_preference"])
+
+	acmeSub := doReq(http.MethodGet, "/api/subscription/self?tenant=acme", "")
+	require.Equal(t, true, acmeSub["success"])
+	assert.Equal(t, "wallet_only", acmeSub["data"].(map[string]any)["billing_preference"])
+	assert.Empty(t, acmeSub["data"].(map[string]any)["subscriptions"])
+
+	betaSub := doReq(http.MethodGet, "/api/subscription/self?tenant=beta", "")
+	assert.Equal(t, "subscription_first", betaSub["data"].(map[string]any)["billing_preference"])
+
+	defSub := doReq(http.MethodGet, "/api/subscription/self", "")
+	assert.Equal(t, "subscription_first", defSub["data"].(map[string]any)["billing_preference"])
+	assert.Len(t, defSub["data"].(map[string]any)["subscriptions"], 1)
+
+	acmeSelf := doReq(http.MethodGet, "/api/user/self?tenant=acme", "")
+	acmeData := acmeSelf["data"].(map[string]any)
+	assert.EqualValues(t, 200, acmeData["quota"])
+	var acmeSetting dto.UserSetting
+	require.NoError(t, common.UnmarshalJsonStr(acmeData["setting"].(string), &acmeSetting))
+	assert.Equal(t, "wallet_only", acmeSetting.BillingPreference)
+
+	betaSelf := doReq(http.MethodGet, "/api/user/self?tenant=beta", "")
+	var betaSetting dto.UserSetting
+	require.NoError(t, common.UnmarshalJsonStr(betaSelf["data"].(map[string]any)["setting"].(string), &betaSetting))
+	assert.Equal(t, "subscription_first", betaSetting.BillingPreference)
+}
