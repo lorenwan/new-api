@@ -18,6 +18,15 @@ func manageUserQuota(c *gin.Context, req ManageRequest) {
 		"mode":            req.Mode,
 		"requested_quota": req.Value,
 	}
+	// A tenant scope adjusts the target's wallet inside one tenant; the audit
+	// names it so the record shows which tenant's balance was touched.
+	var tenantScope *middleware.TenantScope
+	if raw, ok := c.Get("tenant_scope"); ok {
+		scope := raw.(middleware.TenantScope)
+		tenantScope = &scope
+		params["target_tenant_id"] = scope.Tenant.ID
+		params["target_tenant_slug"] = scope.Tenant.Slug
+	}
 	switch req.Mode {
 	case "add":
 		action = "user.quota_add"
@@ -48,9 +57,8 @@ func manageUserQuota(c *gin.Context, req ManageRequest) {
 	// in that tenant; the unscoped platform path keeps the global role gates.
 	var adjustment *model.UserQuotaAdjustment
 	var err error
-	if raw, ok := c.Get("tenant_scope"); ok {
-		scope := raw.(middleware.TenantScope)
-		adjustment, err = model.AdjustTenantUserQuota(scope.Tenant.ID, req.Id, c.GetInt("role"), req.Mode, req.Value)
+	if tenantScope != nil {
+		adjustment, err = model.AdjustTenantUserQuota(tenantScope.Tenant.ID, req.Id, c.GetInt("role"), req.Mode, req.Value)
 	} else {
 		adjustment, err = model.AdjustUserQuota(req.Id, c.GetInt("role"), req.Mode, req.Value)
 	}

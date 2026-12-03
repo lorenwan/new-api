@@ -997,12 +997,16 @@ func TestTenantQuotaAdjustmentValidatesTargetMembershipAndTenantRole(t *testing.
 			var otherAccount model.TenantUserAccount
 			require.NoError(t, db.Where("tenant_id = ? AND user_id = ?", tenants[1].ID, target.Id).First(&otherAccount).Error)
 			assert.Equal(t, 55, otherAccount.Quota)
+			// Every tenant-scoped adjustment audit names the target tenant, so a
+			// reviewer can tell which tenant's wallet the operator touched.
+			var audit model.AuditLog
+			require.NoError(t, model.LOG_DB.Where("action LIKE ?", "user.quota%").First(&audit).Error)
+			assert.Equal(t, tc.wantSuccess, audit.Success)
+			params, err := common.Marshal(audit.Other.Op.Params)
+			require.NoError(t, err)
+			assert.Contains(t, string(params), fmt.Sprintf(`"target_tenant_id":%d`, tenants[0].ID))
+			assert.Contains(t, string(params), `"target_tenant_slug":"default"`)
 			if !tc.wantSuccess {
-				var audit model.AuditLog
-				require.NoError(t, model.LOG_DB.Where("action LIKE ?", "user.quota%").First(&audit).Error)
-				assert.False(t, audit.Success)
-				params, err := common.Marshal(audit.Other.Op.Params)
-				require.NoError(t, err)
 				assert.Contains(t, string(params), `"failure_reason":"`+tc.wantFailureReason+`"`)
 				var logCount int64
 				require.NoError(t, model.LOG_DB.Model(&model.Log{}).Count(&logCount).Error)
