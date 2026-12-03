@@ -42,6 +42,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatBytes, formatNumber } from '@/lib/format'
 import { resolveLocalizedText } from '@/lib/localized-text'
 import { getServerErrorMessage } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { cn } from '@/lib/utils'
 
 import { dryRunRequestPlugins } from '../api'
@@ -610,8 +611,10 @@ export function RequestPluginTryPanel(props: RequestPluginTryPanelProps) {
   // Only the console's own drawing shows as the sample's image.
   const sampleImage =
     image && requestPluginSampleHasImage(sample.body) ? image : null
+  const tenant = getCurrentTenantKey()
   const mutation = useMutation({
-    mutationFn: dryRunRequestPlugins,
+    mutationFn: (request: Parameters<typeof dryRunRequestPlugins>[0]) =>
+      dryRunRequestPlugins(request, tenant),
     meta: { errorToast: false },
   })
   const instanceKey = props.instance ? JSON.stringify(props.instance) : ''

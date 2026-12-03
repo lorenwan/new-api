@@ -33,6 +33,7 @@ import {
   REQUEST_PLUGIN_INSTANCES_QUERY_KEY,
   REQUEST_PLUGIN_OPTIONS_QUERY_KEY,
 } from '@/features/task-plugins/lib/request-plugins'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 type ChannelRequestPluginsFieldProps = {
   id?: string
@@ -47,15 +48,16 @@ type ChannelRequestPluginsFieldProps = {
 export function ChannelRequestPluginsField(
   props: ChannelRequestPluginsFieldProps
 ) {
+  const tenant = getCurrentTenantKey()
   const { t, i18n } = useTranslation()
   const instancesQuery = useQuery({
-    queryKey: REQUEST_PLUGIN_INSTANCES_QUERY_KEY,
-    queryFn: listRequestPluginInstances,
+    queryKey: [...REQUEST_PLUGIN_INSTANCES_QUERY_KEY, tenant],
+    queryFn: () => listRequestPluginInstances(tenant),
     meta: { errorToast: false },
   })
   const pluginsQuery = useQuery({
-    queryKey: REQUEST_PLUGIN_OPTIONS_QUERY_KEY,
-    queryFn: listRequestPluginOptions,
+    queryKey: [...REQUEST_PLUGIN_OPTIONS_QUERY_KEY, tenant],
+    queryFn: () => listRequestPluginOptions(tenant),
     meta: { errorToast: false },
   })
   const instances = instancesQuery.data ?? []

@@ -59,12 +59,18 @@ import {
   getServerErrorMessage,
   requireServerSuccess,
 } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 /**
  * The request processing page: the instances in the order they run. Every
  * change saves the whole list at once.
  */
 export function RequestProcessing() {
+  const tenant = getCurrentTenantKey()
+  return <TenantRequestProcessing key={tenant} tenant={tenant} />
+}
+
+function TenantRequestProcessing({ tenant }: { tenant: string }) {
   const { t, i18n } = useTranslation()
   const queryClient = useQueryClient()
   const [editing, setEditing] = useState<RequestPluginInstance | 'new' | null>(
@@ -74,33 +80,38 @@ export function RequestProcessing() {
     useState<RequestPluginInstance | null>(null)
   const [dryRunOpen, setDryRunOpen] = useState(false)
   const instancesQuery = useQuery({
-    queryKey: REQUEST_PLUGIN_INSTANCES_QUERY_KEY,
-    queryFn: listRequestPluginInstances,
+    queryKey: [...REQUEST_PLUGIN_INSTANCES_QUERY_KEY, tenant],
+    queryFn: () => listRequestPluginInstances(tenant),
     meta: { errorToast: false },
   })
   const pluginsQuery = useQuery({
-    queryKey: REQUEST_PLUGIN_OPTIONS_QUERY_KEY,
-    queryFn: listRequestPluginOptions,
+    queryKey: [...REQUEST_PLUGIN_OPTIONS_QUERY_KEY, tenant],
+    queryFn: () => listRequestPluginOptions(tenant),
   })
   const groupsQuery = useQuery({
-    queryKey: ['groups'],
+    queryKey: ['groups', tenant],
     queryFn: async () => requireServerSuccess(await getGroups()),
   })
   const modelsQuery = useQuery({
-    queryKey: ['enabled-models'],
+    queryKey: ['enabled-models', tenant],
     queryFn: async () => requireServerSuccess(await getEnabledModels()),
   })
   const onSaved = (instances: RequestPluginInstance[]) =>
-    queryClient.setQueryData(REQUEST_PLUGIN_INSTANCES_QUERY_KEY, instances)
+    queryClient.setQueryData(
+      [...REQUEST_PLUGIN_INSTANCES_QUERY_KEY, tenant],
+      instances
+    )
   const listMutation = useMutation({
-    mutationFn: saveRequestPluginInstances,
+    mutationFn: (instances: RequestPluginInstance[]) =>
+      saveRequestPluginInstances(instances, tenant),
     onSuccess: (instances) => {
       onSaved(instances)
       setDeleteTarget(null)
     },
   })
   const editorMutation = useMutation({
-    mutationFn: saveRequestPluginInstances,
+    mutationFn: (instances: RequestPluginInstance[]) =>
+      saveRequestPluginInstances(instances, tenant),
     meta: { errorToast: false },
     onSuccess: (instances) => {
       onSaved(instances)

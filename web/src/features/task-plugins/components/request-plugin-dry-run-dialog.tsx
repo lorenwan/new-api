@@ -53,6 +53,7 @@ import { RequestPluginRecord } from '@/features/usage-logs/components/request-pl
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { getServerErrorMessage } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 import { dryRunRequestPlugins } from '../api'
 import { localizedPluginName } from '../lib/plugin-name'
@@ -109,8 +110,10 @@ function DryRunForm(props: RequestPluginDryRunDialogProps) {
   )
   const [inputError, setInputError] = useState('')
   const [sentBody, setSentBody] = useState('')
+  const tenant = getCurrentTenantKey()
   const mutation = useMutation({
-    mutationFn: dryRunRequestPlugins,
+    mutationFn: (request: Parameters<typeof dryRunRequestPlugins>[0]) =>
+      dryRunRequestPlugins(request, tenant),
     meta: { errorToast: false },
   })
   const result = mutation.data

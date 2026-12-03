@@ -148,6 +148,7 @@ type TaskPrivateData struct {
 // submission. The request id and path are in Execution; the model, group,
 // user, channel and token are on the task.
 type TaskRequestPlugins struct {
+	TenantID int `json:"tenant_id,omitempty"`
 	// Instances are the ids of the report instances that matched.
 	Instances   []string `json:"instances"`
 	Format      string   `json:"format"`

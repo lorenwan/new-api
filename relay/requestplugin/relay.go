@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -46,7 +47,10 @@ func planOf(c *gin.Context) *Plan {
 // the request, it starts capturing the response for Report; Reply starts it
 // for those a channel attempt brings.
 func Ingress(c *gin.Context, format types.RelayFormat) ([]relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
-	plan := NewPlan()
+	plan, err := requestPlan(c)
+	if err != nil {
+		return nil, nil, storeBodyError(err)
+	}
 	if plan == nil {
 		return nil, nil, nil
 	}
@@ -63,7 +67,10 @@ func Ingress(c *gin.Context, format types.RelayFormat) ([]relaycommon.RequestPlu
 // again. It returns the audit steps and the public record for
 // RelayInfo.SetRequestPluginIngress.
 func SubmitIngress(c *gin.Context, format types.RelayFormat, model string) (bool, []relaycommon.RequestPluginStep, []relaycommon.RequestPluginRecord, *types.NewAPIError) {
-	plan := NewPlan()
+	plan, err := requestPlan(c)
+	if err != nil {
+		return false, nil, nil, storeBodyError(err)
+	}
 	if plan == nil {
 		return false, nil, nil, nil
 	}
@@ -580,13 +587,15 @@ func contentText(content gjson.Result) (int, bool) {
 // DryRunInput is a dry run: Body is a request already in Format, run through
 // every stage with the saved instances and the bindings of a channel.
 type DryRunInput struct {
-	Format  string
-	Path    string
-	Model   string
-	Group   string
-	Channel *jsplugin.TransformChannel
-	Bound   []string
-	Body    []byte
+	// Instances overrides the default snapshot, including an explicitly empty list.
+	Instances *[]request_plugin_setting.Instance
+	Format    string
+	Path      string
+	Model     string
+	Group     string
+	Channel   *jsplugin.TransformChannel
+	Bound     []string
+	Body      []byte
 	// ModifierEffort is the reasoning effort the modifiers of Model set, ""
 	// if none.
 	ModifierEffort string
@@ -642,6 +651,9 @@ func DryRun(ctx context.Context, input DryRunInput) DryRunResult {
 		result.Reply, _ = common.Marshal(DryRunReply{Text: *input.Reply})
 	}
 	plan := NewPlan()
+	if input.Instances != nil {
+		plan = newPlanOf(*input.Instances)
+	}
 	if input.Instance != nil {
 		instance := *input.Instance
 		// An unsaved instance runs on every model and channel.
@@ -765,4 +777,12 @@ func replyAnswer(format types.RelayFormat, model, text string) []byte {
 		return nil
 	}
 	return encoded
+}
+
+func requestPlan(c *gin.Context) (*Plan, error) {
+	instances, err := model.GetTenantRequestPluginInstances(c.GetInt("tenant_id"))
+	if err != nil {
+		return nil, err
+	}
+	return newPlanOf(instances), nil
 }

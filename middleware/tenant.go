@@ -14,7 +14,7 @@ import (
 func RejectUnmigratedTenantRoutes() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		tenant, hasTenant := c.GetQuery("tenant")
-		if hasTenant && (isGlobalUserSecurityRoute(c) || c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && !isTenantWalletRoute(c) && !isTenantCatalogRoute(c) && !isTenantTokenRoute(c) && !isTenantRewardRoute(c) && !isTenantPaymentRoute(c) && c.FullPath() != "/api/notice" && c.FullPath() != "/api/status" && tenant != "default")) {
+		if hasTenant && (isGlobalUserSecurityRoute(c) || c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && !isTenantWalletRoute(c) && !isTenantCatalogRoute(c) && !isTenantRequestPluginRoute(c) && !isTenantTokenRoute(c) && !isTenantRewardRoute(c) && !isTenantPaymentRoute(c) && c.FullPath() != "/api/notice" && c.FullPath() != "/api/status" && tenant != "default")) {
 			abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
 			return
 		}
@@ -55,7 +55,7 @@ func isGlobalAccountRoute(c *gin.Context) bool {
 
 // Legacy tenant-owned routes bind to the default tenant until migrated.
 func requiresTenantScope(c *gin.Context) bool {
-	if isTenantUserManagementRoute(c) {
+	if isTenantUserManagementRoute(c) || isTenantRequestPluginRoute(c) {
 		return true
 	}
 	path := c.FullPath()
@@ -177,4 +177,9 @@ func isGlobalUserSecurityRoute(c *gin.Context) bool {
 	default:
 		return false
 	}
+}
+
+// Tenant request processing can use installed plugins without managing their installation.
+func isTenantRequestPluginRoute(c *gin.Context) bool {
+	return strings.HasPrefix(c.FullPath(), "/api/request_plugin/") || (c.FullPath() == "/api/task_plugin_options" && c.Request.Method == http.MethodGet)
 }
