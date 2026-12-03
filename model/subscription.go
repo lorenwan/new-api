@@ -226,11 +226,12 @@ func (p *SubscriptionPlan) NormalizeDefaults() {
 
 // Subscription order (payment -> webhook -> create UserSubscription)
 type SubscriptionOrder struct {
-	TenantID int     `json:"-" gorm:"not null;default:0;index"`
-	Id       int     `json:"id"`
-	UserId   int     `json:"user_id" gorm:"index"`
-	PlanId   int     `json:"plan_id" gorm:"index"`
-	Money    float64 `json:"money"`
+	TenantID          int     `json:"-" gorm:"not null;default:0;index"`
+	PaymentMerchantID int     `json:"payment_merchant_id" gorm:"not null;default:0;index"`
+	Id                int     `json:"id"`
+	UserId            int     `json:"user_id" gorm:"index"`
+	PlanId            int     `json:"plan_id" gorm:"index"`
+	Money             float64 `json:"money"`
 
 	TradeNo         string `json:"trade_no" gorm:"unique;type:varchar(255);index"`
 	PaymentMethod   string `json:"payment_method" gorm:"type:varchar(50)"`
@@ -254,7 +255,7 @@ func (o *SubscriptionOrder) Update() error {
 }
 
 func GetSubscriptionOrderByTradeNo(tradeNo string) *SubscriptionOrder {
-	if tradeNo == "" {
+	if tradeNo == "" || DB == nil {
 		return nil
 	}
 	var order SubscriptionOrder
@@ -643,6 +644,10 @@ func refreshSubscriptionUserGroupCache(userId int, operation string) {
 // expectedPaymentProvider guards against cross-gateway callback attacks (empty skips the check).
 // actualPaymentMethod updates the order's PaymentMethod to reflect the real payment type used (empty skips update).
 func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedPaymentProvider string, actualPaymentMethod string) error {
+	return CompleteSubscriptionOrderForScope(tradeNo, providerPayload, expectedPaymentProvider, actualPaymentMethod, 0, 0, true)
+}
+
+func CompleteSubscriptionOrderForScope(tradeNo string, providerPayload string, expectedPaymentProvider string, actualPaymentMethod string, expectedTenantID int, expectedMerchantID int, legacyCallback bool, expectedMoney ...string) error {
 	if tradeNo == "" {
 		return errors.New("tradeNo is empty")
 	}
@@ -650,10 +655,16 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
 		refCol = `"trade_no"`
 	}
+	var callbackMoney string
+	if len(expectedMoney) > 0 {
+		callbackMoney = strings.TrimSpace(expectedMoney[0])
+	}
+	var logTenantID int
 	var logUserId int
 	var logPlanTitle string
 	var logMoney float64
 	var logPaymentMethod string
+	var logPaymentProvider string
 	var upgradeGroup string
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var order SubscriptionOrder
@@ -663,14 +674,29 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		if expectedPaymentProvider != "" && order.PaymentProvider != expectedPaymentProvider {
 			return ErrPaymentMethodMismatch
 		}
+		if !orderMatchesCallbackTenant(tx, order.TenantID, expectedTenantID, legacyCallback) {
+			return ErrPaymentTenantMismatch
+		}
+		if expectedMerchantID > 0 && order.PaymentMerchantID > 0 && order.PaymentMerchantID != expectedMerchantID {
+			return ErrPaymentMerchantMismatch
+		}
+		if !legacyCallback && (expectedMerchantID <= 0 || order.PaymentMerchantID != expectedMerchantID) {
+			return ErrPaymentMerchantMismatch
+		}
+		if callbackMoney != "" || (expectedPaymentProvider == PaymentProviderEpay && !legacyCallback) {
+			parsedMoney, parseErr := decimal.NewFromString(callbackMoney)
+			if parseErr != nil || parsedMoney.Round(2).Cmp(decimal.NewFromFloat(order.Money).Round(2)) != 0 {
+				return ErrPaymentAmountMismatch
+			}
+		}
 		if order.Status == common.TopUpStatusSuccess {
 			return nil
 		}
 		if order.Status != common.TopUpStatusPending {
 			return ErrSubscriptionOrderStatusInvalid
 		}
-		plan, err := GetSubscriptionPlanById(order.PlanId, order.TenantID)
-		if err != nil {
+		var plan SubscriptionPlan
+		if err := SubscriptionTenantQuery(tx, order.TenantID).Where("id = ?", order.PlanId).First(&plan).Error; err != nil {
 			return err
 		}
 		if !plan.Enabled {
@@ -682,7 +708,7 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		if err := lockForUpdate(tx).Select("id").Where("id = ?", order.UserId).First(&userRow).Error; err != nil {
 			return err
 		}
-		subscription, err := CreateUserSubscriptionFromPlanTx(tx, order.UserId, plan, "order")
+		subscription, err := CreateUserSubscriptionFromPlanTx(tx, order.UserId, &plan, "order")
 		if err != nil {
 			return err
 		}
@@ -703,10 +729,12 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		if err := tx.Save(&order).Error; err != nil {
 			return err
 		}
+		logTenantID = resolveEffectiveTenantID(tx, order.TenantID)
 		logUserId = order.UserId
 		logPlanTitle = plan.Title
 		logMoney = order.Money
 		logPaymentMethod = order.PaymentMethod
+		logPaymentProvider = order.PaymentProvider
 		return nil
 	})
 	if err != nil {
@@ -716,11 +744,11 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		refreshSubscriptionUserGroupCache(logUserId, common.LogText("subscription payment completion"))
 	}
 	if logUserId > 0 {
-		RecordLog(logUserId, LogTypeTopup, common.NewMessage("Subscription purchased, plan: {{plan}}, payment amount: {{amount}}, payment method: {{method}}", map[string]any{
+		RecordTopupLogForTenant(logTenantID, logUserId, common.NewMessage("Subscription purchased, plan: {{plan}}, payment amount: {{amount}}, payment method: {{method}}", map[string]any{
 			"plan":   logPlanTitle,
 			"amount": fmt.Sprintf("%.2f", logMoney),
 			"method": logPaymentMethod,
-		}))
+		}), "", logPaymentMethod, logPaymentProvider)
 	}
 	return nil
 }
@@ -734,25 +762,36 @@ func upsertSubscriptionTopUpTx(tx *gorm.DB, order *SubscriptionOrder) error {
 	if err := tx.Where("trade_no = ?", order.TradeNo).First(&topup).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			topup = TopUp{
-				TenantID:      order.TenantID,
-				UserId:        order.UserId,
-				Amount:        0,
-				Money:         order.Money,
-				TradeNo:       order.TradeNo,
-				PaymentMethod: order.PaymentMethod,
-				CreateTime:    order.CreateTime,
-				CompleteTime:  now,
-				Status:        common.TopUpStatusSuccess,
+				TenantID:          order.TenantID,
+				PaymentMerchantID: order.PaymentMerchantID,
+				UserId:            order.UserId,
+				Amount:            0,
+				Money:             order.Money,
+				TradeNo:           order.TradeNo,
+				PaymentMethod:     order.PaymentMethod,
+				PaymentProvider:   order.PaymentProvider,
+				CreateTime:        order.CreateTime,
+				CompleteTime:      now,
+				Status:            common.TopUpStatusSuccess,
 			}
 			return tx.Create(&topup).Error
 		}
 		return err
+	}
+	if topup.TenantID == 0 && order.TenantID > 0 {
+		topup.TenantID = order.TenantID
+	}
+	if topup.PaymentMerchantID == 0 && order.PaymentMerchantID > 0 {
+		topup.PaymentMerchantID = order.PaymentMerchantID
 	}
 	topup.Money = order.Money
 	if topup.PaymentMethod == "" {
 		topup.PaymentMethod = order.PaymentMethod
 	} else if topup.PaymentMethod != order.PaymentMethod {
 		return ErrPaymentMethodMismatch
+	}
+	if topup.PaymentProvider == "" {
+		topup.PaymentProvider = order.PaymentProvider
 	}
 	if topup.CreateTime == 0 {
 		topup.CreateTime = order.CreateTime
@@ -763,6 +802,10 @@ func upsertSubscriptionTopUpTx(tx *gorm.DB, order *SubscriptionOrder) error {
 }
 
 func ExpireSubscriptionOrder(tradeNo string, expectedPaymentProvider string) error {
+	return ExpireSubscriptionOrderForScope(tradeNo, expectedPaymentProvider, 0, 0, true)
+}
+
+func ExpireSubscriptionOrderForScope(tradeNo string, expectedPaymentProvider string, expectedTenantID int, expectedMerchantID int, legacyCallback bool) error {
 	if tradeNo == "" {
 		return errors.New("tradeNo is empty")
 	}
@@ -777,6 +820,15 @@ func ExpireSubscriptionOrder(tradeNo string, expectedPaymentProvider string) err
 		}
 		if expectedPaymentProvider != "" && order.PaymentProvider != expectedPaymentProvider {
 			return ErrPaymentMethodMismatch
+		}
+		if !orderMatchesCallbackTenant(tx, order.TenantID, expectedTenantID, legacyCallback) {
+			return ErrPaymentTenantMismatch
+		}
+		if expectedMerchantID > 0 && order.PaymentMerchantID > 0 && order.PaymentMerchantID != expectedMerchantID {
+			return ErrPaymentMerchantMismatch
+		}
+		if !legacyCallback && (expectedMerchantID <= 0 || order.PaymentMerchantID != expectedMerchantID) {
+			return ErrPaymentMerchantMismatch
 		}
 		if order.Status != common.TopUpStatusPending {
 			return nil

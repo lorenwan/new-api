@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/thanhpk/randstr"
@@ -40,7 +40,8 @@ func SubscriptionRequestCreemPay(c *gin.Context) {
 		return
 	}
 
-	plan, err := model.GetSubscriptionPlanById(req.PlanId)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	plan, err := model.GetSubscriptionPlanById(req.PlanId, tenantID)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -53,7 +54,12 @@ func SubscriptionRequestCreemPay(c *gin.Context) {
 		common.ApiErrorT(c, "CreemProductId is not configured for this plan")
 		return
 	}
-	if setting.CreemWebhookSecret == "" && !setting.CreemTestMode {
+	creemSettings, err := model.GetTenantCreemSettings(tenantID, isDefault)
+	if err != nil || strings.TrimSpace(creemSettings.ApiKey) == "" {
+		common.ApiErrorT(c, "Creem is not configured")
+		return
+	}
+	if strings.TrimSpace(creemSettings.WebhookSecret) == "" && !creemSettings.TestMode {
 		common.ApiErrorT(c, "Creem webhook is not configured")
 		return
 	}
@@ -70,7 +76,7 @@ func SubscriptionRequestCreemPay(c *gin.Context) {
 	}
 
 	if plan.MaxPurchasePerUser > 0 {
-		count, err := model.CountUserSubscriptionsByPlan(userId, plan.Id)
+		count, err := model.CountUserSubscriptionsByPlan(userId, plan.Id, tenantID)
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -81,19 +87,40 @@ func SubscriptionRequestCreemPay(c *gin.Context) {
 		}
 	}
 
+	var merchantID int
+	if tenantID > 0 {
+		env := model.MerchantEnvLive
+		if creemSettings.TestMode {
+			env = model.MerchantEnvSandbox
+		}
+		cfgJSON, marshalErr := model.MarshalCreemMerchantConfig(creemSettings.CreemMerchantConfig)
+		if marshalErr != nil {
+			common.ApiErrorT(c, "Creem is not configured")
+			return
+		}
+		merchant, merchantErr := model.EnsureActiveTenantPaymentMerchant(tenantID, model.PaymentProviderCreem, env, cfgJSON)
+		if merchantErr != nil {
+			paymentError(c, common.NewMessage("Failed to create order"))
+			return
+		}
+		merchantID = merchant.ID
+	}
+
 	reference := "sub-creem-ref-" + randstr.String(6)
 	referenceId := "sub_ref_" + common.Sha1([]byte(reference+time.Now().String()+user.Username))
 
 	// create pending order first
 	order := &model.SubscriptionOrder{
-		UserId:          userId,
-		PlanId:          plan.Id,
-		Money:           plan.PriceAmount,
-		TradeNo:         referenceId,
-		PaymentMethod:   model.PaymentMethodCreem,
-		PaymentProvider: model.PaymentProviderCreem,
-		CreateTime:      time.Now().Unix(),
-		Status:          common.TopUpStatusPending,
+		TenantID:          tenantID,
+		PaymentMerchantID: merchantID,
+		UserId:            userId,
+		PlanId:            plan.Id,
+		Money:             plan.PriceAmount,
+		TradeNo:           referenceId,
+		PaymentMethod:     model.PaymentMethodCreem,
+		PaymentProvider:   model.PaymentProviderCreem,
+		CreateTime:        time.Now().Unix(),
+		Status:            common.TopUpStatusPending,
 	}
 	if err := order.Insert(); err != nil {
 		paymentError(c, common.NewMessage("Failed to create order"))
@@ -118,9 +145,11 @@ func SubscriptionRequestCreemPay(c *gin.Context) {
 		Quota:     0,
 	}
 
-	checkoutUrl, err := genCreemLink(c.Request.Context(), referenceId, product, user.Email, user.Username)
+	checkoutUrl, err := genCreemLinkForConfig(c.Request.Context(), creemSettings, referenceId, product, user.Email, user.Username)
 	if err != nil {
-		logger.LogError(c.Request.Context(), common.LogText("Creem failed to create subscription payment link trade_no=%s product_id=%s error=%q", referenceId, product.ProductId, err.Error()))
+		logger.LogError(c.Request.Context(), common.LogText("Creem failed to create subscription payment link tenant_id=%d trade_no=%s product_id=%s error=%q", tenantID, referenceId, product.ProductId, err.Error()))
+		order.Status = common.TopUpStatusFailed
+		_ = order.Update()
 		paymentError(c, common.NewMessage("Failed to start payment"))
 		return
 	}

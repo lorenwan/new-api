@@ -687,6 +687,27 @@ func settleEpayCallback(c *gin.Context, verifyInfo *epay.VerifyRes, expectedTena
 		// 数据库行锁 + 事务内状态校验保证（多实例部署下同样安全）。
 		LockOrder(verifyInfo.ServiceTradeNo)
 		defer UnlockOrder(verifyInfo.ServiceTradeNo)
+		subErr := model.CompleteSubscriptionOrderForScope(verifyInfo.ServiceTradeNo, common.GetJsonString(verifyInfo), model.PaymentProviderEpay, verifyInfo.Type, expectedTenantID, expectedMerchantID, legacyCallback, callbackMoney)
+		if subErr == nil {
+			logger.LogInfo(c.Request.Context(), common.LogText("Epay subscription order processed tenant_id=%d merchant_id=%d trade_no=%s callback_type=%s client_ip=%s", expectedTenantID, expectedMerchantID, verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP()))
+			_, _ = c.Writer.Write([]byte("success"))
+			return
+		}
+		if !errors.Is(subErr, model.ErrSubscriptionOrderNotFound) {
+			switch {
+			case errors.Is(subErr, model.ErrPaymentMethodMismatch),
+				errors.Is(subErr, model.ErrPaymentMerchantMismatch),
+				errors.Is(subErr, model.ErrPaymentTenantMismatch),
+				errors.Is(subErr, model.ErrPaymentAmountMismatch):
+				logger.LogWarn(c.Request.Context(), common.LogText("Epay subscription callback verification rejected trade_no=%s tenant_id=%d merchant_id=%d reason=%q client_ip=%s", verifyInfo.ServiceTradeNo, expectedTenantID, expectedMerchantID, subErr.Error(), c.ClientIP()))
+			case errors.Is(subErr, model.ErrSubscriptionOrderStatusInvalid):
+				logger.LogWarn(c.Request.Context(), common.LogText("Epay subscription order status invalid trade_no=%s callback_type=%s client_ip=%s", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP()))
+			default:
+				logger.LogError(c.Request.Context(), common.LogText("Epay subscription order processing failed trade_no=%s client_ip=%s error=%q", verifyInfo.ServiceTradeNo, c.ClientIP(), subErr.Error()))
+			}
+			_, _ = c.Writer.Write([]byte("fail"))
+			return
+		}
 		alreadyDone, err := model.RechargeEpayWithVerification(verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP(), expectedTenantID, expectedMerchantID, callbackMoney, legacyCallback)
 		if err != nil {
 			switch {
@@ -720,18 +741,31 @@ func resolveLegacyOrderFallbackClient(tradeNo string) (*epay.Client, int) {
 	if strings.TrimSpace(tradeNo) == "" || model.DB == nil {
 		return nil, 0
 	}
-	topUp := model.GetTopUpByTradeNo(tradeNo)
-	if topUp == nil || topUp.PaymentMerchantID <= 0 || topUp.PaymentProvider != model.PaymentProviderEpay {
+	var orderTenantID int
+	var orderMerchantID int
+	var orderProvider string
+	if topUp := model.GetTopUpByTradeNo(tradeNo); topUp != nil {
+		orderTenantID = topUp.TenantID
+		orderMerchantID = topUp.PaymentMerchantID
+		orderProvider = topUp.PaymentProvider
+	} else if subOrder := model.GetSubscriptionOrderByTradeNo(tradeNo); subOrder != nil {
+		orderTenantID = subOrder.TenantID
+		orderMerchantID = subOrder.PaymentMerchantID
+		orderProvider = subOrder.PaymentProvider
+	} else {
 		return nil, 0
 	}
-	defaultID, isDefault := model.ResolveTenantFilterTarget(model.DB, topUp.TenantID)
-	if !isDefault && !(topUp.TenantID == 0 || (defaultID > 0 && topUp.TenantID == defaultID)) {
+	if orderMerchantID <= 0 || orderProvider != model.PaymentProviderEpay {
 		return nil, 0
 	}
-	if topUp.TenantID > 0 && defaultID > 0 && topUp.TenantID != defaultID {
+	defaultID, isDefault := model.ResolveTenantFilterTarget(model.DB, orderTenantID)
+	if !isDefault && !(orderTenantID == 0 || (defaultID > 0 && orderTenantID == defaultID)) {
 		return nil, 0
 	}
-	merchant, err := model.GetTenantPaymentMerchantByID(topUp.PaymentMerchantID)
+	if orderTenantID > 0 && defaultID > 0 && orderTenantID != defaultID {
+		return nil, 0
+	}
+	merchant, err := model.GetTenantPaymentMerchantByID(orderMerchantID)
 	if err != nil || merchant.Provider != model.PaymentProviderEpay {
 		return nil, 0
 	}

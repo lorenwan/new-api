@@ -250,18 +250,31 @@ func resolveLegacyStripeFallbackSecret(payload []byte) (string, int) {
 	if refID == "" || model.DB == nil {
 		return "", 0
 	}
-	topUp := model.GetTopUpByTradeNo(refID)
-	if topUp == nil || topUp.PaymentMerchantID <= 0 || topUp.PaymentProvider != model.PaymentProviderStripe {
+	var orderTenantID int
+	var orderMerchantID int
+	var orderProvider string
+	if topUp := model.GetTopUpByTradeNo(refID); topUp != nil {
+		orderTenantID = topUp.TenantID
+		orderMerchantID = topUp.PaymentMerchantID
+		orderProvider = topUp.PaymentProvider
+	} else if subOrder := model.GetSubscriptionOrderByTradeNo(refID); subOrder != nil {
+		orderTenantID = subOrder.TenantID
+		orderMerchantID = subOrder.PaymentMerchantID
+		orderProvider = subOrder.PaymentProvider
+	} else {
 		return "", 0
 	}
-	defaultID, isDefault := model.ResolveTenantFilterTarget(model.DB, topUp.TenantID)
-	if !isDefault && !(topUp.TenantID == 0 || (defaultID > 0 && topUp.TenantID == defaultID)) {
+	if orderMerchantID <= 0 || orderProvider != model.PaymentProviderStripe {
 		return "", 0
 	}
-	if topUp.TenantID > 0 && defaultID > 0 && topUp.TenantID != defaultID {
+	defaultID, isDefault := model.ResolveTenantFilterTarget(model.DB, orderTenantID)
+	if !isDefault && !(orderTenantID == 0 || (defaultID > 0 && orderTenantID == defaultID)) {
 		return "", 0
 	}
-	merchant, err := model.GetTenantPaymentMerchantByID(topUp.PaymentMerchantID)
+	if orderTenantID > 0 && defaultID > 0 && orderTenantID != defaultID {
+		return "", 0
+	}
+	merchant, err := model.GetTenantPaymentMerchantByID(orderMerchantID)
 	if err != nil || merchant.Provider != model.PaymentProviderStripe {
 		return "", 0
 	}
@@ -421,20 +434,22 @@ func fulfillOrderForScope(ctx context.Context, event stripe.Event, referenceId s
 
 	LockOrder(referenceId)
 	defer UnlockOrder(referenceId)
-	if legacyCallback {
-		payload := map[string]any{
-			"customer":     customerId,
-			"amount_total": event.GetObjectValue("amount_total"),
-			"currency":     strings.ToUpper(event.GetObjectValue("currency")),
-			"event_type":   string(event.Type),
+	payload := map[string]any{
+		"customer":     customerId,
+		"amount_total": event.GetObjectValue("amount_total"),
+		"currency":     strings.ToUpper(event.GetObjectValue("currency")),
+		"event_type":   string(event.Type),
+	}
+	if err := model.CompleteSubscriptionOrderForScope(referenceId, common.GetJsonString(payload), model.PaymentProviderStripe, "", expectedTenantID, expectedMerchantID, legacyCallback); err == nil {
+		logger.LogInfo(ctx, common.LogText("Stripe subscription order processed tenant_id=%d merchant_id=%d trade_no=%s event_type=%s client_ip=%s", expectedTenantID, expectedMerchantID, referenceId, string(event.Type), callerIp))
+		return http.StatusOK
+	} else if !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
+		if errors.Is(err, model.ErrPaymentTenantMismatch) || errors.Is(err, model.ErrPaymentMerchantMismatch) {
+			logger.LogWarn(ctx, common.LogText("Stripe subscription order rejected trade_no=%s tenant_id=%d merchant_id=%d reason=%q client_ip=%s", referenceId, expectedTenantID, expectedMerchantID, err.Error(), callerIp))
+			return http.StatusForbidden
 		}
-		if err := model.CompleteSubscriptionOrder(referenceId, common.GetJsonString(payload), model.PaymentProviderStripe, ""); err == nil {
-			logger.LogInfo(ctx, common.LogText("Stripe subscription order processed trade_no=%s event_type=%s client_ip=%s", referenceId, string(event.Type), callerIp))
-			return http.StatusOK
-		} else if err != nil && !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
-			logger.LogError(ctx, common.LogText("Stripe subscription order processing failed trade_no=%s event_type=%s client_ip=%s error=%q", referenceId, string(event.Type), callerIp, err.Error()))
-			return http.StatusOK
-		}
+		logger.LogError(ctx, common.LogText("Stripe subscription order processing failed trade_no=%s event_type=%s client_ip=%s error=%q", referenceId, string(event.Type), callerIp, err.Error()))
+		return http.StatusOK
 	}
 
 	alreadyDone, err := model.RechargeStripeWithVerification(referenceId, customerId, callerIp, expectedTenantID, expectedMerchantID, legacyCallback)
@@ -472,14 +487,15 @@ func sessionExpiredForScope(ctx context.Context, event stripe.Event, expectedTen
 
 	LockOrder(referenceId)
 	defer UnlockOrder(referenceId)
-	if legacyCallback {
-		if err := model.ExpireSubscriptionOrder(referenceId, model.PaymentProviderStripe); err == nil {
-			logger.LogInfo(ctx, common.LogText("Stripe subscription order expired trade_no=%s", referenceId))
-			return http.StatusOK
-		} else if err != nil && !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
-			logger.LogError(ctx, common.LogText("Stripe subscription order expiry processing failed trade_no=%s error=%q", referenceId, err.Error()))
-			return http.StatusOK
+	if err := model.ExpireSubscriptionOrderForScope(referenceId, model.PaymentProviderStripe, expectedTenantID, expectedMerchantID, legacyCallback); err == nil {
+		logger.LogInfo(ctx, common.LogText("Stripe subscription order expired trade_no=%s", referenceId))
+		return http.StatusOK
+	} else if !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
+		if errors.Is(err, model.ErrPaymentTenantMismatch) || errors.Is(err, model.ErrPaymentMerchantMismatch) {
+			return http.StatusForbidden
 		}
+		logger.LogError(ctx, common.LogText("Stripe subscription order expiry processing failed trade_no=%s error=%q", referenceId, err.Error()))
+		return http.StatusOK
 	}
 
 	err := model.UpdatePendingTopUpStatusForScope(referenceId, model.PaymentProviderStripe, common.TopUpStatusExpired, expectedTenantID, expectedMerchantID, legacyCallback)
