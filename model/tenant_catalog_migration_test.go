@@ -519,3 +519,70 @@ func TestTenantPaymentMerchantAndTopUpMigrationThreeDatabaseMatrix(t *testing.T)
 		})
 	}
 }
+
+func TestTenantTaskMidjourneyAndSubscriptionOrderMigrationThreeDatabaseMatrix(t *testing.T) {
+	dialects := []string{"sqlite", "mysql", "postgres"}
+	for _, dialect := range dialects {
+		t.Run(dialect+"/fresh", func(t *testing.T) {
+			db := openIsolatedCatalogTestDB(t, dialect)
+			require.NoError(t, db.AutoMigrate(&Task{}, &Midjourney{}, &SubscriptionOrder{}))
+			secondPass := db.Session(&gorm.Session{Logger: &migrationSQLRecorder{}})
+			require.NoError(t, secondPass.AutoMigrate(&Task{}, &Midjourney{}, &SubscriptionOrder{}))
+			assert.Empty(t, secondPass.Logger.(*migrationSQLRecorder).schemaMutations(), "second AutoMigrate on fresh %s DB must emit zero DDL", dialect)
+			assert.True(t, db.Migrator().HasIndex(&Task{}, "idx_tasks_tenant_user_task"))
+			assert.True(t, db.Migrator().HasIndex(&Task{}, "idx_tasks_tenant_submit"))
+			assert.True(t, db.Migrator().HasIndex(&Midjourney{}, "idx_mj_tenant_user_mj"))
+			assert.True(t, db.Migrator().HasIndex(&Midjourney{}, "idx_mj_tenant_submit"))
+			assert.True(t, db.Migrator().HasColumn(&SubscriptionOrder{}, "payment_merchant_id"))
+		})
+
+		t.Run(dialect+"/upgrade_from_rc52", func(t *testing.T) {
+			db := openIsolatedCatalogTestDB(t, dialect)
+			type legacyTask struct {
+				ID       int64  `gorm:"primary_key;AUTO_INCREMENT"`
+				UserId   int    `gorm:"index"`
+				TaskID   string `gorm:"type:varchar(50);index"`
+				SubmitAt int64  `gorm:"index"`
+				Status   string `gorm:"type:varchar(20);index"`
+			}
+			type legacyMidjourney struct {
+				Id         int    `gorm:"primaryKey"`
+				UserId     int    `gorm:"index"`
+				MjId       string `gorm:"index"`
+				SubmitTime int64  `gorm:"index"`
+				Status     string `gorm:"type:varchar(20);index"`
+			}
+			type legacySubscriptionOrder struct {
+				Id      int    `gorm:"primaryKey"`
+				UserId  int    `gorm:"index"`
+				PlanId  int    `gorm:"index"`
+				TradeNo string `gorm:"unique;type:varchar(255)"`
+				Status  string `gorm:"type:varchar(20)"`
+			}
+			require.NoError(t, db.Table("tasks").AutoMigrate(&legacyTask{}))
+			require.NoError(t, db.Table("midjourneys").AutoMigrate(&legacyMidjourney{}))
+			require.NoError(t, db.Table("subscription_orders").AutoMigrate(&legacySubscriptionOrder{}))
+			require.NoError(t, db.Table("tasks").Create(&legacyTask{UserId: 10, TaskID: "legacy-task-1", SubmitAt: 1700000000, Status: "SUCCESS"}).Error)
+			require.NoError(t, db.Table("midjourneys").Create(&legacyMidjourney{UserId: 10, MjId: "legacy-mj-1", SubmitTime: 1700000000, Status: "SUCCESS"}).Error)
+			require.NoError(t, db.Table("subscription_orders").Create(&legacySubscriptionOrder{UserId: 10, PlanId: 1, TradeNo: "LEGACY_SUB_001", Status: "pending"}).Error)
+
+			require.NoError(t, db.AutoMigrate(&Task{}, &Midjourney{}, &SubscriptionOrder{}))
+			secondPass := db.Session(&gorm.Session{Logger: &migrationSQLRecorder{}})
+			require.NoError(t, secondPass.AutoMigrate(&Task{}, &Midjourney{}, &SubscriptionOrder{}))
+			assert.Empty(t, secondPass.Logger.(*migrationSQLRecorder).schemaMutations(), "second AutoMigrate after %s upgrade must emit zero DDL", dialect)
+
+			var task Task
+			require.NoError(t, db.Where("task_id = ?", "legacy-task-1").First(&task).Error)
+			assert.Equal(t, 0, task.TenantID)
+
+			var mj Midjourney
+			require.NoError(t, db.Where("mj_id = ?", "legacy-mj-1").First(&mj).Error)
+			assert.Equal(t, 0, mj.TenantID)
+
+			var subOrder SubscriptionOrder
+			require.NoError(t, db.Where("trade_no = ?", "LEGACY_SUB_001").First(&subOrder).Error)
+			assert.Equal(t, 0, subOrder.TenantID)
+			assert.Equal(t, 0, subOrder.PaymentMerchantID)
+		})
+	}
+}
