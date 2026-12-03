@@ -103,7 +103,7 @@ func authHelper(c *gin.Context, minRole int) {
 	}
 	effectiveRole := user.Role
 	if scope, ok := c.Get("tenant_scope"); ok {
-		if isTenantUserManagementRoute(c) || isTenantSettingsRoute(c) || isTenantCatalogRoute(c) || isTenantTokenRoute(c) || isTenantRewardRoute(c) || isTenantPaymentRoute(c) {
+		if isTenantUserManagementRoute(c) || isTenantSettingsRoute(c) || isTenantCatalogRoute(c) || isTenantTokenRoute(c) || isTenantRewardRoute(c) || isTenantPaymentRoute(c) || isTenantWalletRoute(c) {
 			effectiveRole = scope.(TenantScope).Role
 		} else {
 			effectiveRole = min(effectiveRole, scope.(TenantScope).Role)

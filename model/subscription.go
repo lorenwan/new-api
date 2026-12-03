@@ -157,13 +157,14 @@ func PurgeSubscriptionPlanCache() error {
 
 // Subscription plan
 type SubscriptionPlan struct {
-	Id int `json:"id"`
+	TenantID int `json:"-" gorm:"not null;default:0;index"`
+	Id       int `json:"id"`
 
 	Title    string `json:"title" gorm:"type:varchar(128);not null"`
 	Subtitle string `json:"subtitle" gorm:"type:varchar(255);default:''"`
 
 	// Display money amount (follow existing code style: float64 for money)
-	PriceAmount float64 `json:"price_amount" gorm:"type:decimal(10,6);not null;default:0"`
+	PriceAmount float64 `json:"price_amount" gorm:"type:decimal(10,6);not null"`
 	Currency    string  `json:"currency" gorm:"type:varchar(8);not null;default:'USD'"`
 
 	DurationUnit  string `json:"duration_unit" gorm:"type:varchar(16);not null;default:'month'"`
@@ -225,10 +226,11 @@ func (p *SubscriptionPlan) NormalizeDefaults() {
 
 // Subscription order (payment -> webhook -> create UserSubscription)
 type SubscriptionOrder struct {
-	Id     int     `json:"id"`
-	UserId int     `json:"user_id" gorm:"index"`
-	PlanId int     `json:"plan_id" gorm:"index"`
-	Money  float64 `json:"money"`
+	TenantID int     `json:"-" gorm:"not null;default:0;index"`
+	Id       int     `json:"id"`
+	UserId   int     `json:"user_id" gorm:"index"`
+	PlanId   int     `json:"plan_id" gorm:"index"`
+	Money    float64 `json:"money"`
 
 	TradeNo         string `json:"trade_no" gorm:"unique;type:varchar(255);index"`
 	PaymentMethod   string `json:"payment_method" gorm:"type:varchar(50)"`
@@ -264,9 +266,10 @@ func GetSubscriptionOrderByTradeNo(tradeNo string) *SubscriptionOrder {
 
 // User subscription instance
 type UserSubscription struct {
-	Id     int `json:"id"`
-	UserId int `json:"user_id" gorm:"index;index:idx_user_sub_active,priority:1"`
-	PlanId int `json:"plan_id" gorm:"index"`
+	TenantID int `json:"-" gorm:"not null;default:0;index"`
+	Id       int `json:"id"`
+	UserId   int `json:"user_id" gorm:"index;index:idx_user_sub_active,priority:1"`
+	PlanId   int `json:"plan_id" gorm:"index"`
 
 	AmountTotal int64 `json:"amount_total" gorm:"type:bigint;not null;default:0"`
 	AmountUsed  int64 `json:"amount_used" gorm:"type:bigint;not null;default:0"`
@@ -395,17 +398,36 @@ func calcNextResetTime(base time.Time, plan *SubscriptionPlan, endUnix int64) in
 	return next.Unix()
 }
 
-func GetSubscriptionPlanById(id int) (*SubscriptionPlan, error) {
-	return getSubscriptionPlanByIdTx(nil, id)
+// SubscriptionTenantQuery keeps legacy unassigned rows in the default tenant.
+func SubscriptionTenantQuery(db *gorm.DB, tenantID int) *gorm.DB {
+	targetID, isDefault := resolveTenantFilterTarget(db.Session(&gorm.Session{NewDB: true}), tenantID)
+	return applyTenantFilter(db, "", targetID, isDefault)
 }
 
-func getSubscriptionPlanByIdTx(tx *gorm.DB, id int) (*SubscriptionPlan, error) {
+func subscriptionTenantID(tenantIDs []int) int {
+	if len(tenantIDs) > 0 {
+		return tenantIDs[0]
+	}
+	return 0
+}
+
+func GetSubscriptionPlanById(id int, tenantIDs ...int) (*SubscriptionPlan, error) {
+	tenantID := subscriptionTenantID(tenantIDs)
+	return getSubscriptionPlanByIdTx(nil, id, tenantID)
+}
+
+func getSubscriptionPlanByIdTx(tx *gorm.DB, id int, tenantIDs ...int) (*SubscriptionPlan, error) {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if id <= 0 {
 		return nil, errors.New("invalid plan id")
 	}
 	key := subscriptionPlanCacheKey(id)
-	if key != "" {
+	if tx == nil && key != "" {
 		if cached, found, err := getSubscriptionPlanCache().Get(key); err == nil && found {
+			targetID, isDefault := resolveTenantFilterTarget(DB, tenantID)
+			if !matchesTenantID(cached.TenantID, targetID, isDefault) {
+				return nil, gorm.ErrRecordNotFound
+			}
 			cached.NormalizeDefaults()
 			return &cached, nil
 		}
@@ -415,20 +437,23 @@ func getSubscriptionPlanByIdTx(tx *gorm.DB, id int) (*SubscriptionPlan, error) {
 	if tx != nil {
 		query = tx
 	}
-	if err := query.Where("id = ?", id).First(&plan).Error; err != nil {
+	if err := SubscriptionTenantQuery(query, tenantID).Where("id = ?", id).First(&plan).Error; err != nil {
 		return nil, err
 	}
 	plan.NormalizeDefaults()
-	_ = getSubscriptionPlanCache().SetWithTTL(key, plan, subscriptionPlanCacheTTL())
+	if tx == nil {
+		_ = getSubscriptionPlanCache().SetWithTTL(key, plan, subscriptionPlanCacheTTL())
+	}
 	return &plan, nil
 }
 
-func CountUserSubscriptionsByPlan(userId int, planId int) (int64, error) {
+func CountUserSubscriptionsByPlan(userId int, planId int, tenantIDs ...int) (int64, error) {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if userId <= 0 || planId <= 0 {
 		return 0, errors.New("invalid userId or planId")
 	}
 	var count int64
-	if err := DB.Model(&UserSubscription{}).
+	if err := SubscriptionTenantQuery(DB.Model(&UserSubscription{}), tenantID).
 		Where("user_id = ? AND plan_id = ?", userId, planId).
 		Count(&count).Error; err != nil {
 		return 0, err
@@ -436,7 +461,8 @@ func CountUserSubscriptionsByPlan(userId int, planId int) (int64, error) {
 	return count, nil
 }
 
-func getUserGroupByIdTx(tx *gorm.DB, userId int) (string, error) {
+func getUserGroupByIdTx(tx *gorm.DB, userId int, tenantIDs ...int) (string, error) {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if userId <= 0 {
 		return "", errors.New("invalid userId")
 	}
@@ -444,10 +470,42 @@ func getUserGroupByIdTx(tx *gorm.DB, userId int) (string, error) {
 		tx = DB
 	}
 	var group string
+	_, isDefault := resolveTenantFilterTarget(tx, tenantID)
+	if tenantID > 0 && !isDefault {
+		if err := lockForUpdate(tx).Model(&TenantMembership{}).
+			Where("tenant_id = ? AND user_id = ?", tenantID, userId).
+			Select(commonGroupCol).Take(&group).Error; err != nil {
+			return "", err
+		}
+		return group, nil
+	}
 	if err := lockForUpdate(tx).Model(&User{}).Where("id = ?", userId).Select(commonGroupCol).Find(&group).Error; err != nil {
 		return "", err
 	}
 	return group, nil
+}
+
+func updateSubscriptionUserGroup(tx *gorm.DB, tenantID, userID int, group string) error {
+	if tenantID == 0 && tx.Migrator().HasTable(&TenantMembership{}) {
+		tenantID, _ = resolveTenantFilterTarget(tx, 0)
+	}
+	if tenantID > 0 {
+		result := tx.Model(&TenantMembership{}).Where("tenant_id = ? AND user_id = ?", tenantID, userID).Update("group", group)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			_, isDefault := resolveTenantFilterTarget(tx, tenantID)
+			if !isDefault {
+				return gorm.ErrRecordNotFound
+			}
+		}
+		_, isDefault := resolveTenantFilterTarget(tx, tenantID)
+		if !isDefault {
+			return nil
+		}
+	}
+	return tx.Model(&User{}).Where("id = ?", userID).Update("group", group).Error
 }
 
 func downgradeUserGroupForSubscriptionTx(tx *gorm.DB, sub *UserSubscription, now int64) (string, error) {
@@ -460,13 +518,13 @@ func downgradeUserGroupForSubscriptionTx(tx *gorm.DB, sub *UserSubscription, now
 	if downgradeGroup == "" && upgradeGroup == "" {
 		return "", nil
 	}
-	currentGroup, err := getUserGroupByIdTx(tx, sub.UserId)
+	currentGroup, err := getUserGroupByIdTx(tx, sub.UserId, sub.TenantID)
 	if err != nil {
 		return "", err
 	}
 	// If another active upgraded subscription exists, keep the current group.
 	var activeSub UserSubscription
-	activeQuery := tx.Where("user_id = ? AND status = ? AND end_time > ? AND id <> ? AND upgrade_group <> ''",
+	activeQuery := SubscriptionTenantQuery(tx, sub.TenantID).Where("user_id = ? AND status = ? AND end_time > ? AND id <> ? AND upgrade_group <> ''",
 		sub.UserId, "active", now, sub.Id).
 		Order("end_time desc, id desc").
 		Limit(1).
@@ -487,8 +545,7 @@ func downgradeUserGroupForSubscriptionTx(tx *gorm.DB, sub *UserSubscription, now
 	if target == "" || target == currentGroup {
 		return "", nil
 	}
-	if err := tx.Model(&User{}).Where("id = ?", sub.UserId).
-		Update("group", target).Error; err != nil {
+	if err := updateSubscriptionUserGroup(tx, sub.TenantID, sub.UserId, target); err != nil {
 		return "", err
 	}
 	return target, nil
@@ -504,9 +561,15 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 	if userId <= 0 {
 		return nil, errors.New("invalid user id")
 	}
+	if plan.TenantID > 0 {
+		var membership TenantMembership
+		if err := lockForUpdate(tx).Where("tenant_id = ? AND user_id = ? AND status = ?", plan.TenantID, userId, common.UserStatusEnabled).First(&membership).Error; err != nil {
+			return nil, err
+		}
+	}
 	if plan.MaxPurchasePerUser > 0 {
 		var count int64
-		if err := tx.Model(&UserSubscription{}).
+		if err := SubscriptionTenantQuery(tx.Model(&UserSubscription{}), plan.TenantID).
 			Where("user_id = ? AND plan_id = ?", userId, plan.Id).
 			Count(&count).Error; err != nil {
 			return nil, err
@@ -530,14 +593,13 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 	upgradeGroup := strings.TrimSpace(plan.UpgradeGroup)
 	prevGroup := ""
 	if upgradeGroup != "" {
-		currentGroup, err := getUserGroupByIdTx(tx, userId)
+		currentGroup, err := getUserGroupByIdTx(tx, userId, plan.TenantID)
 		if err != nil {
 			return nil, err
 		}
 		if currentGroup != upgradeGroup {
 			prevGroup = currentGroup
-			if err := tx.Model(&User{}).Where("id = ?", userId).
-				Update("group", upgradeGroup).Error; err != nil {
+			if err := updateSubscriptionUserGroup(tx, plan.TenantID, userId, upgradeGroup); err != nil {
 				return nil, err
 			}
 		}
@@ -547,6 +609,7 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 		allowWalletOverflow = *plan.AllowWalletOverflow
 	}
 	sub := &UserSubscription{
+		TenantID:            resolveEffectiveTenantID(tx, plan.TenantID),
 		UserId:              userId,
 		PlanId:              plan.Id,
 		AmountTotal:         plan.TotalAmount,
@@ -606,7 +669,7 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		if order.Status != common.TopUpStatusPending {
 			return ErrSubscriptionOrderStatusInvalid
 		}
-		plan, err := GetSubscriptionPlanById(order.PlanId)
+		plan, err := GetSubscriptionPlanById(order.PlanId, order.TenantID)
 		if err != nil {
 			return err
 		}
@@ -671,6 +734,7 @@ func upsertSubscriptionTopUpTx(tx *gorm.DB, order *SubscriptionOrder) error {
 	if err := tx.Where("trade_no = ?", order.TradeNo).First(&topup).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			topup = TopUp{
+				TenantID:      order.TenantID,
 				UserId:        order.UserId,
 				Amount:        0,
 				Money:         order.Money,
@@ -724,13 +788,19 @@ func ExpireSubscriptionOrder(tradeNo string, expectedPaymentProvider string) err
 }
 
 // Admin bind (no payment). Creates a UserSubscription from a plan.
-func AdminBindSubscription(userId int, planId int, sourceNote string) (*common.Message, error) {
+func AdminBindSubscription(userId int, planId int, sourceNote string, tenantIDs ...int) (*common.Message, error) {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if userId <= 0 || planId <= 0 {
 		return nil, errors.New("invalid userId or planId")
 	}
-	plan, err := GetSubscriptionPlanById(planId)
+	plan, err := GetSubscriptionPlanById(planId, tenantID)
 	if err != nil {
 		return nil, err
+	}
+	if plan.TenantID == 0 && tenantID > 0 {
+		copy := *plan
+		copy.TenantID = tenantID
+		plan = &copy
 	}
 	groupChanged := false
 	err = DB.Transaction(func(tx *gorm.DB) error {
@@ -769,7 +839,8 @@ func calcSubscriptionBalanceQuota(priceAmount float64) (int, error) {
 }
 
 // PurchaseSubscriptionWithBalance creates a subscription by deducting the user's wallet quota.
-func PurchaseSubscriptionWithBalance(userId int, planId int) error {
+func PurchaseSubscriptionWithBalance(userId int, planId int, tenantIDs ...int) error {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if userId <= 0 || planId <= 0 {
 		return errors.New("invalid userId or planId")
 	}
@@ -779,9 +850,14 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 	var chargedQuota int
 	var upgradeGroup string
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		plan, err := getSubscriptionPlanByIdTx(tx, planId)
+		plan, err := getSubscriptionPlanByIdTx(tx, planId, tenantID)
 		if err != nil {
 			return err
+		}
+		if plan.TenantID == 0 && tenantID > 0 {
+			copy := *plan
+			copy.TenantID = tenantID
+			plan = &copy
 		}
 		if !plan.Enabled {
 			return common.NewMessage("Subscription plan is not enabled")
@@ -802,13 +878,36 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 		if err := lockForUpdate(tx).Where("id = ?", userId).First(&user).Error; err != nil {
 			return err
 		}
-		if requiredQuota > 0 && user.Quota < requiredQuota {
-			return common.NewMessage("Insufficient balance")
-		}
-		if requiredQuota > 0 {
-			if err := tx.Model(&User{}).Where("id = ?", userId).
-				Update("quota", gorm.Expr("quota - ?", requiredQuota)).Error; err != nil {
+		_, isDefault := resolveTenantFilterTarget(tx, tenantID)
+		if !isDefault {
+			account, err := EnsureTenantUserAccountWithTx(tx, tenantID, userId)
+			if err != nil {
 				return err
+			}
+			if requiredQuota > account.Quota {
+				return common.NewMessage("Insufficient balance")
+			}
+			if requiredQuota > 0 {
+				if err := tx.Model(account).Update("quota", gorm.Expr("quota - ?", requiredQuota)).Error; err != nil {
+					return err
+				}
+			}
+		} else {
+			if requiredQuota > user.Quota {
+				return common.NewMessage("Insufficient balance")
+			}
+			if requiredQuota > 0 {
+				if err := tx.Model(&User{}).Where("id = ?", userId).Update("quota", gorm.Expr("quota - ?", requiredQuota)).Error; err != nil {
+					return err
+				}
+			}
+			if tenantID > 0 {
+				if _, err := EnsureTenantUserAccountWithTx(tx, tenantID, userId); err != nil {
+					return err
+				}
+				if err := tx.Model(&TenantUserAccount{}).Where("tenant_id = ? AND user_id = ?", tenantID, userId).Update("quota", user.Quota-requiredQuota).Error; err != nil {
+					return err
+				}
 			}
 		}
 
@@ -820,6 +919,7 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 		now := common.GetTimestamp()
 		tradeNo := fmt.Sprintf("SUBBALUSR%dNO%s%d", userId, common.GetRandomString(6), time.Now().UnixNano())
 		order := &SubscriptionOrder{
+			TenantID:        resolveEffectiveTenantID(tx, plan.TenantID),
 			UserId:          userId,
 			PlanId:          plan.Id,
 			Money:           plan.PriceAmount,
@@ -847,7 +947,8 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 		return err
 	}
 
-	if chargedQuota > 0 {
+	_, isDefault := resolveTenantFilterTarget(DB, tenantID)
+	if chargedQuota > 0 && isDefault {
 		if err := cacheDecrUserQuota(userId, int64(chargedQuota)); err != nil {
 			common.SysLog(common.LogText("failed to decrease user quota cache after subscription balance purchase: %s", err.Error()))
 		}
@@ -855,22 +956,23 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 	if upgradeGroup != "" {
 		refreshSubscriptionUserGroupCache(userId, common.LogText("subscription balance purchase"))
 	}
-	RecordLog(userId, LogTypeTopup, common.NewMessage("Subscription purchased with balance, plan: {{plan}}, payment amount: {{amount}}, quota deducted: {{quota}}", map[string]any{
+	RecordTopupLogForTenant(tenantID, userId, common.NewMessage("Subscription purchased with balance, plan: {{plan}}, payment amount: {{amount}}, quota deducted: {{quota}}", map[string]any{
 		"plan":   logPlanTitle,
 		"amount": fmt.Sprintf("%.2f", logMoney),
 		"quota":  chargedQuota,
-	}))
+	}), "", PaymentMethodBalance, "")
 	return nil
 }
 
 // GetAllActiveUserSubscriptions returns all active subscriptions for a user.
-func GetAllActiveUserSubscriptions(userId int) ([]SubscriptionSummary, error) {
+func GetAllActiveUserSubscriptions(userId int, tenantIDs ...int) ([]SubscriptionSummary, error) {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if userId <= 0 {
 		return nil, errors.New("invalid userId")
 	}
 	now := common.GetTimestamp()
 	var subs []UserSubscription
-	err := DB.Where("user_id = ? AND status = ? AND end_time > ?", userId, "active", now).
+	err := SubscriptionTenantQuery(DB, tenantID).Where("user_id = ? AND status = ? AND end_time > ?", userId, "active", now).
 		Order("end_time desc, id desc").
 		Find(&subs).Error
 	if err != nil {
@@ -881,13 +983,14 @@ func GetAllActiveUserSubscriptions(userId int) ([]SubscriptionSummary, error) {
 
 // HasActiveUserSubscription returns whether the user has any active subscription.
 // This is a lightweight existence check to avoid heavy pre-consume transactions.
-func HasActiveUserSubscription(userId int) (bool, error) {
+func HasActiveUserSubscription(userId int, tenantIDs ...int) (bool, error) {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if userId <= 0 {
 		return false, errors.New("invalid userId")
 	}
 	now := common.GetTimestamp()
 	var count int64
-	if err := DB.Model(&UserSubscription{}).
+	if err := SubscriptionTenantQuery(DB.Model(&UserSubscription{}), tenantID).
 		Where("user_id = ? AND status = ? AND end_time > ?", userId, "active", now).
 		Count(&count).Error; err != nil {
 		return false, err
@@ -898,13 +1001,14 @@ func HasActiveUserSubscription(userId int) (bool, error) {
 // UserActiveSubscriptionsAllowWalletOverflow returns whether wallet balance may be used
 // after the user's subscription quota is exhausted. A single active subscription that
 // disallows wallet overflow (allow_wallet_overflow = false) blocks the fallback.
-func UserActiveSubscriptionsAllowWalletOverflow(userId int) (bool, error) {
+func UserActiveSubscriptionsAllowWalletOverflow(userId int, tenantIDs ...int) (bool, error) {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if userId <= 0 {
 		return false, errors.New("invalid userId")
 	}
 	now := common.GetTimestamp()
 	var strictCount int64
-	if err := DB.Model(&UserSubscription{}).
+	if err := SubscriptionTenantQuery(DB.Model(&UserSubscription{}), tenantID).
 		Where("user_id = ? AND status = ? AND end_time > ? AND allow_wallet_overflow = ?",
 			userId, "active", now, false).
 		Count(&strictCount).Error; err != nil {
@@ -914,12 +1018,13 @@ func UserActiveSubscriptionsAllowWalletOverflow(userId int) (bool, error) {
 }
 
 // GetAllUserSubscriptions returns all subscriptions (active and expired) for a user.
-func GetAllUserSubscriptions(userId int) ([]SubscriptionSummary, error) {
+func GetAllUserSubscriptions(userId int, tenantIDs ...int) ([]SubscriptionSummary, error) {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if userId <= 0 {
 		return nil, errors.New("invalid userId")
 	}
 	var subs []UserSubscription
-	err := DB.Where("user_id = ?", userId).
+	err := SubscriptionTenantQuery(DB, tenantID).Where("user_id = ?", userId).
 		Order("end_time desc, id desc").
 		Find(&subs).Error
 	if err != nil {
@@ -943,7 +1048,8 @@ func buildSubscriptionSummaries(subs []UserSubscription) []SubscriptionSummary {
 }
 
 // AdminInvalidateUserSubscription marks a user subscription as cancelled and ends it immediately.
-func AdminInvalidateUserSubscription(userSubscriptionId int) (*common.Message, error) {
+func AdminInvalidateUserSubscription(userSubscriptionId int, tenantIDs ...int) (*common.Message, error) {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if userSubscriptionId <= 0 {
 		return nil, errors.New("invalid userSubscriptionId")
 	}
@@ -953,7 +1059,7 @@ func AdminInvalidateUserSubscription(userSubscriptionId int) (*common.Message, e
 	var userId int
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var sub UserSubscription
-		if err := lockForUpdate(tx).
+		if err := SubscriptionTenantQuery(lockForUpdate(tx), tenantID).
 			Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
 			return err
 		}
@@ -988,7 +1094,8 @@ func AdminInvalidateUserSubscription(userSubscriptionId int) (*common.Message, e
 }
 
 // AdminDeleteUserSubscription hard-deletes a user subscription.
-func AdminDeleteUserSubscription(userSubscriptionId int) (*common.Message, error) {
+func AdminDeleteUserSubscription(userSubscriptionId int, tenantIDs ...int) (*common.Message, error) {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if userSubscriptionId <= 0 {
 		return nil, errors.New("invalid userSubscriptionId")
 	}
@@ -998,7 +1105,7 @@ func AdminDeleteUserSubscription(userSubscriptionId int) (*common.Message, error
 	var userId int
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var sub UserSubscription
-		if err := lockForUpdate(tx).
+		if err := SubscriptionTenantQuery(lockForUpdate(tx), tenantID).
 			Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
 			return err
 		}
@@ -1071,7 +1178,7 @@ func adminResetUserSubscriptionsByPlanTx(tx *gorm.DB, userId int, plan *Subscrip
 		return nil, errors.New("invalid reset args")
 	}
 	var subs []UserSubscription
-	if err := lockForUpdate(tx).
+	if err := SubscriptionTenantQuery(lockForUpdate(tx), plan.TenantID).
 		Where("user_id = ? AND plan_id = ? AND status = ? AND end_time > ?", userId, plan.Id, "active", now).
 		Order("end_time asc, id asc").
 		Find(&subs).Error; err != nil {
@@ -1093,7 +1200,7 @@ func adminResetPlanSubscriptionsTx(tx *gorm.DB, plan *SubscriptionPlan, now int6
 		return nil, errors.New("invalid reset args")
 	}
 	var subs []UserSubscription
-	if err := lockForUpdate(tx).
+	if err := SubscriptionTenantQuery(lockForUpdate(tx), plan.TenantID).
 		Where("plan_id = ? AND status = ? AND end_time > ?", plan.Id, "active", now).
 		Order("user_id asc, end_time asc, id asc").
 		Find(&subs).Error; err != nil {
@@ -1107,14 +1214,15 @@ func adminResetPlanSubscriptionsTx(tx *gorm.DB, plan *SubscriptionPlan, now int6
 	return buildSubscriptionResetResult(plan, subs, advanceResetTime), nil
 }
 
-func AdminResetUserSubscriptionsByPlan(userId int, planId int, advanceResetTime bool) (*SubscriptionResetResult, error) {
+func AdminResetUserSubscriptionsByPlan(userId int, planId int, advanceResetTime bool, tenantIDs ...int) (*SubscriptionResetResult, error) {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if userId <= 0 || planId <= 0 {
 		return nil, errors.New("invalid userId or planId")
 	}
 	var result *SubscriptionResetResult
 	now := GetDBTimestamp()
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		plan, err := getSubscriptionPlanByIdTx(tx, planId)
+		plan, err := getSubscriptionPlanByIdTx(tx, planId, tenantID)
 		if err != nil {
 			return err
 		}
@@ -1127,14 +1235,15 @@ func AdminResetUserSubscriptionsByPlan(userId int, planId int, advanceResetTime 
 	return result, nil
 }
 
-func AdminResetPlanSubscriptions(planId int, advanceResetTime bool) (*SubscriptionResetResult, error) {
+func AdminResetPlanSubscriptions(planId int, advanceResetTime bool, tenantIDs ...int) (*SubscriptionResetResult, error) {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if planId <= 0 {
 		return nil, errors.New("invalid planId")
 	}
 	var result *SubscriptionResetResult
 	now := GetDBTimestamp()
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		plan, err := getSubscriptionPlanByIdTx(tx, planId)
+		plan, err := getSubscriptionPlanByIdTx(tx, planId, tenantID)
 		if err != nil {
 			return err
 		}
@@ -1172,16 +1281,18 @@ func ExpireDueSubscriptions(limit int) (int, error) {
 		return 0, nil
 	}
 	expiredCount := 0
-	userIds := make(map[int]struct{}, len(subs))
+	type subscriptionOwner struct{ tenantID, userID int }
+	userIds := make(map[subscriptionOwner]struct{}, len(subs))
 	for _, sub := range subs {
 		if sub.UserId > 0 {
-			userIds[sub.UserId] = struct{}{}
+			userIds[subscriptionOwner{sub.TenantID, sub.UserId}] = struct{}{}
 		}
 	}
-	for userId := range userIds {
+	for owner := range userIds {
+		userId := owner.userID
 		cacheGroup := ""
 		err := DB.Transaction(func(tx *gorm.DB) error {
-			res := tx.Model(&UserSubscription{}).
+			res := SubscriptionTenantQuery(tx.Model(&UserSubscription{}), owner.tenantID).
 				Where("user_id = ? AND status = ? AND end_time > 0 AND end_time <= ?", userId, "active", now).
 				Updates(map[string]any{
 					"status":     "expired",
@@ -1194,7 +1305,7 @@ func ExpireDueSubscriptions(limit int) (int, error) {
 
 			// If there's an active upgraded subscription, keep current group.
 			var activeSub UserSubscription
-			activeQuery := tx.Where("user_id = ? AND status = ? AND end_time > ? AND upgrade_group <> ''",
+			activeQuery := SubscriptionTenantQuery(tx, owner.tenantID).Where("user_id = ? AND status = ? AND end_time > ? AND upgrade_group <> ''",
 				userId, "active", now).
 				Order("end_time desc, id desc").
 				Limit(1).
@@ -1206,7 +1317,7 @@ func ExpireDueSubscriptions(limit int) (int, error) {
 			// Find the most recently expired subscription that defines a group transition
 			// (an explicit downgrade target or an upgrade snapshot to revert).
 			var lastExpired UserSubscription
-			expiredQuery := tx.Where("user_id = ? AND status = ? AND (downgrade_group <> '' OR upgrade_group <> '')",
+			expiredQuery := SubscriptionTenantQuery(tx, owner.tenantID).Where("user_id = ? AND status = ? AND (downgrade_group <> '' OR upgrade_group <> '')",
 				userId, "expired").
 				Order("end_time desc, id desc").
 				Limit(1).
@@ -1214,7 +1325,7 @@ func ExpireDueSubscriptions(limit int) (int, error) {
 			if expiredQuery.Error != nil || expiredQuery.RowsAffected == 0 {
 				return nil
 			}
-			currentGroup, err := getUserGroupByIdTx(tx, userId)
+			currentGroup, err := getUserGroupByIdTx(tx, userId, owner.tenantID)
 			if err != nil {
 				return err
 			}
@@ -1236,8 +1347,7 @@ func ExpireDueSubscriptions(limit int) (int, error) {
 			if target == "" || target == currentGroup {
 				return nil
 			}
-			if err := tx.Model(&User{}).Where("id = ?", userId).
-				Update("group", target).Error; err != nil {
+			if err := updateSubscriptionUserGroup(tx, owner.tenantID, userId, target); err != nil {
 				return err
 			}
 			cacheGroup = target
@@ -1255,8 +1365,9 @@ func ExpireDueSubscriptions(limit int) (int, error) {
 
 // SubscriptionPreConsumeRecord stores idempotent pre-consume operations per request.
 type SubscriptionPreConsumeRecord struct {
+	TenantID           int    `json:"-" gorm:"not null;default:0;uniqueIndex:idx_subscription_tenant_request,priority:1"`
 	Id                 int    `json:"id"`
-	RequestId          string `json:"request_id" gorm:"type:varchar(64);uniqueIndex"`
+	RequestId          string `json:"request_id" gorm:"type:varchar(64);uniqueIndex:idx_subscription_tenant_request,priority:2"`
 	UserId             int    `json:"user_id" gorm:"index"`
 	UserSubscriptionId int    `json:"user_subscription_id" gorm:"index"`
 	PreConsumed        int64  `json:"pre_consumed" gorm:"type:bigint;not null;default:0"`
@@ -1314,7 +1425,8 @@ func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, pl
 }
 
 // PreConsumeUserSubscription pre-consumes from any active subscription total quota.
-func PreConsumeUserSubscription(requestId string, userId int, modelName string, quotaType int, amount int64) (*SubscriptionPreConsumeResult, error) {
+func PreConsumeUserSubscription(requestId string, userId int, modelName string, quotaType int, amount int64, tenantIDs ...int) (*SubscriptionPreConsumeResult, error) {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if userId <= 0 {
 		return nil, errors.New("invalid userId")
 	}
@@ -1329,17 +1441,25 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 	returnValue := &SubscriptionPreConsumeResult{}
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		// Serialize requests for the same wallet before checking idempotency.
+		var user User
+		if err := lockForUpdate(tx).Select("id").First(&user, userId).Error; err != nil {
+			return err
+		}
 		var existing SubscriptionPreConsumeRecord
-		query := tx.Where("request_id = ?", requestId).Limit(1).Find(&existing)
+		query := SubscriptionTenantQuery(tx, tenantID).Where("request_id = ?", requestId).Limit(1).Find(&existing)
 		if query.Error != nil {
 			return query.Error
 		}
 		if query.RowsAffected > 0 {
+			if existing.UserId != userId {
+				return errors.New("subscription request owner mismatch")
+			}
 			if existing.Status == "refunded" {
 				return errors.New("subscription pre-consume already refunded")
 			}
 			var sub UserSubscription
-			if err := tx.Where("id = ?", existing.UserSubscriptionId).First(&sub).Error; err != nil {
+			if err := SubscriptionTenantQuery(tx, tenantID).Where("id = ? AND user_id = ?", existing.UserSubscriptionId, userId).First(&sub).Error; err != nil {
 				return err
 			}
 			returnValue.UserSubscriptionId = sub.Id
@@ -1351,7 +1471,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 		}
 
 		var subs []UserSubscription
-		if err := lockForUpdate(tx).
+		if err := SubscriptionTenantQuery(lockForUpdate(tx), tenantID).
 			Where("user_id = ? AND status = ? AND end_time > ?", userId, "active", now).
 			Order("end_time asc, id asc").
 			Find(&subs).Error; err != nil {
@@ -1362,7 +1482,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 		}
 		for _, candidate := range subs {
 			sub := candidate
-			plan, err := getSubscriptionPlanByIdTx(tx, sub.PlanId)
+			plan, err := getSubscriptionPlanByIdTx(tx, sub.PlanId, sub.TenantID)
 			if err != nil {
 				return err
 			}
@@ -1377,6 +1497,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 				}
 			}
 			record := &SubscriptionPreConsumeRecord{
+				TenantID:           resolveEffectiveTenantID(tx, tenantID),
 				RequestId:          requestId,
 				UserId:             userId,
 				UserSubscriptionId: sub.Id,
@@ -1384,18 +1505,6 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 				Status:             "consumed",
 			}
 			if err := tx.Create(record).Error; err != nil {
-				var dup SubscriptionPreConsumeRecord
-				if err2 := tx.Where("request_id = ?", requestId).First(&dup).Error; err2 == nil {
-					if dup.Status == "refunded" {
-						return errors.New("subscription pre-consume already refunded")
-					}
-					returnValue.UserSubscriptionId = sub.Id
-					returnValue.PreConsumed = dup.PreConsumed
-					returnValue.AmountTotal = sub.AmountTotal
-					returnValue.AmountUsedBefore = sub.AmountUsed
-					returnValue.AmountUsedAfter = sub.AmountUsed
-					return nil
-				}
 				return err
 			}
 			sub.AmountUsed += amount
@@ -1418,13 +1527,14 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 }
 
 // RefundSubscriptionPreConsume is idempotent and refunds pre-consumed subscription quota by requestId.
-func RefundSubscriptionPreConsume(requestId string) error {
+func RefundSubscriptionPreConsume(requestId string, tenantIDs ...int) error {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if strings.TrimSpace(requestId) == "" {
 		return errors.New("requestId is empty")
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var record SubscriptionPreConsumeRecord
-		if err := lockForUpdate(tx).
+		if err := SubscriptionTenantQuery(lockForUpdate(tx), tenantID).
 			Where("request_id = ?", requestId).First(&record).Error; err != nil {
 			return err
 		}
@@ -1435,7 +1545,11 @@ func RefundSubscriptionPreConsume(requestId string) error {
 			record.Status = "refunded"
 			return tx.Save(&record).Error
 		}
-		if err := PostConsumeUserSubscriptionDelta(record.UserSubscriptionId, -record.PreConsumed); err != nil {
+		var sub UserSubscription
+		if err := SubscriptionTenantQuery(lockForUpdate(tx), tenantID).Where("id = ? AND user_id = ?", record.UserSubscriptionId, record.UserId).First(&sub).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&sub).Update("amount_used", max(sub.AmountUsed-record.PreConsumed, 0)).Error; err != nil {
 			return err
 		}
 		record.Status = "refunded"
@@ -1462,7 +1576,7 @@ func ResetDueSubscriptions(limit int) (int, error) {
 	resetCount := 0
 	for _, sub := range subs {
 		subCopy := sub
-		plan, err := getSubscriptionPlanByIdTx(nil, sub.PlanId)
+		plan, err := getSubscriptionPlanByIdTx(nil, sub.PlanId, sub.TenantID)
 		if err != nil || plan == nil {
 			continue
 		}
@@ -1501,19 +1615,20 @@ type SubscriptionPlanInfo struct {
 	PlanTitle string
 }
 
-func GetSubscriptionPlanInfoByUserSubscriptionId(userSubscriptionId int) (*SubscriptionPlanInfo, error) {
+func GetSubscriptionPlanInfoByUserSubscriptionId(userSubscriptionId int, tenantIDs ...int) (*SubscriptionPlanInfo, error) {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if userSubscriptionId <= 0 {
 		return nil, errors.New("invalid userSubscriptionId")
 	}
-	cacheKey := fmt.Sprintf("sub:%d", userSubscriptionId)
+	cacheKey := fmt.Sprintf("tenant:%d:sub:%d", tenantID, userSubscriptionId)
 	if cached, found, err := getSubscriptionPlanInfoCache().Get(cacheKey); err == nil && found {
 		return &cached, nil
 	}
 	var sub UserSubscription
-	if err := DB.Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
+	if err := SubscriptionTenantQuery(DB, tenantID).Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
 		return nil, err
 	}
-	plan, err := getSubscriptionPlanByIdTx(nil, sub.PlanId)
+	plan, err := getSubscriptionPlanByIdTx(nil, sub.PlanId, sub.TenantID)
 	if err != nil {
 		return nil, err
 	}
@@ -1526,7 +1641,8 @@ func GetSubscriptionPlanInfoByUserSubscriptionId(userSubscriptionId int) (*Subsc
 }
 
 // Update subscription used amount by delta (positive consume more, negative refund).
-func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error {
+func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64, tenantIDs ...int) error {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if userSubscriptionId <= 0 {
 		return errors.New("invalid userSubscriptionId")
 	}
@@ -1535,7 +1651,7 @@ func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var sub UserSubscription
-		if err := lockForUpdate(tx).
+		if err := SubscriptionTenantQuery(lockForUpdate(tx), tenantID).
 			Where("id = ?", userSubscriptionId).
 			First(&sub).Error; err != nil {
 			return err
@@ -1555,7 +1671,8 @@ func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error
 // a positive delta that exceeds the remaining allowance fills the subscription
 // to AmountTotal and logs the uncovered part so subsequent requests do not keep
 // passing small pre-consumes on an unexhausted plan.
-func SettleUserSubscriptionDelta(userSubscriptionId int, delta int64) (applied int64, err error) {
+func SettleUserSubscriptionDelta(userSubscriptionId int, delta int64, tenantIDs ...int) (applied int64, err error) {
+	tenantID := subscriptionTenantID(tenantIDs)
 	if userSubscriptionId <= 0 {
 		return 0, errors.New("invalid userSubscriptionId")
 	}
@@ -1564,7 +1681,7 @@ func SettleUserSubscriptionDelta(userSubscriptionId int, delta int64) (applied i
 	}
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		var sub UserSubscription
-		if err := lockForUpdate(tx).
+		if err := SubscriptionTenantQuery(lockForUpdate(tx), tenantID).
 			Where("id = ?", userSubscriptionId).
 			First(&sub).Error; err != nil {
 			return err

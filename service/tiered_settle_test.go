@@ -1193,10 +1193,12 @@ func TestBillingSessionUsesTheRequestTenantWallet(t *testing.T) {
 			}
 			t.Setenv("TEST_TASK_DB_DIALECT", string(dialect.kind))
 			db := useProviderPluginDatabase(t)
-			t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(&model.TenantUserAccount{}, &model.Tenant{})) })
+			t.Cleanup(func() {
+				require.NoError(t, db.Migrator().DropTable(&model.UserSubscription{}, &model.TenantUserAccount{}, &model.Tenant{}))
+			})
 			const userID = 703
 			seedUser(t, userID, 500)
-			require.NoError(t, model.DB.AutoMigrate(&model.Tenant{}, &model.TenantUserAccount{}))
+			require.NoError(t, model.DB.AutoMigrate(&model.Tenant{}, &model.TenantUserAccount{}, &model.UserSubscription{}))
 			alpha := model.Tenant{Slug: "billing-alpha", Name: "Alpha", Status: common.UserStatusEnabled}
 			beta := model.Tenant{Slug: "billing-beta", Name: "Beta", Status: common.UserStatusEnabled}
 			require.NoError(t, model.DB.Create(&alpha).Error)
