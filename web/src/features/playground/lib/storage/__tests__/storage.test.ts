@@ -107,3 +107,26 @@ test('storage calls without a signed-in user do not persist shared data', () => 
   expect(loadParameterEnabled()).toEqual({})
   expect(localStorage.length).toBe(0)
 })
+
+test('isolates config, messages and parameter toggles across tenants for the same user', () => {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'A', role: 1 })
+  window.history.replaceState({}, '', '/playground?tenant=alpha')
+  saveConfig({ model: 'alpha-model', group: 'vip' })
+  saveMessages(messages)
+  saveParameterEnabled({ temperature: true })
+
+  window.history.replaceState({}, '', '/playground?tenant=beta')
+  expect(loadConfig()).toEqual({})
+  expect(loadMessages()).toBeNull()
+  expect(loadParameterEnabled()).toEqual({})
+  saveConfig({ model: 'beta-model', group: 'default' })
+  saveMessages([])
+  saveParameterEnabled({ temperature: false })
+
+  window.history.replaceState({}, '', '/playground?tenant=alpha')
+  expect(loadConfig()).toEqual({ model: 'alpha-model', group: 'vip' })
+  expect(loadMessages()).toEqual(messages)
+  expect(loadParameterEnabled()).toEqual({ temperature: true })
+
+  window.history.replaceState({}, '', '/playground')
+})

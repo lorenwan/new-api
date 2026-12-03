@@ -29,6 +29,7 @@ import { Label } from '@/components/ui/label'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { getUserModels } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { readCachedStatus } from '@/lib/status-query'
 import { getCurrentTenantKey } from '@/lib/tenant'
 
 const APP_CONFIGS = {
@@ -57,14 +58,9 @@ const APP_CONFIGS = {
 type AppType = keyof typeof APP_CONFIGS
 
 function getServerAddress(): string {
-  try {
-    const raw = localStorage.getItem('status')
-    if (raw) {
-      const status = JSON.parse(raw)
-      if (status.server_address) return status.server_address
-    }
-  } catch {
-    /* empty */
+  const status = readCachedStatus()
+  if (typeof status?.server_address === 'string' && status.server_address) {
+    return status.server_address
   }
   return window.location.origin
 }

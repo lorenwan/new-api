@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 )
 
@@ -15,14 +16,18 @@ type headerNavAccess struct {
 }
 
 func getHeaderNavAccess(module string) headerNavAccess {
+	common.OptionMapRWMutex.RLock()
+	raw := common.OptionMap["HeaderNavModules"]
+	common.OptionMapRWMutex.RUnlock()
+
+	return parseHeaderNavModuleRaw(raw, module)
+}
+
+func parseHeaderNavModuleRaw(raw string, module string) headerNavAccess {
 	fallback := headerNavAccess{
 		Enabled:     true,
 		RequireAuth: false,
 	}
-
-	common.OptionMapRWMutex.RLock()
-	raw := common.OptionMap["HeaderNavModules"]
-	common.OptionMapRWMutex.RUnlock()
 
 	if strings.TrimSpace(raw) == "" {
 		return fallback
@@ -34,6 +39,51 @@ func getHeaderNavAccess(module string) headerNavAccess {
 	}
 
 	return parseHeaderNavAccess(parsed[module], fallback)
+}
+
+func resolveHeaderNavAccess(c *gin.Context, module string) (headerNavAccess, bool) {
+	if c == nil || model.DB == nil {
+		return getHeaderNavAccess(module), true
+	}
+
+	var tenant *model.Tenant
+	if raw, ok := c.Get("tenant_scope"); ok {
+		scope := raw.(TenantScope)
+		tenant = &scope.Tenant
+	} else if slug, explicit := c.GetQuery("tenant"); explicit {
+		var resolved model.Tenant
+		if err := model.DB.Where("slug = ? AND status = ?", slug, common.UserStatusEnabled).First(&resolved).Error; err != nil {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"code":    "TENANT_ACCESS_DENIED",
+				"message": "Tenant access denied",
+			})
+			return headerNavAccess{}, false
+		}
+		tenant = &resolved
+	}
+
+	if tenant == nil {
+		return getHeaderNavAccess(module), true
+	}
+
+	values, err := model.TenantOptions(tenant.ID)
+	if err != nil {
+		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
+			"success": false,
+			"message": err.Error(),
+		})
+		return headerNavAccess{}, false
+	}
+
+	if raw, ok := values["HeaderNavModules"]; ok {
+		return parseHeaderNavModuleRaw(raw, module), true
+	}
+	if tenant.Slug != "default" {
+		// Non-default tenants without a stored HeaderNavModules row use program defaults.
+		return headerNavAccess{Enabled: true, RequireAuth: false}, true
+	}
+	return getHeaderNavAccess(module), true
 }
 
 func parseHeaderNavAccess(raw any, fallback headerNavAccess) headerNavAccess {
@@ -103,7 +153,10 @@ func parseHeaderNavBool(value any, fallback bool) bool {
 
 func HeaderNavModuleAuth(module string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		access := getHeaderNavAccess(module)
+		access, ok := resolveHeaderNavAccess(c, module)
+		if !ok {
+			return
+		}
 		if !access.Enabled {
 			// Keep root pricing management available without reopening the public model square.
 			if module == "pricing" && c.GetHeader("Authorization") != "" {
@@ -129,7 +182,10 @@ func HeaderNavModuleAuth(module string) gin.HandlerFunc {
 
 func HeaderNavModulePublicOrUserAuth(module string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		access := getHeaderNavAccess(module)
+		access, ok := resolveHeaderNavAccess(c, module)
+		if !ok {
+			return
+		}
 		if !access.Enabled || access.RequireAuth {
 			UserAuth()(c)
 			return

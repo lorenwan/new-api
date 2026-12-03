@@ -18,7 +18,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { QueryClient } from '@tanstack/react-query'
 
-import { readCachedStatus, statusQueryOptions } from '@/lib/status-query'
+import { getStatusQueryOptions, readCachedStatus } from '@/lib/status-query'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 export type ModuleAccess = { enabled: boolean; requireAuth: boolean }
 
@@ -164,29 +165,20 @@ export function getModuleAccessFromStatus(
  * item. Never issues a request; use {@link getModuleAccessForGuard} when the
  * caller can await.
  */
-export function getModuleAccess(module: HeaderNavModule): ModuleAccess {
-  return getModuleAccessFromStatus(readCachedStatus(), module)
+export function getModuleAccess(
+  module: HeaderNavModule,
+  tenantKey = getCurrentTenantKey()
+): ModuleAccess {
+  return getModuleAccessFromStatus(readCachedStatus(tenantKey), module)
 }
 
-/**
- * Resolve module access for a router `beforeLoad` guard.
- *
- * Reads through the shared `['status']` cache, so a guard on a fresh page load
- * reuses the request already started during boot instead of issuing its own.
- *
- * Fresh entries resolve immediately. Stale or invalidated entries await a
- * shared refresh before deciding navigation; a background refresh cannot undo
- * a redirect already made by a guard. The backend still authorizes requests.
- *
- * On failure this fails closed, reporting the module as disabled and
- * auth-required.
- */
 export async function getModuleAccessForGuard(
   queryClient: QueryClient,
-  module: HeaderNavModule
+  module: HeaderNavModule,
+  tenantKey = getCurrentTenantKey()
 ): Promise<ModuleAccess> {
   try {
-    const status = await queryClient.fetchQuery(statusQueryOptions)
+    const status = await queryClient.fetchQuery(getStatusQueryOptions(tenantKey))
     return getModuleAccessFromStatus(status, module)
   } catch {
     return { enabled: false, requireAuth: true }
@@ -201,9 +193,10 @@ export async function getModuleAccessForGuard(
  */
 export function isSidebarModuleEnabled(
   section: string,
-  module: string
+  module: string,
+  tenantKey = getCurrentTenantKey()
 ): boolean {
-  const status = readCachedStatus()
+  const status = readCachedStatus(tenantKey)
   if (!status) return true
 
   const raw = status.SidebarModulesAdmin

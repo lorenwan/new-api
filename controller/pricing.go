@@ -6,10 +6,10 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 )
@@ -39,18 +39,40 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 	return filtered
 }
 
+func resolvePublicUserGroup(c *gin.Context, tenantID int, isDefault bool) string {
+	if isDefault {
+		return common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	}
+	if raw, ok := c.Get("tenant_scope"); ok {
+		scope := raw.(middleware.TenantScope)
+		return scope.Group
+	}
+	if userID := c.GetInt("id"); userID > 0 && model.DB != nil {
+		var membership model.TenantMembership
+		if err := model.DB.Where("tenant_id = ? AND user_id = ? AND status = ?", tenantID, userID, common.UserStatusEnabled).First(&membership).Error; err == nil {
+			return membership.Group
+		}
+	}
+	return ""
+}
+
 func GetPricing(c *gin.Context) {
-	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-	usableGroup := service.GetUserUsableGroups(userGroup)
-	pricing := filterPricingByUsableGroups(model.GetPricing(), usableGroup)
-	groupRatio := ratio_setting.GetGroupRatioCopy()
+	tenantID, isDefault, err := resolvePublicTenant(c)
+	if err != nil {
+		return
+	}
+	userGroup := resolvePublicUserGroup(c, tenantID, isDefault)
+	usableGroup := service.GetUserUsableGroupsForTenant(tenantID, isDefault, userGroup)
+	pricing := filterPricingByUsableGroups(model.GetPricingForTenant(tenantID, isDefault), usableGroup)
+	groupRatio := service.GetGroupRatioCopyForTenant(tenantID, isDefault)
+	groupSettings, settingsErr := model.GetTenantGroupSettings(tenantID, isDefault)
 	for group := range groupRatio {
 		if _, ok := usableGroup[group]; !ok {
 			delete(groupRatio, group)
 			continue
 		}
-		if userGroup != "" {
-			if ratio, ok := ratio_setting.GetGroupGroupRatio(userGroup, group); ok {
+		if userGroup != "" && settingsErr == nil && groupSettings != nil {
+			if ratio, ok := groupSettings.GroupGroupRatios[userGroup][group]; ok {
 				groupRatio[group] = ratio
 			}
 		}
@@ -59,12 +81,12 @@ func GetPricing(c *gin.Context) {
 	c.JSON(200, gin.H{
 		"success":            true,
 		"data":               pricing,
-		"vendors":            model.GetVendors(),
+		"vendors":            model.GetVendorsForTenant(tenantID, isDefault),
 		"group_ratio":        groupRatio,
 		"usable_group":       usableGroup,
-		"supported_endpoint": model.GetSupportedEndpointMap(),
-		"auto_groups":        service.GetUserAutoGroup(userGroup),
-		"model_order":        service.BuildModelSquareOrder(pricing, reportingTenant(c)),
+		"supported_endpoint": model.GetSupportedEndpointMapForTenant(tenantID, isDefault),
+		"auto_groups":        service.GetUserAutoGroupForTenant(tenantID, isDefault, userGroup),
+		"model_order":        service.BuildModelSquareOrder(pricing, model.TenantQueryScope{TenantID: tenantID, IsDefault: isDefault}),
 		"pricing_version":    "a42d372ccf0b5dd13ecf71203521f9d2",
 	})
 }

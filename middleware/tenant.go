@@ -84,6 +84,7 @@ func isTenantCatalogRoute(c *gin.Context) bool {
 	}
 	switch path {
 	case "/api/models",
+		"/api/pricing",
 		"/api/user/groups",
 		"/api/user/self/groups",
 		"/api/user/models",
