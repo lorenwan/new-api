@@ -264,3 +264,59 @@ func TestLegacyPATCannotReadNonDefaultTenantSelf(t *testing.T) {
 	engine.ServeHTTP(recorder, req)
 	assert.Equal(t, http.StatusForbidden, recorder.Code)
 }
+
+func TestTenantRootManagesOwnTenantSettingsOnly(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.UserSession{}, &model.UserAccessToken{}, &model.AuditLog{}, &model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}, &model.TenantOption{}, &model.Option{}, &model.SystemTask{}))
+	require.NoError(t, model.DB.Create(&model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, model.DB.Create(&model.Tenant{Slug: "acme", Name: "Acme", Status: common.UserStatusEnabled}).Error)
+	member := model.User{Username: "acme-root", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "acme01"}
+	require.NoError(t, model.DB.Create(&member).Error)
+	require.NoError(t, model.DB.Create(&model.TenantMembership{TenantID: 2, UserID: member.Id, Role: common.RoleRootUser, Group: "default", Status: common.UserStatusEnabled}).Error)
+	bundle, err := service.CreateLoginSession(member.Id, "password", "127.0.0.1", "tenant-test")
+	require.NoError(t, err)
+	engine := gin.New()
+	SetApiRouter(engine)
+	auth := "Bearer " + bundle.AccessToken
+
+	put := func(url, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, url, strings.NewReader(body))
+		req.Header.Set("Authorization", auth)
+		req.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, req)
+		return recorder
+	}
+
+	// The tenant Root manages the settings of the assigned tenant.
+	recorder := put("/api/option/?tenant=acme", `{"key":"Notice","value":"Acme notice"}`)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), `"success":true`)
+	req := httptest.NewRequest(http.MethodGet, "/api/option/?tenant=acme", nil)
+	req.Header.Set("Authorization", auth)
+	recorder = httptest.NewRecorder()
+	engine.ServeHTTP(recorder, req)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), "Acme notice")
+
+	// Other tenants and the platform scope stay out of reach.
+	recorder = put("/api/option/?tenant=default", `{"key":"Notice","value":"wrong"}`)
+	assert.Equal(t, http.StatusForbidden, recorder.Code)
+	recorder = put("/api/option/?tenant=acme&scope=platform", `{"key":"SystemName","value":"wrong"}`)
+	assert.Equal(t, http.StatusForbidden, recorder.Code)
+	recorder = put("/api/option/", `{"key":"SystemName","value":"wrong"}`)
+	assert.Equal(t, http.StatusForbidden, recorder.Code)
+
+	// The platform Root keeps managing platform settings.
+	root := model.User{Username: "platform-root", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "root01"}
+	require.NoError(t, model.DB.Create(&root).Error)
+	rootBundle, err := service.CreateLoginSession(root.Id, "password", "127.0.0.1", "tenant-test")
+	require.NoError(t, err)
+	req = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(`{"key":"SystemName","value":"Platform"}`))
+	req.Header.Set("Authorization", "Bearer "+rootBundle.AccessToken)
+	req.Header.Set("Content-Type", "application/json")
+	recorder = httptest.NewRecorder()
+	engine.ServeHTTP(recorder, req)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	assert.Contains(t, recorder.Body.String(), `"success":true`)
+}
