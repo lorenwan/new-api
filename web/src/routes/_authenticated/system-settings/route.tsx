@@ -19,8 +19,18 @@ For commercial licensing, please contact support@quantumnous.com
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { SystemSettings } from '@/features/system-settings'
+import { isTenantSettingsSectionPath } from '@/features/system-settings/option-scope'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
+
+const SETTINGS_ENTRY_PATHS = new Set([
+  '/system-settings',
+  '/system-settings/',
+  '/system-settings/site',
+  '/system-settings/site/',
+  '/system-settings/content',
+  '/system-settings/content/',
+])
 
 export const Route = createFileRoute('/_authenticated/system-settings')({
   beforeLoad: ({ location }) => {
@@ -33,13 +43,8 @@ export const Route = createFileRoute('/_authenticated/system-settings')({
     }
     if (
       auth.user.platform_root === false &&
-      ![
-        '/system-settings',
-        '/system-settings/',
-        '/system-settings/site',
-        '/system-settings/site/',
-        '/system-settings/site/notice',
-      ].includes(location.pathname)
+      !SETTINGS_ENTRY_PATHS.has(location.pathname) &&
+      !isTenantSettingsSectionPath(location.pathname)
     ) {
       throw redirect({ to: '/403' })
     }
