@@ -610,6 +610,7 @@ describe('model cards', () => {
           'perf-metrics-summary',
           24,
           ['example-model'],
+          'default',
         ])?.status
       ).toBe('error')
     )

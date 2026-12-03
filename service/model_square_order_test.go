@@ -28,7 +28,7 @@ func TestBuildModelSquareOrder(t *testing.T) {
 		model.DB = previousDB
 		*operation_setting.GetModelSquareSetting() = previousOrder
 		common.DataExportEnabled = previousDataExport
-		modelUsageCache = map[int]modelUsageCacheItem{}
+		modelUsageCache = map[string]modelUsageCacheItem{}
 		_ = sqlDB.Close()
 	})
 
@@ -99,7 +99,7 @@ func TestBuildModelSquareOrder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			*operation_setting.GetModelSquareSetting() = tc.setting
 			common.DataExportEnabled = tc.dataExport
-			modelUsageCache = map[int]modelUsageCacheItem{}
+			modelUsageCache = map[string]modelUsageCacheItem{}
 
 			assert.Equal(t, tc.want, BuildModelSquareOrder(pricing))
 		})

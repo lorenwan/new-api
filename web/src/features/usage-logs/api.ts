@@ -101,6 +101,12 @@ export async function exportLogs(
   const queryParams = buildQueryParams(
     params as unknown as Record<string, unknown>
   )
+  if (typeof window !== 'undefined' && !queryParams.has('tenant')) {
+    const tenant = new URLSearchParams(window.location.search).get('tenant')
+    if (tenant) {
+      queryParams.set('tenant', tenant)
+    }
+  }
   const response = await fetch(
     `${buildApiPath('/api/log', isAdmin)}/export?${queryParams}`,
     {

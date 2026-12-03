@@ -393,6 +393,11 @@ func migrateDB() error {
 	if err != nil {
 		return err
 	}
+	if DB.Migrator().HasIndex(&PerfMetric{}, "idx_perf_model_group_bucket") {
+		if err := DB.Migrator().DropIndex(&PerfMetric{}, "idx_perf_model_group_bucket"); err != nil {
+			return err
+		}
+	}
 	if DB.Migrator().HasIndex(&Checkin{}, "idx_user_checkin_date") {
 		if err := DB.Migrator().DropIndex(&Checkin{}, "idx_user_checkin_date"); err != nil {
 			return err

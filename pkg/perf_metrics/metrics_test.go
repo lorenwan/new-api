@@ -352,6 +352,28 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 				assert.Equal(t, history.RecentSuccessSeries["history-hot"], persisted.RecentSuccessSeries["history-hot"])
 			})
 
+			t.Run("tenant buckets isolate hot samples and persisted flushes", func(t *testing.T) {
+				for _, tenantID := range []int{9101, 9102} {
+					bucket := &atomicBucket{}
+					bucket.add(Sample{TenantID: tenantID, Success: tenantID == 9101, LatencyMs: int64(tenantID)})
+					hotBuckets.Store(bucketKey{tenantID: tenantID, model: "tenant-model", group: "a", bucketTs: hour}, bucket)
+				}
+				for range 2 {
+					for _, tenantID := range []int{9101, 9102} {
+						scope := model.TenantQueryScope{TenantID: tenantID}
+						result, err := Query(QueryParams{Tenant: scope, Model: "tenant-model", Group: "a", Hours: 24})
+						require.NoError(t, err)
+						require.NotNil(t, result.Summary)
+						assert.EqualValues(t, tenantID, result.Summary.AvgLatencyMs)
+						summary, err := QuerySummaryAllForTenant(scope, 24, []string{"a"}, "tenant-model")
+						require.NoError(t, err)
+						require.Len(t, summary.Models, 1)
+						assert.EqualValues(t, 1, summary.Models[0].RequestCount)
+					}
+					flushCompletedBuckets()
+				}
+			})
+
 			t.Run("recent history stops at the 7 day boundary even with fewer than 24 samples", func(t *testing.T) {
 				historyStart, _ := queryWindow(now, 7*24)
 				for _, row := range []model.PerfMetric{

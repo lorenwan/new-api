@@ -14,7 +14,7 @@ import (
 func RejectUnmigratedTenantRoutes() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		tenant, hasTenant := c.GetQuery("tenant")
-		if hasTenant && (isGlobalUserSecurityRoute(c) || c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && !isTenantWalletRoute(c) && !isTenantCatalogRoute(c) && !isTenantRequestPluginRoute(c) && !isTenantTokenRoute(c) && !isTenantRewardRoute(c) && !isTenantPaymentRoute(c) && c.FullPath() != "/api/notice" && c.FullPath() != "/api/status" && tenant != "default")) {
+		if hasTenant && (isGlobalUserSecurityRoute(c) || c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && !isTenantWalletRoute(c) && !isTenantCatalogRoute(c) && !isTenantRequestPluginRoute(c) && !isTenantTokenRoute(c) && !isTenantRewardRoute(c) && !isTenantPaymentRoute(c) && !isTenantReportingRoute(c) && c.FullPath() != "/api/notice" && c.FullPath() != "/api/status" && tenant != "default")) {
 			abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
 			return
 		}
@@ -55,7 +55,7 @@ func isGlobalAccountRoute(c *gin.Context) bool {
 
 // Legacy tenant-owned routes bind to the default tenant until migrated.
 func requiresTenantScope(c *gin.Context) bool {
-	if isTenantUserManagementRoute(c) || isTenantRequestPluginRoute(c) {
+	if isTenantUserManagementRoute(c) || isTenantRequestPluginRoute(c) || (strings.HasPrefix(c.FullPath(), "/api/audit") && c.Query("tenant") != "") {
 		return true
 	}
 	path := c.FullPath()
@@ -193,4 +193,9 @@ func isGlobalUserSecurityRoute(c *gin.Context) bool {
 // Tenant request processing can use installed plugins without managing their installation.
 func isTenantRequestPluginRoute(c *gin.Context) bool {
 	return strings.HasPrefix(c.FullPath(), "/api/request_plugin/") || (c.FullPath() == "/api/task_plugin_options" && c.Request.Method == http.MethodGet)
+}
+
+func isTenantReportingRoute(c *gin.Context) bool {
+	path := c.FullPath()
+	return strings.HasPrefix(path, "/api/log/") || strings.HasPrefix(path, "/api/data/") || strings.HasPrefix(path, "/api/audit") || strings.HasPrefix(path, "/api/perf-metrics") || path == "/api/rankings"
 }

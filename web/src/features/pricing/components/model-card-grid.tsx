@@ -24,6 +24,7 @@ import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { getPerfMetricsSummary } from '@/features/performance-metrics/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 import { DEFAULT_PRICING_PAGE_SIZE, DEFAULT_TOKEN_UNIT } from '../constants'
 import type { PricingModel, TokenUnit } from '../types'
@@ -56,7 +57,7 @@ export const ModelCardGrid = memo(function ModelCardGrid(
   }, [currentPage, pageSize, props.models])
   const recentModels = pagedModels.map((model) => model.model_name || '')
   const perfQuery = useQuery({
-    queryKey: ['perf-metrics-summary', 24, recentModels],
+    queryKey: ['perf-metrics-summary', 24, recentModels, getCurrentTenantKey()],
     queryFn: async () =>
       requireServerSuccess(await getPerfMetricsSummary(24, recentModels)),
     enabled: recentModels.length > 0,

@@ -31,6 +31,7 @@ import { useStatus } from '@/hooks/use-status'
 import { getCurrencyLabel, isCurrencyDisplayEnabled } from '@/lib/currency'
 import { formatNumber, formatQuota } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { computeTimeRange } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
@@ -154,6 +155,7 @@ export function SummaryCards() {
       'summary-sparklines',
       summaryTimeRange.start_timestamp,
       summaryTimeRange.end_timestamp,
+      getCurrentTenantKey(),
     ],
     queryFn: async () =>
       requireServerSuccess(

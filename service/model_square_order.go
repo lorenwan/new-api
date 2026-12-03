@@ -2,6 +2,7 @@ package service
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -28,42 +29,43 @@ type modelUsageCacheItem struct {
 
 var (
 	modelUsageCacheMu sync.Mutex
-	modelUsageCache   = map[int]modelUsageCacheItem{}
+	modelUsageCache   = map[string]modelUsageCacheItem{}
 )
 
 // GetModelUsageTotals returns each model's usage over the last days, cached
 // like the rankings. Without dashboard data there is no usage.
-func GetModelUsageTotals(days int) ([]model.ModelUsageTotal, error) {
+func GetModelUsageTotals(days int, scopes ...model.TenantQueryScope) ([]model.ModelUsageTotal, error) {
 	if !common.DataExportEnabled {
 		return nil, nil
 	}
+	cacheKey := fmt.Sprintf("%d:%v", days, scopes)
 	now := time.Now()
 	modelUsageCacheMu.Lock()
-	item, ok := modelUsageCache[days]
+	item, ok := modelUsageCache[cacheKey]
 	modelUsageCacheMu.Unlock()
 	if ok && now.Before(item.expiresAt) {
 		return item.totals, nil
 	}
 
-	totals, err := model.GetModelUsageTotals(now.AddDate(0, 0, -days).Unix(), now.Unix())
+	totals, err := model.GetModelUsageTotals(now.AddDate(0, 0, -days).Unix(), now.Unix(), scopes...)
 	if err != nil {
 		return nil, err
 	}
 	modelUsageCacheMu.Lock()
-	modelUsageCache[days] = modelUsageCacheItem{expiresAt: now.Add(rankingCacheTTL), totals: totals}
+	modelUsageCache[cacheKey] = modelUsageCacheItem{expiresAt: now.Add(rankingCacheTTL), totals: totals}
 	modelUsageCacheMu.Unlock()
 	return totals, nil
 }
 
 // BuildModelSquareOrder orders the listed models for the model square sorts.
 // Names that are not listed are left out.
-func BuildModelSquareOrder(pricing []model.Pricing) ModelSquareOrder {
+func BuildModelSquareOrder(pricing []model.Pricing, scopes ...model.TenantQueryScope) ModelSquareOrder {
 	listed := make(map[string]struct{}, len(pricing))
 	for _, item := range pricing {
 		listed[item.ModelName] = struct{}{}
 	}
 	setting := operation_setting.GetModelSquareSetting()
-	totals, err := GetModelUsageTotals(setting.SortDays)
+	totals, err := GetModelUsageTotals(setting.SortDays, scopes...)
 	if err != nil {
 		common.SysError(common.LogText("failed to load model usage for the model square: %s", err.Error()))
 	}

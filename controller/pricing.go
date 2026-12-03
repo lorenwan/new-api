@@ -64,7 +64,7 @@ func GetPricing(c *gin.Context) {
 		"usable_group":       usableGroup,
 		"supported_endpoint": model.GetSupportedEndpointMap(),
 		"auto_groups":        service.GetUserAutoGroup(userGroup),
-		"model_order":        service.BuildModelSquareOrder(pricing),
+		"model_order":        service.BuildModelSquareOrder(pricing, reportingTenant(c)),
 		"pricing_version":    "a42d372ccf0b5dd13ecf71203521f9d2",
 	})
 }
@@ -88,6 +88,15 @@ func GetModelSquareUsage(c *gin.Context) {
 		return
 	}
 	dayCount, _ := strconv.Atoi(days)
+	totals, err := service.GetModelUsageTotals(dayCount, reportingTenant(c))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	usage := make(map[string]model.ModelUsageTotal, len(totals))
+	for _, total := range totals {
+		usage[total.ModelName] = total
+	}
 	if !isDefault {
 		models, _, err := model.SearchModelsWithChannelsForTenant(tenantID, isDefault, "", "", "", "", 0, -1)
 		if err != nil {
@@ -115,19 +124,12 @@ func GetModelSquareUsage(c *gin.Context) {
 				Icon:       item.Icon,
 				VendorName: vendorName,
 				VendorIcon: vendorIcon,
+				Requests:   usage[item.ModelName].Requests,
+				Tokens:     usage[item.ModelName].Tokens,
 			})
 		}
 		common.ApiSuccess(c, rows)
 		return
-	}
-	totals, err := service.GetModelUsageTotals(dayCount)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	usage := make(map[string]model.ModelUsageTotal, len(totals))
-	for _, total := range totals {
-		usage[total.ModelName] = total
 	}
 	pricing := model.GetPricing()
 	vendors := make(map[int]model.PricingVendor)
