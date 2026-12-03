@@ -329,6 +329,7 @@ func TestTenantPermissionsAreIsolated(t *testing.T) {
 	}))
 	require.NoError(t, ReloadPolicy())
 	assert.True(t, CanInTenant(1, 42, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, CanInTenant(1, 42, common.RoleCommonUser, ChannelSensitiveWrite))
 	assert.False(t, CanInTenant(2, 42, common.RoleAdminUser, ChannelSensitiveWrite))
 	assert.False(t, Can(42, common.RoleAdminUser, ChannelSensitiveWrite))
 	assert.True(t, TenantCapabilities(1, 42, common.RoleAdminUser)[ResourceChannel][ActionSensitiveWrite])
@@ -339,4 +340,18 @@ func TestTenantPermissionsAreIsolated(t *testing.T) {
 	}))
 	require.NoError(t, ReloadPolicy())
 	assert.True(t, CanInTenant(1, 42, common.RoleAdminUser, ChannelSensitiveWrite))
+}
+
+func TestTenantPermissionRevocationDoesNotWaitForPolicyReload(t *testing.T) {
+	db := newAuthzTestDB(t)
+	require.NoError(t, Init(db))
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return SetTenantUserPermissionsInTx(tx, 1, 42, PermissionsMap{ResourceChannel: {ActionSensitiveWrite: true}})
+	}))
+	require.NoError(t, ReloadPolicy())
+	assert.True(t, CanInTenant(1, 42, common.RoleAdminUser, ChannelSensitiveWrite))
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error { return ClearTenantUserPermissionsInTx(tx, 1, 42) }))
+	assert.False(t, CanInTenant(1, 42, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, TenantCapabilities(1, 42, common.RoleAdminUser)[ResourceChannel][ActionSensitiveWrite])
+	assert.Empty(t, ExplicitTenantUserOverrides(1, 42))
 }

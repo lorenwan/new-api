@@ -126,7 +126,11 @@ func ExplicitUserOverrides(userID int) PermissionsMap {
 }
 
 func ExplicitTenantUserOverrides(tenantID, userID int) PermissionsMap {
-	return explicitSubjectOverrides(TenantUserSubject(tenantID, userID))
+	overrides, err := tenantOverrides(TenantUserSubject(tenantID, userID), nil)
+	if err != nil {
+		return PermissionsMap{}
+	}
+	return overrides
 }
 
 func explicitSubjectOverrides(subject string) PermissionsMap {

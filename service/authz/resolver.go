@@ -1,6 +1,11 @@
 package authz
 
-import "slices"
+import (
+	"fmt"
+	"slices"
+
+	"github.com/QuantumNous/new-api/model"
+)
 
 import "github.com/casbin/casbin/v2"
 
@@ -13,7 +18,32 @@ func Can(userID int, systemRole int, permission Permission) bool {
 
 // CanInTenant resolves overrides only within the selected tenant.
 func CanInTenant(tenantID, userID, systemRole int, permission Permission) bool {
-	return canForSubject(TenantUserSubject(tenantID, userID), userID, systemRole, permission)
+	roles := resolveSubjectRoles(userID, systemRole)
+	if slices.ContainsFunc(roles, isSuperuserRole) {
+		return true
+	}
+	if len(roles) == 0 || !isKnownPermission(permission) {
+		return false
+	}
+	overrides, err := tenantOverrides(TenantUserSubject(tenantID, userID), &permission)
+	if err != nil {
+		return false
+	}
+	if actions, ok := overrides[permission.Resource]; ok {
+		if allowed, ok := actions[permission.Action]; ok {
+			return allowed
+		}
+	}
+	e := currentEnforcer()
+	if e == nil {
+		return false
+	}
+	for _, role := range roles {
+		if roleBaselineAllows(e, role, permission) {
+			return true
+		}
+	}
+	return false
 }
 
 func canForSubject(subject string, userID, systemRole int, permission Permission) bool {
@@ -50,7 +80,35 @@ func Capabilities(userID int, systemRole int) PermissionsMap {
 
 // TenantCapabilities returns the permissions applicable to one tenant.
 func TenantCapabilities(tenantID, userID, systemRole int) PermissionsMap {
-	return capabilitiesForSubject(TenantUserSubject(tenantID, userID), userID, systemRole)
+	roles := resolveSubjectRoles(userID, systemRole)
+	var overrides PermissionsMap
+	var err error
+	if !slices.ContainsFunc(roles, isSuperuserRole) {
+		overrides, err = tenantOverrides(TenantUserSubject(tenantID, userID), nil)
+	}
+	result := make(PermissionsMap, len(registry))
+	e := currentEnforcer()
+	for _, resource := range registry {
+		actions := make(map[string]bool, len(resource.Actions))
+		for _, action := range resource.Actions {
+			allowed := slices.ContainsFunc(roles, isSuperuserRole)
+			if !allowed && err == nil && e != nil {
+				if value, ok := overrides[resource.Resource][action.Action]; ok {
+					allowed = value
+				} else {
+					for _, role := range roles {
+						if roleBaselineAllows(e, role, Permission{Resource: resource.Resource, Action: action.Action}) {
+							allowed = true
+							break
+						}
+					}
+				}
+			}
+			actions[action.Action] = allowed
+		}
+		result[resource.Resource] = actions
+	}
+	return result
 }
 
 func capabilitiesForSubject(subject string, userID, systemRole int) PermissionsMap {
@@ -98,4 +156,40 @@ func policyEffect(policy []string) string {
 		return EffectAllow
 	}
 	return policy[3]
+}
+
+// tenantOverrides reads the durable policy so a removed grant cannot survive on
+// another node after a member is removed and rejoined.
+func tenantOverrides(subject string, permission *Permission) (PermissionsMap, error) {
+	e := currentEnforcer()
+	if e == nil {
+		return nil, fmt.Errorf("authz enforcer is not initialized")
+	}
+	adapter, ok := e.GetAdapter().(*gormAdapter)
+	if !ok {
+		return nil, fmt.Errorf("authz adapter is unavailable")
+	}
+	query := adapter.db.Where("ptype = ? AND v0 = ?", "p", subject)
+	if permission != nil {
+		query = query.Where("v1 = ? AND v2 = ?", permission.Resource, permission.Action)
+	}
+	var rules []model.CasbinRule
+	if err := query.Find(&rules).Error; err != nil {
+		return nil, err
+	}
+	result := PermissionsMap{}
+	for _, rule := range rules {
+		p := Permission{Resource: rule.V1, Action: rule.V2}
+		if !isKnownPermission(p) {
+			continue
+		}
+		if result[p.Resource] == nil {
+			result[p.Resource] = map[string]bool{}
+		}
+		allowed := (rule.V3 == "" || rule.V3 == EffectAllow) && (rule.V4 == "" || rule.V4 == "all") && rule.V5 == ""
+		if previous, exists := result[p.Resource][p.Action]; !exists || previous {
+			result[p.Resource][p.Action] = allowed
+		}
+	}
+	return result, nil
 }
