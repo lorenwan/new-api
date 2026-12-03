@@ -24,6 +24,7 @@ import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { updatePasskeyDomains, updateSystemOption } from '../api'
+import { isTenantOptionKey } from '../option-scope'
 import type { UpdateOptionRequest, UpdatePasskeyDomainsRequest } from '../types'
 
 // Configuration keys that require status refresh
@@ -59,7 +60,9 @@ export function useUpdateOption(tenant?: string) {
       requireServerSuccess(
         await updateSystemOption(
           request,
-          request.key === 'Notice' ? tenant : undefined
+          // The explicit tenant of the current console page scopes the
+          // classified tenant settings; platform settings stay platform.
+          isTenantOptionKey(request.key) ? tenant : undefined
         )
       ),
     onSuccess: (data, variables) => {

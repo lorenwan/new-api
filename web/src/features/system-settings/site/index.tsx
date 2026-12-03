@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useParams, useSearch } from '@tanstack/react-router'
 
 import { SettingsPage } from '../components/settings-page'
+import { isTenantSettingsSectionPath } from '../option-scope'
 import type { SiteSettings } from '../types'
 import {
   SITE_DEFAULT_SECTION,
@@ -49,7 +50,11 @@ export function SiteSettings() {
   const { tenant } = useSearch({ strict: false })
   return (
     <SettingsPage
-      tenant={section === 'notice' ? tenant : undefined}
+      tenant={
+        isTenantSettingsSectionPath(`/system-settings/site/${section}`)
+          ? tenant
+          : undefined
+      }
       routePath='/_authenticated/system-settings/site/$section'
       defaultSettings={defaultSiteSettings}
       defaultSection={SITE_DEFAULT_SECTION}

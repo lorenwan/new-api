@@ -64,6 +64,8 @@ import { handleServerError } from '@/lib/handle-server-error'
 
 import { SettingsSwitchField } from '../components/settings-form-layout'
 import { SettingsSection } from '../components/settings-section'
+import { useSearch } from '@tanstack/react-router'
+
 import { useUpdateOption } from '../hooks/use-update-option'
 
 type ApiInfo = {
@@ -124,7 +126,8 @@ function parseApiInfoList(data: string): ApiInfo[] {
 
 export function ApiInfoSection({ enabled, data }: ApiInfoSectionProps) {
   const { t } = useTranslation()
-  const updateOption = useUpdateOption()
+  const { tenant } = useSearch({ strict: false })
+  const updateOption = useUpdateOption(tenant)
   const apiInfoSchema = createApiInfoSchema(t)
   const parsedApiInfoList = useMemo(() => parseApiInfoList(data), [data])
   const [draftApiInfoList, setDraftApiInfoList] = useState<ApiInfo[] | null>(

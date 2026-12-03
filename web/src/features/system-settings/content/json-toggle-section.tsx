@@ -41,6 +41,8 @@ import {
   SettingsSwitchItem,
 } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
+import { useSearch } from '@tanstack/react-router'
+
 import { useUpdateOption } from '../hooks/use-update-option'
 import { formatJsonForEditor, normalizeJsonString } from './utils'
 
@@ -83,7 +85,8 @@ export function JsonToggleSection({
   validate,
 }: JsonToggleSectionProps) {
   const { t } = useTranslation()
-  const updateOption = useUpdateOption()
+  const { tenant } = useSearch({ strict: false })
+  const updateOption = useUpdateOption(tenant)
 
   const formattedDefault = useMemo(
     () => formatJsonForEditor(defaultValue, fallbackValue),
