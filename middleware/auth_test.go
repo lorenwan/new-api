@@ -691,6 +691,8 @@ func TestTenantSettingsRequireTenantRoot(t *testing.T) {
 	router.GET("/api/option/", RootAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	router.PUT("/api/option/", RootAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	router.GET("/api/option/model_pricing", RootAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.PATCH("/api/option/model_pricing", RootAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.GET("/api/option/request_policy", RootAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	for _, tc := range []struct {
 		path   string
 		status int
@@ -700,7 +702,9 @@ func TestTenantSettingsRequireTenantRoot(t *testing.T) {
 		{"/api/option/?tenant=unknown", http.StatusForbidden},
 		{"/api/option/?scope=platform", http.StatusForbidden},
 		{"/api/option/?tenant=settings-a&scope=platform", http.StatusForbidden},
-		{"/api/option/model_pricing?tenant=settings-a", http.StatusForbidden},
+		{"/api/option/model_pricing?tenant=settings-a", http.StatusNoContent},
+		{"/api/option/model_pricing?tenant=settings-b", http.StatusForbidden},
+		{"/api/option/request_policy?tenant=settings-a", http.StatusForbidden},
 	} {
 		response := middlewareBearerRequest(router, tc.path, bundle.AccessToken)
 		assert.Equal(t, tc.status, response.Code, "%s: %s", tc.path, response.Body.String())

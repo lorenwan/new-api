@@ -13,7 +13,6 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
@@ -106,7 +105,8 @@ func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) boo
 		return true
 	}
 
-	maxCount := setting.GetMaxTokenAutoGroups()
+	tenantID, isDefault := resolveCatalogTenant(c)
+	maxCount := service.GetMaxTokenAutoGroupsForTenant(tenantID, isDefault)
 	if len(groups) > maxCount {
 		common.ApiErrorT(c, "A token can select at most {{max}} Auto groups", map[string]any{"max": maxCount})
 		return false
@@ -124,7 +124,7 @@ func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) boo
 			return false
 		}
 		seen[group] = struct{}{}
-		if !service.IsUserSelectableGroup(userGroup, group) {
+		if !service.IsUserSelectableGroupForTenant(tenantID, isDefault, userGroup, group) {
 			common.ApiErrorT(c, "Auto group {{group}} is unavailable or unauthorized", map[string]any{"group": group})
 			return false
 		}
@@ -187,14 +187,15 @@ func GetToken(c *gin.Context) {
 }
 
 func GetTokenAutoGroups(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	userGroup, err := getTokenRequestUserGroup(c)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	common.ApiSuccess(c, gin.H{
-		"groups":    service.GetUserAutoGroup(userGroup),
-		"max_count": setting.GetMaxTokenAutoGroups(),
+		"groups":    service.GetUserAutoGroupForTenant(tenantID, isDefault, userGroup),
+		"max_count": service.GetMaxTokenAutoGroupsForTenant(tenantID, isDefault),
 	})
 }
 

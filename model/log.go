@@ -57,8 +57,9 @@ func sanitizeClickHouseLikePattern(input string) (string, error) {
 
 type Log struct {
 	Id                int    `json:"id" gorm:"index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2"`
+	TenantID          int    `json:"tenant_id" gorm:"not null;default:0;index:idx_logs_tenant_created_at,priority:1"`
 	UserId            int    `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1"`
-	CreatedAt         int64  `json:"created_at" gorm:"bigint;index:idx_created_at_id,priority:1;index:idx_created_at_type"`
+	CreatedAt         int64  `json:"created_at" gorm:"bigint;index:idx_created_at_id,priority:1;index:idx_created_at_type;index:idx_logs_tenant_created_at,priority:2"`
 	Type              int    `json:"type" gorm:"index:idx_created_at_type"`
 	Content           string `json:"content"`
 	Username          string `json:"username" gorm:"index;index:index_username_model_name,priority:2;default:''"`
@@ -276,6 +277,15 @@ func RecordTopupLog(userId int, content *common.Message, callerIp string, paymen
 	}
 }
 
+func logTenantID(c *gin.Context) int {
+	if c != nil {
+		if id := c.GetInt("tenant_id"); id > 0 {
+			return id
+		}
+	}
+	return resolveEffectiveTenantID(DB, 0)
+}
+
 func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string, tokenName string, content string, tokenId int, useTimeSeconds int,
 	isStream bool, group string, other *LogOther) {
 	logger.LogInfo(c, common.LogText("record error log: userId=%d, channelId=%d, modelName=%s, tokenName=%s, content=%s", userId, channelId, modelName, tokenName, common.LocalLogPreview(content)))
@@ -291,6 +301,7 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 		}
 	}
 	log := &Log{
+		TenantID:         logTenantID(c),
 		UserId:           userId,
 		Username:         username,
 		CreatedAt:        common.GetTimestamp(),
@@ -359,7 +370,9 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 			needRecordIp = true
 		}
 	}
+	tenantID := logTenantID(c)
 	log := &Log{
+		TenantID:         tenantID,
 		UserId:           userId,
 		Username:         username,
 		CreatedAt:        createdAt,
@@ -398,6 +411,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 			cacheCreationTokens, _ = other.public["cache_write_tokens"].(int)
 		}
 		LogQuotaData(QuotaDataLogParams{
+			TenantID:            tenantID,
 			UserID:              userId,
 			Username:            username,
 			ModelName:           params.ModelName,

@@ -32,6 +32,7 @@ import type {
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { createServerError } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
@@ -123,11 +124,7 @@ export async function previewModelPricing(request: {
 }
 
 export function useCanEditModelPricing() {
-  return useAuthStore(
-    (state) =>
-      state.auth.user?.role === ROLE.SUPER_ADMIN &&
-      state.auth.user?.platform_root !== false
-  )
+  return useAuthStore((state) => state.auth.user?.role === ROLE.SUPER_ADMIN)
 }
 
 export async function getModelPricing(
@@ -145,7 +142,7 @@ export async function getModelPricing(
 export function useModelPricing(names: string[] = [], enabled = true) {
   const canEdit = useCanEditModelPricing()
   return useQuery({
-    queryKey: ['model-pricing-config', ...names],
+    queryKey: ['model-pricing-config', getCurrentTenantKey(), ...names],
     queryFn: () => getModelPricing(names),
     enabled: enabled && canEdit,
     refetchOnWindowFocus: false,

@@ -6,8 +6,6 @@ import (
 
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 )
@@ -15,7 +13,7 @@ import (
 func GetGroups(c *gin.Context) {
 	tenantID, isDefault := resolveCatalogTenant(c)
 	groupSet := make(map[string]struct{})
-	for groupName := range ratio_setting.GetGroupRatioCopy() {
+	for groupName := range service.GetGroupRatioCopyForTenant(tenantID, isDefault) {
 		groupSet[groupName] = struct{}{}
 	}
 	if channelGroups, err := model.GetTenantChannelGroups(tenantID, isDefault); err == nil {
@@ -50,12 +48,12 @@ func GetUserGroups(c *gin.Context) {
 			userGroup, _ = model.GetUserGroup(userId, false)
 		}
 	}
-	userUsableGroups := service.GetUserUsableGroups(userGroup)
-	for groupName := range ratio_setting.GetGroupRatioCopy() {
+	userUsableGroups := service.GetUserUsableGroupsForTenant(tenantID, isDefault, userGroup)
+	for groupName := range service.GetGroupRatioCopyForTenant(tenantID, isDefault) {
 		// UserUsableGroups contains the groups that the user can use
 		if desc, ok := userUsableGroups[groupName]; ok {
 			usableGroups[groupName] = map[string]any{
-				"ratio": service.GetUserGroupRatio(userGroup, groupName),
+				"ratio": service.GetUserGroupRatioForTenant(tenantID, isDefault, userGroup, groupName),
 				"desc":  desc,
 			}
 		}
@@ -67,7 +65,7 @@ func GetUserGroups(c *gin.Context) {
 			}
 			if desc, ok := userUsableGroups[groupName]; ok {
 				usableGroups[groupName] = map[string]any{
-					"ratio": service.GetUserGroupRatio(userGroup, groupName),
+					"ratio": service.GetUserGroupRatioForTenant(tenantID, isDefault, userGroup, groupName),
 					"desc":  desc,
 				}
 			}
@@ -76,7 +74,7 @@ func GetUserGroups(c *gin.Context) {
 	if _, ok := userUsableGroups["auto"]; ok {
 		usableGroups["auto"] = map[string]any{
 			"ratio": "auto",
-			"desc":  setting.GetUsableGroupDescription("auto"),
+			"desc":  service.GetUsableGroupDescriptionForTenant(tenantID, isDefault, "auto"),
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{

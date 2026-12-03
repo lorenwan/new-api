@@ -222,9 +222,11 @@ func TestTenantAPIKeyRemovalVsDisableLifecycle(t *testing.T) {
 	assert.Equal(t, http.StatusOK, callModelList(alphaKey.Key))
 	assert.Equal(t, http.StatusOK, callUsage(alphaKey.Key))
 	assert.Equal(t, http.StatusOK, callModelList(betaKey.Key))
+	asyncTask := doJSONRequest(t, engine, http.MethodPost, "/mj/submit/imagine", "Bearer sk-"+alphaKey.Key, `{"prompt":"hello"}`)
+	assert.Equal(t, http.StatusForbidden, asyncTask.Code)
+	assert.Contains(t, asyncTask.Body.String(), "TENANT_SCOPE_UNAVAILABLE")
 	completion := doJSONRequest(t, engine, http.MethodPost, "/v1/chat/completions", "Bearer sk-"+alphaKey.Key, `{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}`)
-	assert.Equal(t, http.StatusForbidden, completion.Code)
-	assert.Contains(t, completion.Body.String(), "TENANT_SCOPE_UNAVAILABLE")
+	assert.NotContains(t, completion.Body.String(), "TENANT_SCOPE_UNAVAILABLE")
 
 	// Disabling membership in Alpha temporarily blocks Alpha's key; Beta keeps working.
 	require.NoError(t, model.DB.Model(&model.TenantMembership{}).

@@ -181,16 +181,17 @@ func TestOptionScopeSplitBetweenPlatformAndTenant(t *testing.T) {
 	response = httptest.NewRecorder()
 	router.ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/api/option/?tenant=a", strings.NewReader(`{"key":"SystemName","value":"bad"}`)))
 	assert.Equal(t, http.StatusBadRequest, response.Code)
-	// Pricing and merchant settings stay platform-scoped until their consumers
-	// read per-tenant values, so a tenant cannot save them.
+	// Merchant settings stay platform-scoped until their consumers read
+	// per-tenant values, so a tenant cannot save them; pricing settings are now
+	// isolated per tenant.
 	response = httptest.NewRecorder()
-	router.ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/api/option/?tenant=a", strings.NewReader(`{"key":"ModelRatio","value":"{\"gpt-4o\":1}"}`)))
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/api/option/?tenant=a", strings.NewReader(`{"key":"PayAddress","value":"pay-a"}`)))
 	assert.Equal(t, http.StatusBadRequest, response.Code)
 
 	_, values := fetchOptionValues(t, router, http.MethodGet, "/api/option/?tenant=a", "")
 	assert.JSONEq(t, `{"home":false}`, values["HeaderNavModules"])
 	assert.NotContains(t, values, "SystemName")
-	assert.NotContains(t, values, "ModelRatio")
+	assert.NotContains(t, values, "PayAddress")
 
 	// Tenant B and the legacy entry keep their own values.
 	_, values = fetchOptionValues(t, router, http.MethodGet, "/api/option/?tenant=b", "")

@@ -227,8 +227,8 @@ func TestDefaultTenantOptionBackfillPreservesChanges(t *testing.T) {
 
 // Only keys whose business paths already read per-tenant values are
 // tenant-classified: public notice/chat/console content and module visibility.
-// Pricing, merchant, reward and group-routing keys stay platform-scoped until
-// their consumers read tenant values.
+// Pricing and group-routing keys now belong to tenant options; merchant and
+// platform keys stay platform-scoped until their dedicated tickets wire reads.
 func TestTenantOptionClassificationMatchesSettingsDomains(t *testing.T) {
 	for _, key := range []string{
 		"Notice", "Chats",
@@ -237,13 +237,17 @@ func TestTenantOptionClassificationMatchesSettingsDomains(t *testing.T) {
 		"console_setting.announcements", "console_setting.announcements_enabled",
 		"console_setting.faq", "console_setting.faq_enabled",
 		"HeaderNavModules", "SidebarModulesAdmin",
+		"ModelPrice", "ModelRatio", "CompletionRatio", "CacheRatio", "CreateCacheRatio",
+		"ImageRatio", "AudioRatio", "AudioCompletionRatio",
+		"billing_setting.billing_expr", "billing_setting.billing_mode", "billing_setting.plugin_billing_expr",
+		"GroupRatio", "GroupGroupRatio", "UserUsableGroups", "AutoGroups",
+		"MaxTokenAutoGroups", "DefaultUseAutoGroup", "group_ratio_setting.group_special_usable_group",
 	} {
 		assert.True(t, IsTenantOptionKey(key), key)
 	}
 	for _, key := range []string{
-		"ModelPrice", "ModelRatio", "CompletionRatio", "GroupRatio",
 		"PayAddress", "EpayKey", "TopupGroupRatio", "QuotaForNewUser",
-		"billing_setting.billing_expr", "tool_price_setting.prices",
+		"tool_price_setting.prices",
 		"console_setting.uptime_kuma_groups",
 		"payment_setting.epay_sign_type", "quota_setting.pre_consume_multiplier",
 		"SystemName", "Logo", "ServerAddress", "PasswordLoginEnabled",
@@ -303,6 +307,7 @@ func TestDefaultTenantBackfillCopiesConsoleContentSettings(t *testing.T) {
 	tenant := Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
 	require.NoError(t, db.Create(&tenant).Error)
 	require.NoError(t, db.Create(&Option{Key: "ModelRatio", Value: `{"gpt-4o":1}`}).Error)
+	require.NoError(t, db.Create(&Option{Key: "TopupGroupRatio", Value: `{"default":1}`}).Error)
 	require.NoError(t, db.Create(&Option{Key: "EpayId", Value: "merchant"}).Error)
 	require.NoError(t, db.Create(&Option{Key: "HeaderNavModules", Value: `{"home":true}`}).Error)
 	require.NoError(t, db.Create(&Option{Key: "console_setting.faq", Value: `[{"title":"q","content":"a"}]`}).Error)
@@ -315,7 +320,8 @@ func TestDefaultTenantBackfillCopiesConsoleContentSettings(t *testing.T) {
 	for _, row := range rows {
 		got[row.Key] = row.Value
 	}
-	assert.NotContains(t, got, "ModelRatio")
+	assert.JSONEq(t, `{"gpt-4o":1}`, got["ModelRatio"])
+	assert.NotContains(t, got, "TopupGroupRatio")
 	assert.NotContains(t, got, "EpayId")
 	assert.JSONEq(t, `{"home":true}`, got["HeaderNavModules"])
 	assert.JSONEq(t, `[{"title":"q","content":"a"}]`, got["console_setting.faq"])

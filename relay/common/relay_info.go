@@ -86,6 +86,8 @@ type RelayInfo struct {
 	TokenKey          string
 	TokenGroup        string
 	UserId            int
+	TenantID          int
+	TenantSlug        string
 	UsingGroup        string // 使用的分组，当auto跨分组重试时，会变动
 	UserGroup         string // 用户所在分组
 	TokenUnlimited    bool
@@ -640,6 +642,8 @@ func genBaseRelayInfo(c *gin.Context, request dto.Request) *RelayInfo {
 
 		RequestId:  reqId,
 		UserId:     common.GetContextKeyInt(c, constant.ContextKeyUserId),
+		TenantID:   c.GetInt("tenant_id"),
+		TenantSlug: c.GetString("tenant_slug"),
 		UsingGroup: common.GetContextKeyString(c, constant.ContextKeyUsingGroup),
 		UserGroup:  common.GetContextKeyString(c, constant.ContextKeyUserGroup),
 		UserQuota:  common.GetContextKeyInt(c, constant.ContextKeyUserQuota),
@@ -877,6 +881,10 @@ func (info *RelayInfo) GetOriginModelName() string {
 
 // GetBillingModelName returns the effective pricing identity without changing
 // either the client-visible model or the model sent to the selected channel.
+func (info *RelayInfo) IsNonDefaultTenant() bool {
+	return info != nil && info.TenantID > 0 && info.TenantSlug != "default"
+}
+
 func (info *RelayInfo) GetBillingModelName() string {
 	if info == nil {
 		return ""

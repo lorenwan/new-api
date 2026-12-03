@@ -89,7 +89,12 @@ func Distribute() func(c *gin.Context) {
 						return
 					}
 					if playgroundRequest.Group != "" {
-						if !service.GroupInUserUsableGroups(usingGroup, playgroundRequest.Group) && playgroundRequest.Group != usingGroup {
+						tenantID, isDefault := 0, true
+						if id := c.GetInt("tenant_id"); id > 0 {
+							tenantID = id
+							isDefault = c.GetString("tenant_slug") == "default"
+						}
+						if !service.GroupInUserUsableGroupsForTenant(tenantID, isDefault, usingGroup, playgroundRequest.Group) && playgroundRequest.Group != usingGroup {
 							abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
 							return
 						}

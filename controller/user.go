@@ -690,7 +690,7 @@ func GetUserModels(c *gin.Context) {
 		}
 		userGroup = user.Group
 	}
-	groups := service.GetUserUsableGroups(userGroup)
+	groups := service.GetUserUsableGroupsForTenant(tenantID, isDefault, userGroup)
 	group := c.Query("group")
 	var groupsToQuery []string
 	switch {
@@ -705,7 +705,7 @@ func GetUserModels(c *gin.Context) {
 		}
 	case group == "auto":
 		if _, ok := groups[group]; ok {
-			groupsToQuery = service.GetUserAutoGroup(userGroup)
+			groupsToQuery = service.GetUserAutoGroupForTenant(tenantID, isDefault, userGroup)
 		}
 	default:
 		if _, ok := groups[group]; ok || group == userGroup {

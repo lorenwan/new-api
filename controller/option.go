@@ -270,6 +270,9 @@ func UpdateOption(c *gin.Context) {
 		if !confirmRewardCompliance(c, option.Key, value) {
 			return
 		}
+		if !validateBillingOptionInput(c, option.Key, value, scope.Tenant.ID, scope.Tenant.Slug == "default") {
+			return
+		}
 		if err := model.UpdateTenantOption(scope.Tenant.ID, option.Key, value); err != nil {
 			common.ApiError(c, err)
 			return
@@ -279,14 +282,14 @@ func UpdateOption(c *gin.Context) {
 		return
 	}
 	if model.IsTenantOptionKey(option.Key) {
-		// Pricing and merchant settings keep the platform pipelines below until
-		// their per-tenant consumers exist; classified tenant settings are
-		// stored for the default tenant, which backs the unscoped interfaces.
 		if platformScope {
 			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 			return
 		}
 		if !confirmRewardCompliance(c, option.Key, value) {
+			return
+		}
+		if !validateBillingOptionInput(c, option.Key, value, 0, true) {
 			return
 		}
 		if err := model.UpdateDefaultTenantOption(option.Key, value); err != nil {
@@ -402,51 +405,12 @@ func UpdateOption(c *gin.Context) {
 			return
 		}
 	case "billing_setting.billing_expr":
-		expressions := make(map[string]string)
-		if err = common.UnmarshalJsonStr(option.Value.(string), &expressions); err != nil {
-			common.ApiErrorT(c, "Billing expressions must be a JSON object mapping models to expressions: {{error}}", map[string]any{"error": err.Error()})
+		if !validateBillingOptionInput(c, option.Key, option.Value.(string), 0, true) {
 			return
-		}
-		models := make([]string, 0, len(expressions))
-		for modelName := range expressions {
-			models = append(models, modelName)
-		}
-		sort.Strings(models)
-		storedVariants := billing_setting.GetPluginBillingExprCopy()
-		for _, modelName := range models {
-			variants := make(map[string]any)
-			for key, expression := range storedVariants {
-				if plugin, name, ok := billing_setting.SplitPluginBillingExprKey(key); ok && name == modelName {
-					variants[plugin] = expression
-				}
-			}
-			err = model.ValidateModelPricing(modelName, model.PricingValues{
-				"billing_setting.billing_expr":          expressions[modelName],
-				billing_setting.PluginBillingExprOption: variants,
-			})
-			if err != nil {
-				common.ApiErrorT(c, "Invalid billing expression for model {{model}}: {{error}}", map[string]any{"model": modelName, "error": err.Error()})
-				return
-			}
 		}
 	case billing_setting.PluginBillingExprOption:
-		var expressions map[string]string
-		if err = common.UnmarshalJsonStr(option.Value.(string), &expressions); err != nil || expressions == nil {
-			common.ApiErrorMsg(c, "plugin billing expressions must be a JSON object")
+		if !validateBillingOptionInput(c, option.Key, option.Value.(string), 0, true) {
 			return
-		}
-		for key, expression := range expressions {
-			plugin, name, valid := billing_setting.SplitPluginBillingExprKey(key)
-			if !valid {
-				common.ApiErrorMsg(c, "invalid plugin billing expression key: "+key)
-				return
-			}
-			if err = model.ValidateModelPricing(name, model.PricingValues{
-				billing_setting.PluginBillingExprOption: map[string]any{plugin: expression},
-			}); err != nil {
-				common.ApiError(c, err)
-				return
-			}
 		}
 	}
 	if isPaymentComplianceOptionKey(option.Key) {
@@ -492,4 +456,68 @@ func UpdateOption(c *gin.Context) {
 		"success": true,
 		"message": "",
 	})
+}
+
+func validateBillingOptionInput(c *gin.Context, key, value string, tenantID int, isDefault bool) bool {
+	switch key {
+	case "billing_setting.billing_expr":
+		expressions := make(map[string]string)
+		if err := common.UnmarshalJsonStr(value, &expressions); err != nil {
+			common.ApiErrorT(c, "Billing expressions must be a JSON object mapping models to expressions: {{error}}", map[string]any{"error": err.Error()})
+			return false
+		}
+		models := make([]string, 0, len(expressions))
+		for modelName := range expressions {
+			models = append(models, modelName)
+		}
+		sort.Strings(models)
+		var storedVariants map[string]string
+		if isDefault || tenantID <= 0 {
+			storedVariants = billing_setting.GetPluginBillingExprCopy()
+		} else {
+			tenantOpts, err := model.TenantOptions(tenantID)
+			if err != nil {
+				common.ApiError(c, err)
+				return false
+			}
+			if raw := tenantOpts[billing_setting.PluginBillingExprOption]; raw != "" {
+				_ = common.UnmarshalJsonStr(raw, &storedVariants)
+			}
+		}
+		for _, modelName := range models {
+			variants := make(map[string]any)
+			for exprKey, expression := range storedVariants {
+				if plugin, name, ok := billing_setting.SplitPluginBillingExprKey(exprKey); ok && name == modelName {
+					variants[plugin] = expression
+				}
+			}
+			if err := model.ValidateModelPricing(modelName, model.PricingValues{
+				"billing_setting.billing_expr":          expressions[modelName],
+				billing_setting.PluginBillingExprOption: variants,
+			}); err != nil {
+				common.ApiErrorT(c, "Invalid billing expression for model {{model}}: {{error}}", map[string]any{"model": modelName, "error": err.Error()})
+				return false
+			}
+		}
+	case billing_setting.PluginBillingExprOption:
+		var expressions map[string]string
+		if err := common.UnmarshalJsonStr(value, &expressions); err != nil || expressions == nil {
+			common.ApiErrorMsg(c, "plugin billing expressions must be a JSON object")
+			return false
+		}
+		for exprKey, expression := range expressions {
+			plugin, name, valid := billing_setting.SplitPluginBillingExprKey(exprKey)
+			if !valid {
+				common.ApiErrorMsg(c, "invalid plugin billing expression key: "+exprKey)
+				return false
+			}
+			if err := model.ValidateModelPricing(name, model.PricingValues{
+				billing_setting.PluginBillingExprOption: map[string]any{plugin: expression},
+			}); err != nil {
+				common.ApiError(c, err)
+				return false
+			}
+		}
+	}
+	return true
 }

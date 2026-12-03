@@ -17,7 +17,6 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -83,6 +82,8 @@ func authHelper(c *gin.Context, minRole int) {
 			return
 		}
 		c.Set("tenant_scope", scope)
+		c.Set("tenant_id", scope.Tenant.ID)
+		c.Set("tenant_slug", scope.Tenant.Slug)
 	}
 	if c.Query("scope") == "platform" && user.Role != common.RoleRootUser {
 		abortWithWebMessage(c, http.StatusForbidden, "TENANT_ACCESS_DENIED", common.NewMessage("Tenant access denied"))
@@ -804,18 +805,16 @@ func TokenAuth() func(c *gin.Context) {
 		userCache.WriteContext(c)
 
 		userGroup := userCache.Group
+		tenantID, isDefault := 0, true
 		if scope, active, tenantStatus, msgKey := resolveAPIKeyTenantScope(c, token, userCache); tenantStatus != 0 {
 			abortWithOpenAiMessage(c, tenantStatus, common.TranslateMessage(c, msgKey))
 			return
 		} else if active {
-			if scope.Tenant.Slug != "default" {
-				switch c.FullPath() {
-				case "/v1/models", "/v1/models/:model", "/v1beta/models", "/v1beta/openai/models":
-				default:
-					// Relay selection and billing still use the default tenant.
-					abortWithOpenAiMessage(c, http.StatusForbidden, common.TranslateMessage(c, i18n.MsgRelayRequestRejected), "TENANT_SCOPE_UNAVAILABLE")
-					return
-				}
+			tenantID, isDefault = scope.Tenant.ID, scope.Tenant.Slug == "default"
+			if !isDefault && isAsyncTaskRelayRoute(c) {
+				// Async task/video/Midjourney routes remain on default tenant until ticket 16.
+				abortWithOpenAiMessage(c, http.StatusForbidden, common.TranslateMessage(c, i18n.MsgRelayRequestRejected), "TENANT_SCOPE_UNAVAILABLE")
+				return
 			}
 			c.Set("tenant_id", scope.Tenant.ID)
 			c.Set("tenant_slug", scope.Tenant.Slug)
@@ -829,13 +828,11 @@ func TokenAuth() func(c *gin.Context) {
 		}
 		tokenGroup := token.Group
 		if tokenGroup != "" {
-			// check common.UserUsableGroups[userGroup]
-			if _, ok := service.GetUserUsableGroups(userGroup)[tokenGroup]; !ok {
+			if _, ok := service.GetUserUsableGroupsForTenant(tenantID, isDefault, userGroup)[tokenGroup]; !ok {
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenGroupForbidden, map[string]any{"Group": tokenGroup}))
 				return
 			}
-			// check group in common.GroupRatio
-			if !ratio_setting.ContainsGroupRatio(tokenGroup) {
+			if !service.ContainsGroupRatioForTenant(tenantID, isDefault, tokenGroup) {
 				if tokenGroup != "auto" {
 					abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenGroupDeprecated, map[string]any{"Group": tokenGroup}))
 					return
@@ -931,4 +928,24 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 		}
 	}
 	return nil
+}
+
+func isAsyncTaskRelayRoute(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	fullPath := c.FullPath()
+	urlPath := ""
+	if c.Request != nil && c.Request.URL != nil {
+		urlPath = c.Request.URL.Path
+	}
+	if strings.HasPrefix(fullPath, "/mj/") || strings.HasPrefix(fullPath, "/:mode/mj/") ||
+		strings.HasPrefix(fullPath, "/v1/tasks/") ||
+		strings.HasPrefix(fullPath, "/v1/video/") || strings.HasPrefix(fullPath, "/v1/videos") {
+		return true
+	}
+	if strings.HasPrefix(fullPath, "/v1beta/models") && strings.HasSuffix(urlPath, ":predictLongRunning") {
+		return true
+	}
+	return false
 }

@@ -35,9 +35,29 @@ const TENANT_OPTION_KEYS = new Set([
   'console_setting.announcements_enabled',
   'console_setting.faq',
   'console_setting.faq_enabled',
+  // Check-in rewards
   'checkin_setting.enabled',
   'checkin_setting.min_quota',
   'checkin_setting.max_quota',
+  // Group routing and pricing
+  'GroupRatio',
+  'GroupGroupRatio',
+  'UserUsableGroups',
+  'AutoGroups',
+  'MaxTokenAutoGroups',
+  'DefaultUseAutoGroup',
+  'group_ratio_setting.group_special_usable_group',
+  'ModelPrice',
+  'ModelRatio',
+  'CompletionRatio',
+  'CacheRatio',
+  'CreateCacheRatio',
+  'ImageRatio',
+  'AudioRatio',
+  'AudioCompletionRatio',
+  'billing_setting.billing_expr',
+  'billing_setting.billing_mode',
+  'billing_setting.plugin_billing_expr',
   // Module visibility
   'HeaderNavModules',
   'SidebarModulesAdmin',
@@ -61,6 +81,8 @@ export const TENANT_SETTINGS_SECTION_PATHS = new Set([
   '/system-settings/content/api-info',
   '/system-settings/content/faq',
   '/system-settings/content/chat',
+  '/system-settings/billing/model-pricing',
+  '/system-settings/billing/group-pricing',
   '/system-settings/billing/checkin',
 ])
 

@@ -81,6 +81,11 @@ async function renderSettingsRoute(path: string, platformRoot: boolean) {
     path: 'content/$section',
     component: () => <span>Content section</span>,
   })
+  const billingSection = createRoute({
+    getParentRoute: () => layout,
+    path: 'billing/$section',
+    component: () => <span>Billing section</span>,
+  })
   const contentIndex = createRoute({
     getParentRoute: () => layout,
     path: 'content/',
@@ -90,7 +95,14 @@ async function renderSettingsRoute(path: string, platformRoot: boolean) {
   const router = createRouter({
     routeTree: root.addChildren([
       forbidden,
-      authenticated.addChildren([layout.addChildren([contentIndex, siteSection, contentSection])]),
+      authenticated.addChildren([
+        layout.addChildren([
+          contentIndex,
+          siteSection,
+          contentSection,
+          billingSection,
+        ]),
+      ]),
     ]),
     history: createMemoryHistory({ initialEntries: [path] }),
   })
@@ -122,6 +134,9 @@ describe('system settings route access', () => {
     '/system-settings/site/sidebar-modules',
     '/system-settings/content/announcements',
     '/system-settings/content/faq',
+    '/system-settings/billing/model-pricing',
+    '/system-settings/billing/group-pricing',
+    '/system-settings/billing/checkin',
   ])('a tenant root opens the tenant section %s', async (path) => {
     const router = await renderSettingsRoute(path, false)
     expect(router.state.location.pathname).toBe(path)
@@ -129,7 +144,7 @@ describe('system settings route access', () => {
 
   it.each([
     '/system-settings/site/system-info',
-    '/system-settings/billing/model-pricing',
+    '/system-settings/billing/payment',
   ])('a tenant root is kept out of the platform section %s', async (path) => {
     const router = await renderSettingsRoute(path, false)
     expect(router.state.location.pathname).toBe('/403')

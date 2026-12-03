@@ -52,6 +52,7 @@ import {
 import { useMediaQuery } from '@/hooks'
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 import { FormDirtyIndicator } from '../components/form-dirty-indicator'
 import {
@@ -90,6 +91,7 @@ type ModelRatioFormProps = {
   isSaving: boolean
   isResetting: boolean
   variant?: 'default' | 'unset'
+  showExposeRatio?: boolean
 }
 
 type ModelJsonFieldName =
@@ -193,6 +195,7 @@ export const ModelRatioForm = memo(function ModelRatioForm({
   isSaving,
   isResetting,
   variant = 'default',
+  showExposeRatio = true,
 }: ModelRatioFormProps) {
   const { t } = useTranslation()
   const isUnsetVariant = variant === 'unset'
@@ -218,10 +221,10 @@ export const ModelRatioForm = memo(function ModelRatioForm({
   const hasChanges =
     changeRows.length > 0 ||
     pendingEditor ||
-    exposeRatioEnabled !== savedValues.ExposeRatioEnabled
+    (showExposeRatio && exposeRatioEnabled !== savedValues.ExposeRatioEnabled)
 
   const enabledModelsQuery = useQuery({
-    queryKey: ['enabled-models'],
+    queryKey: ['enabled-models', getCurrentTenantKey()],
     queryFn: async () => requireServerSuccess(await getEnabledModels()),
     enabled: isUnsetVariant,
   })
@@ -313,35 +316,39 @@ export const ModelRatioForm = memo(function ModelRatioForm({
       <div className='flex min-h-0 flex-1 flex-col gap-6'>
         {!isUnsetVariant && (
           <div className='flex shrink-0 flex-wrap items-center justify-end gap-2'>
-            <SettingsPageActionsPortal>
-              <FormField
-                control={form.control}
-                name='ExposeRatioEnabled'
-                render={({ field }) => (
-                  <SettingsSwitchItem className='gap-2 py-0'>
-                    <SettingsSwitchContent>
-                      <FormLabel>{t('Expose ratio API')}</FormLabel>
-                      <FormDescription className='sr-only'>
+            {showExposeRatio && (
+              <SettingsPageActionsPortal>
+                <FormField
+                  control={form.control}
+                  name='ExposeRatioEnabled'
+                  render={({ field }) => (
+                    <SettingsSwitchItem className='gap-2 py-0'>
+                      <SettingsSwitchContent>
+                        <FormLabel>{t('Expose ratio API')}</FormLabel>
+                        <FormDescription className='sr-only'>
+                          {t(
+                            'Allow clients to query configured prices via `/api/ratio`.'
+                          )}
+                        </FormDescription>
+                      </SettingsSwitchContent>
+                      <FormControl>
+                        <Switch
+                          checked={field.value}
+                          onCheckedChange={field.onChange}
+                        />
+                      </FormControl>
+                      <LearnMore
+                        contentProps={{ side: 'bottom', align: 'end' }}
+                      >
                         {t(
                           'Allow clients to query configured prices via `/api/ratio`.'
                         )}
-                      </FormDescription>
-                    </SettingsSwitchContent>
-                    <FormControl>
-                      <Switch
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                    <LearnMore contentProps={{ side: 'bottom', align: 'end' }}>
-                      {t(
-                        'Allow clients to query configured prices via `/api/ratio`.'
-                      )}
-                    </LearnMore>
-                  </SettingsSwitchItem>
-                )}
-              />
-            </SettingsPageActionsPortal>
+                      </LearnMore>
+                    </SettingsSwitchItem>
+                  )}
+                />
+              </SettingsPageActionsPortal>
+            )}
             <FormDirtyIndicator
               isDirty={hasChanges}
               message={

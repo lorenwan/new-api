@@ -192,6 +192,9 @@ func ModelRequestRateLimit() func(c *gin.Context) {
 		// 获取分组的限流配置。配置了独立限流的分组按用户和分组单独计数，
 		// 其余分组共用该用户的全局计数
 		subject := strconv.Itoa(c.GetInt("id"))
+		if tenantID := c.GetInt("tenant_id"); tenantID > 0 && c.GetString("tenant_slug") != "default" {
+			subject = "tenant:" + strconv.Itoa(tenantID) + ":" + subject
+		}
 		groupTotalCount, groupSuccessCount, found := setting.GetGroupRateLimit(group)
 		if found {
 			totalMaxCount = groupTotalCount

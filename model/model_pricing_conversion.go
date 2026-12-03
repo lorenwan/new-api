@@ -193,10 +193,20 @@ func declaredEndpointNames(raw string) ([]string, error) {
 }
 
 func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPricingConversion, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return PreviewModelPricingConversionForTenant(tenantID, isDefault, name, draft)
+}
+
+func PreviewModelPricingConversionForTenant(tenantID int, isDefault bool, name string, draft PricingValues) (*ModelPricingConversion, error) {
 	if draft == nil {
 		return nil, errors.New("pricing draft is required")
 	}
-	if err := ValidateModelPricing(name, draft); err != nil {
+	values, err := readModelPricingMapsForTenant(DB, tenantID, isDefault)
+	if err != nil {
+		return nil, err
+	}
+	previous := modelPricingValues(values, name)
+	if err := validateModelPricing(name, draft, previous); err != nil {
 		return nil, err
 	}
 	if draft["billing_setting.billing_mode"] == billing_setting.BillingModeTieredExpr {
@@ -207,11 +217,11 @@ func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPric
 	legacyDraft := make(PricingValues, len(draft)+1)
 	maps.Copy(legacyDraft, draft)
 	legacyDraft["billing_setting.billing_mode"] = billing_setting.BillingModeRatio
-	effective, err := PreviewModelPricing(name, legacyDraft)
+	effective, err := PreviewModelPricingForTenant(tenantID, isDefault, name, legacyDraft)
 	if err != nil {
 		return nil, err
 	}
-	if err := ValidateModelPricing(name, effective); err != nil {
+	if err := validateModelPricing(name, effective, previous); err != nil {
 		return nil, err
 	}
 	_, fixedPrice := effective["ModelPrice"]
@@ -234,8 +244,8 @@ func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPric
 	// Inspect non-secret routing metadata so aliases cannot disguise a special
 	// settlement path as an ordinary text model.
 	var channels []Channel
-	candidates := DB.Model(&Ability{}).Select("channel_id").Where("model = ?", name)
-	if err := DB.Select("type", "status", "models", "model_mapping", "setting").Where("id IN (?)", candidates).Find(&channels).Error; err != nil {
+	candidates := applyTenantFilter(DB.Model(&Ability{}), "", tenantID, isDefault).Select("channel_id").Where("model = ?", name)
+	if err := applyTenantFilter(DB, "", tenantID, isDefault).Select("type", "status", "models", "model_mapping", "setting").Where("id IN (?)", candidates).Find(&channels).Error; err != nil {
 		return nil, err
 	}
 	names := []string{name}
@@ -293,7 +303,7 @@ func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPric
 		}
 	}
 	var metadata []Model
-	if err := DB.Select("model_name", "name_rule", "endpoints").
+	if err := applyTenantFilter(DB.Select("model_name", "name_rule", "endpoints"), "", tenantID, isDefault).
 		Where("model_name IN ? OR name_rule <> ?", names, NameRuleExact).
 		Where("endpoints <> ?", "").Find(&metadata).Error; err != nil {
 		return nil, err

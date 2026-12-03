@@ -103,6 +103,7 @@ type GroupRatioVisualEditorProps = {
   maxTokenAutoGroupsField: ReactNode
   groupSpecialUsableGroup: string
   onChange: (field: string, value: string) => void
+  showTopupRatio?: boolean
 }
 
 type GroupPricingRow = {
@@ -278,6 +279,7 @@ export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
   maxTokenAutoGroupsField,
   groupSpecialUsableGroup,
   onChange,
+  showTopupRatio = true,
 }: GroupRatioVisualEditorProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
@@ -372,6 +374,7 @@ export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
           topupGroupRatio={topupGroupRatio}
           onChange={onChange}
           onShowDetail={setDetailGroup}
+          showTopupRatio={showTopupRatio}
         />
       </TabsContent>
       <TabsContent value='overrides' keepMounted>
@@ -466,6 +469,7 @@ export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
         groupGroupRatio={groupGroupRatio}
         autoGroups={autoGroupsList}
         groupSpecialUsableGroup={groupSpecialUsableGroup}
+        showTopupRatio={showTopupRatio}
       />
     </Tabs>
   )
@@ -477,6 +481,7 @@ type GroupPricingTableProps = {
   topupGroupRatio: string
   onChange: (field: string, value: string) => void
   onShowDetail: (name: string) => void
+  showTopupRatio?: boolean
 }
 
 function GroupPricingTable({
@@ -485,6 +490,7 @@ function GroupPricingTable({
   topupGroupRatio,
   onChange,
   onShowDetail,
+  showTopupRatio = true,
 }: GroupPricingTableProps) {
   const { t } = useTranslation()
   const [search, setSearch] = useState('')
@@ -516,9 +522,11 @@ function GroupPricingTable({
       const serialized = serializeGroupPricingRows(nextRows)
       onChange('GroupRatio', serialized.GroupRatio)
       onChange('UserUsableGroups', serialized.UserUsableGroups)
-      onChange('TopupGroupRatio', serialized.TopupGroupRatio)
+      if (showTopupRatio) {
+        onChange('TopupGroupRatio', serialized.TopupGroupRatio)
+      }
     },
-    [onChange]
+    [onChange, showTopupRatio]
   )
 
   const updateRow = useCallback(
@@ -685,24 +693,28 @@ function GroupPricingTable({
                   />
                 ),
               },
-              {
-                id: 'topup-ratio',
-                header: t('Top-up ratio'),
-                className: 'w-28',
-                cell: (row) => (
-                  <Input
-                    type='number'
-                    min={0}
-                    step={0.0001}
-                    value={row.topupRatio}
-                    aria-label={t('Top-up ratio')}
-                    placeholder={t('Not set')}
-                    onChange={(event) =>
-                      updateRow(row._id, 'topupRatio', event.target.value)
-                    }
-                  />
-                ),
-              },
+              ...(showTopupRatio
+                ? [
+                    {
+                      id: 'topup-ratio',
+                      header: t('Top-up ratio'),
+                      className: 'w-28',
+                      cell: (row: GroupPricingRow) => (
+                        <Input
+                          type='number'
+                          min={0}
+                          step={0.0001}
+                          value={row.topupRatio}
+                          aria-label={t('Top-up ratio')}
+                          placeholder={t('Not set')}
+                          onChange={(event) =>
+                            updateRow(row._id, 'topupRatio', event.target.value)
+                          }
+                        />
+                      ),
+                    },
+                  ]
+                : []),
               {
                 id: 'selectable',
                 header: t('User selectable'),
@@ -1263,6 +1275,7 @@ type GroupDetailSheetProps = {
   groupGroupRatio: string
   autoGroups: string[]
   groupSpecialUsableGroup: string
+  showTopupRatio?: boolean
 }
 
 type VisibilityRule = {
@@ -1375,12 +1388,14 @@ function GroupDetailSheet(props: GroupDetailSheetProps) {
                   <dt className='text-muted-foreground'>{t('Ratio')}</dt>
                   <dd className='font-medium'>{detail.ratio ?? '-'}</dd>
                 </div>
-                <div className='flex justify-between'>
-                  <dt className='text-muted-foreground'>{t('Top-up ratio')}</dt>
-                  <dd className='font-medium'>
-                    {detail.topupRatio ?? t('Not set')}
-                  </dd>
-                </div>
+                {(props.showTopupRatio ?? true) && (
+                  <div className='flex justify-between'>
+                    <dt className='text-muted-foreground'>{t('Top-up ratio')}</dt>
+                    <dd className='font-medium'>
+                      {detail.topupRatio ?? t('Not set')}
+                    </dd>
+                  </div>
+                )}
                 <div className='flex justify-between'>
                   <dt className='text-muted-foreground'>
                     {t('User selectable')}

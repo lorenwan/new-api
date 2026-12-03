@@ -151,14 +151,8 @@ func GetModelSquareUsage(c *gin.Context) {
 }
 
 func ResetModelRatio(c *gin.Context) {
-	defaultStr := ratio_setting.DefaultModelRatio2JSONString()
-	err := model.UpdateOption("ModelRatio", defaultStr)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	err = ratio_setting.UpdateModelRatioByJSONString(defaultStr)
-	if err != nil {
+	tenantID, isDefault := resolveCatalogTenant(c)
+	if err := model.ResetModelRatioForTenant(tenantID, isDefault); err != nil {
 		common.ApiError(c, err)
 		return
 	}

@@ -101,9 +101,23 @@ func isTenantSelfRoute(c *gin.Context) bool {
 	return c.FullPath() == "/api/user/self" && c.Request.Method == http.MethodGet
 }
 
-// Only the general options endpoint has tenant-aware handlers.
+// Only the general options, pricing, and ratio sync endpoints have tenant-aware handlers.
 func isTenantSettingsRoute(c *gin.Context) bool {
-	return c.FullPath() == "/api/option/" && (c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPut)
+	switch c.FullPath() {
+	case "/api/option/":
+		return c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPut
+	case "/api/option/model_pricing":
+		return c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPatch
+	case "/api/option/model_pricing/issues", "/api/ratio_sync/channels":
+		return c.Request.Method == http.MethodGet
+	case "/api/option/model_pricing/convert",
+		"/api/option/model_pricing/preview",
+		"/api/option/rest_model_ratio",
+		"/api/ratio_sync/fetch":
+		return c.Request.Method == http.MethodPost
+	default:
+		return false
+	}
 }
 
 func isTenantWalletRoute(c *gin.Context) bool {

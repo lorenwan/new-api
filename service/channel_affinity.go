@@ -59,10 +59,19 @@ type channelAffinityMeta struct {
 }
 
 type ChannelAffinityStatsContext struct {
+	TenantID       int
 	RuleName       string
 	UsingGroup     string
 	KeyFingerprint string
 	TTLSeconds     int64
+}
+
+func channelAffinityTenantPrefix(c *gin.Context) string {
+	tenantID, isDefault := requestGroupTenant(c)
+	if !isDefault && tenantID > 0 {
+		return "t" + strconv.Itoa(tenantID) + ":"
+	}
+	return ""
 }
 
 const (
@@ -404,7 +413,12 @@ func GetChannelAffinityStatsContext(c *gin.Context) (ChannelAffinityStatsContext
 	if ttlSeconds <= 0 {
 		return ChannelAffinityStatsContext{}, false
 	}
+	tenantID, isDefault := requestGroupTenant(c)
+	if isDefault || tenantID < 0 {
+		tenantID = 0
+	}
 	return ChannelAffinityStatsContext{
+		TenantID:       tenantID,
 		RuleName:       ruleName,
 		UsingGroup:     usingGroup,
 		KeyFingerprint: keyFp,
@@ -592,7 +606,7 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		if ttlSeconds <= 0 {
 			ttlSeconds = setting.DefaultTTLSeconds
 		}
-		cacheKeySuffix := buildChannelAffinityCacheKeySuffix(rule, modelName, usingGroup, affinityValue)
+		cacheKeySuffix := channelAffinityTenantPrefix(c) + buildChannelAffinityCacheKeySuffix(rule, modelName, usingGroup, affinityValue)
 		cacheKeyFull := channelAffinityCacheNamespace + ":" + cacheKeySuffix
 		state.SessionMode, state.SessionModeSource = EffectiveSessionMode(setting, rule)
 		state.RuleName = rule.Name
@@ -807,11 +821,18 @@ func ObserveChannelAffinityUsageCacheFromContext(c *gin.Context, usage *dto.Usag
 }
 
 func GetChannelAffinityUsageCacheStats(ruleName, usingGroup, keyFp string) ChannelAffinityUsageCacheStats {
+	return GetChannelAffinityUsageCacheStatsForTenant(0, true, ruleName, usingGroup, keyFp)
+}
+
+func GetChannelAffinityUsageCacheStatsForTenant(tenantID int, isDefault bool, ruleName, usingGroup, keyFp string) ChannelAffinityUsageCacheStats {
 	ruleName = strings.TrimSpace(ruleName)
 	usingGroup = strings.TrimSpace(usingGroup)
 	keyFp = strings.TrimSpace(keyFp)
+	if isDefault || tenantID < 0 {
+		tenantID = 0
+	}
 
-	entryKey := channelAffinityUsageCacheEntryKey(ruleName, usingGroup, keyFp)
+	entryKey := channelAffinityUsageCacheEntryKey(tenantID, ruleName, usingGroup, keyFp)
 	if entryKey == "" {
 		return ChannelAffinityUsageCacheStats{
 			RuleName:       ruleName,
@@ -847,7 +868,7 @@ func GetChannelAffinityUsageCacheStats(ruleName, usingGroup, keyFp string) Chann
 }
 
 func observeChannelAffinityUsageCache(statsCtx ChannelAffinityStatsContext, usage *dto.Usage, cachedTokenRateMode string) {
-	entryKey := channelAffinityUsageCacheEntryKey(statsCtx.RuleName, statsCtx.UsingGroup, statsCtx.KeyFingerprint)
+	entryKey := channelAffinityUsageCacheEntryKey(statsCtx.TenantID, statsCtx.RuleName, statsCtx.UsingGroup, statsCtx.KeyFingerprint)
 	if entryKey == "" {
 		return
 	}
@@ -919,14 +940,18 @@ func cachedTokenRateModeByRelayFormat(relayFormat types.RelayFormat) string {
 	}
 }
 
-func channelAffinityUsageCacheEntryKey(ruleName, usingGroup, keyFp string) string {
+func channelAffinityUsageCacheEntryKey(tenantID int, ruleName, usingGroup, keyFp string) string {
 	ruleName = strings.TrimSpace(ruleName)
 	usingGroup = strings.TrimSpace(usingGroup)
 	keyFp = strings.TrimSpace(keyFp)
 	if ruleName == "" || keyFp == "" {
 		return ""
 	}
-	return ruleName + "\n" + usingGroup + "\n" + keyFp
+	base := ruleName + "\n" + usingGroup + "\n" + keyFp
+	if tenantID > 0 {
+		return "t" + strconv.Itoa(tenantID) + "\n" + base
+	}
+	return base
 }
 
 func usageCacheSignals(usage *dto.Usage) (hit bool, cachedTokens int64, promptCacheHitTokens int64) {

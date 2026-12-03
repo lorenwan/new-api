@@ -364,3 +364,79 @@ func TestTokenCachePreservesTenantID(t *testing.T) {
 	_, err = cacheGetTokenByKey(token.Key)
 	require.Error(t, err)
 }
+
+func TestTenantLogAndQuotaDataMigrationThreeDatabaseMatrix(t *testing.T) {
+	dialects := []string{"sqlite", "mysql", "postgres"}
+	for _, dialect := range dialects {
+		t.Run(dialect+"/fresh", func(t *testing.T) {
+			db := openIsolatedCatalogTestDB(t, dialect)
+			recorder := &migrationSQLRecorder{}
+			migDB := db.Session(&gorm.Session{Logger: recorder})
+			require.NoError(t, migDB.AutoMigrate(&Log{}, &QuotaData{}))
+			_ = recorder.schemaMutations()
+			secondPass := db.Session(&gorm.Session{Logger: &migrationSQLRecorder{}})
+			require.NoError(t, secondPass.AutoMigrate(&Log{}, &QuotaData{}))
+			assert.Empty(t, secondPass.Logger.(*migrationSQLRecorder).schemaMutations(), "second AutoMigrate on fresh %s DB must emit zero DDL", dialect)
+			assert.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_tenant_created_at"))
+			assert.True(t, db.Migrator().HasIndex(&QuotaData{}, "idx_quota_data_tenant_user"))
+		})
+
+		t.Run(dialect+"/upgrade_from_rc52", func(t *testing.T) {
+			db := openIsolatedCatalogTestDB(t, dialect)
+			type legacyLog struct {
+				Id                int    `json:"id" gorm:"index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2"`
+				UserId            int    `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1"`
+				CreatedAt         int64  `json:"created_at" gorm:"bigint;index:idx_created_at_id,priority:1;index:idx_created_at_type"`
+				Type              int    `json:"type" gorm:"index:idx_created_at_type"`
+				Content           string `json:"content"`
+				Username          string `json:"username" gorm:"index;index:index_username_model_name,priority:2;default:''"`
+				TokenName         string `json:"token_name" gorm:"index;default:''"`
+				ModelName         string `json:"model_name" gorm:"index;index:index_username_model_name,priority:1;default:''"`
+				Quota             int    `json:"quota" gorm:"default:0"`
+				PromptTokens      int    `json:"prompt_tokens" gorm:"default:0"`
+				CompletionTokens  int    `json:"completion_tokens" gorm:"default:0"`
+				UseTime           int    `json:"use_time" gorm:"default:0"`
+				IsStream          bool   `json:"is_stream"`
+				ChannelId         int    `json:"channel" gorm:"index"`
+				TokenId           int    `json:"token_id" gorm:"default:0;index"`
+				Group             string `json:"group" gorm:"index"`
+				Ip                string `json:"ip" gorm:"index;default:''"`
+				RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
+				UpstreamRequestId string `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
+				Other             string `json:"other"`
+			}
+			type legacyQuotaData struct {
+				Id                  int    `json:"id"`
+				UserID              int    `json:"user_id" gorm:"index"`
+				Username            string `json:"username" gorm:"index:idx_qdt_model_user_name,priority:2;size:64;default:''"`
+				ModelName           string `json:"model_name" gorm:"index:idx_qdt_model_user_name,priority:1;size:64;default:''"`
+				CreatedAt           int64  `json:"created_at" gorm:"bigint;index:idx_qdt_created_at,priority:2"`
+				UseGroup            string `json:"use_group" gorm:"index;size:64;default:''"`
+				TokenID             int    `json:"token_id" gorm:"index;default:0"`
+				ChannelID           int    `json:"channel_id" gorm:"index;default:0"`
+				NodeName            string `json:"node_name" gorm:"index;size:64;default:''"`
+				TokenUsed           int    `json:"token_used" gorm:"default:0"`
+				Count               int    `json:"count" gorm:"default:0"`
+				Quota               int    `json:"quota" gorm:"default:0"`
+				CacheReadTokens     int64  `json:"cache_read_tokens" gorm:"default:0"`
+				CacheCreationTokens int64  `json:"cache_creation_tokens" gorm:"default:0"`
+			}
+			require.NoError(t, db.Table("logs").AutoMigrate(&legacyLog{}))
+			require.NoError(t, db.Table("quota_data").AutoMigrate(&legacyQuotaData{}))
+			require.NoError(t, db.Table("logs").Create(&legacyLog{UserId: 1, CreatedAt: 1000, Type: LogTypeConsume, Content: "old", RequestId: "req-old"}).Error)
+			require.NoError(t, db.Table("quota_data").Create(&legacyQuotaData{UserID: 1, Username: "u1", ModelName: "m1", CreatedAt: 3600, Quota: 10, Count: 1}).Error)
+
+			require.NoError(t, db.AutoMigrate(&Log{}, &QuotaData{}))
+			secondPass := db.Session(&gorm.Session{Logger: &migrationSQLRecorder{}})
+			require.NoError(t, secondPass.AutoMigrate(&Log{}, &QuotaData{}))
+			assert.Empty(t, secondPass.Logger.(*migrationSQLRecorder).schemaMutations(), "second AutoMigrate after %s upgrade must emit zero DDL", dialect)
+
+			var migratedLog Log
+			require.NoError(t, db.Where("request_id = ?", "req-old").First(&migratedLog).Error)
+			assert.Equal(t, 0, migratedLog.TenantID)
+			var migratedQuota QuotaData
+			require.NoError(t, db.Where("user_id = ?", 1).First(&migratedQuota).Error)
+			assert.Equal(t, 0, migratedQuota.TenantID)
+		})
+	}
+}

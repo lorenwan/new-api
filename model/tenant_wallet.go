@@ -245,6 +245,18 @@ func creditTenantWallet(tx *gorm.DB, tenantID, userID, quota int, isDefault bool
 	return nil
 }
 
+// TryReserveTenantAccountQuota atomically reserves quota in a tenant account
+// only when its current balance covers the charge.
+func TryReserveTenantAccountQuota(tenantID, userID, quota int) (bool, error) {
+	if err := common.ValidateWalletQuota(quota); err != nil {
+		return false, err
+	}
+	result := DB.Model(&TenantUserAccount{}).
+		Where("tenant_id = ? AND user_id = ? AND quota >= ?", tenantID, userID, quota).
+		Update("quota", gorm.Expr("quota - ?", quota))
+	return result.RowsAffected == 1, result.Error
+}
+
 // DecreaseTenantUserQuota atomically deducts quota from the user's wallet
 // inside tenantID.
 func DecreaseTenantUserQuota(tenantID, userID int, quota int, db bool) error {

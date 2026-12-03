@@ -72,7 +72,10 @@ var modelPricingOptionKeys = []string{
 	"billing_setting.billing_expr", "billing_setting.billing_mode", billing_setting.PluginBillingExprOption,
 }
 
-var modelPricingMutationMu sync.Mutex
+var (
+	modelPricingMutationMu       sync.Mutex
+	tenantModelPricingMutationMu sync.Mutex
+)
 
 func IsModelPricingOption(key string) bool {
 	return slices.Contains(modelPricingOptionKeys, key)
@@ -123,6 +126,107 @@ func readModelPricingMaps(db *gorm.DB) (map[string]map[string]any, map[string]bo
 		}
 	}
 	return values, existing, duplicated, nil
+}
+
+func readTenantModelPricingMaps(db *gorm.DB, tenantID int) (map[string]map[string]any, error) {
+	if tenantID <= 0 {
+		return nil, errors.New("tenant id is required")
+	}
+	var rows []TenantOption
+	if err := db.Where("tenant_id = ?", tenantID).Where(commonKeyCol+" IN ?", modelPricingOptionKeys).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	values := defaultPricingMaps()
+	for _, row := range rows {
+		var entries map[string]any
+		if err := common.UnmarshalJsonStr(row.Value, &entries); err != nil {
+			return nil, fmt.Errorf("%s: %w", row.Key, err)
+		}
+		if entries == nil {
+			return nil, fmt.Errorf("%s must be a JSON object", row.Key)
+		}
+		values[row.Key] = entries
+	}
+	return values, nil
+}
+
+func readModelPricingMapsForTenant(db *gorm.DB, tenantID int, isDefault bool) (map[string]map[string]any, error) {
+	if isDefault || tenantID <= 0 {
+		values, _, _, err := readModelPricingMaps(db)
+		return values, err
+	}
+	return readTenantModelPricingMaps(db, tenantID)
+}
+
+func pluginBillingExprFromValues(values map[string]map[string]any) map[string]string {
+	result := make(map[string]string)
+	for key, raw := range values[billing_setting.PluginBillingExprOption] {
+		if expr, ok := raw.(string); ok {
+			result[key] = expr
+		}
+	}
+	return result
+}
+
+func TenantPricingSyncOptions(tenantID int, isDefault bool) (map[string]map[string]any, error) {
+	return readModelPricingMapsForTenant(DB, tenantID, isDefault)
+}
+
+// TenantRelayPricing is the model and group pricing snapshot for one tenant request.
+type TenantRelayPricing struct {
+	TenantID       int
+	ModelName      string
+	Values         PricingValues
+	GroupRatios    map[string]float64
+	GroupOverrides map[string]map[string]float64
+}
+
+func ResolveTenantRelayPricing(tenantID int, candidates []string, fallback string) (*TenantRelayPricing, error) {
+	keys := append(slices.Clone(modelPricingOptionKeys), "GroupRatio", "GroupGroupRatio")
+	var rows []TenantOption
+	if err := DB.Where(map[string]any{"tenant_id": tenantID, "key": keys}).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	snapshot := &TenantRelayPricing{
+		TenantID:       tenantID,
+		ModelName:      fallback,
+		GroupRatios:    ratio_setting.DefaultGroupRatioCopy(),
+		GroupOverrides: ratio_setting.DefaultGroupGroupRatioCopy(),
+	}
+	values := defaultPricingMaps()
+	for _, row := range rows {
+		switch row.Key {
+		case "GroupRatio":
+			if err := common.UnmarshalJsonStr(row.Value, &snapshot.GroupRatios); err != nil {
+				return nil, err
+			}
+		case "GroupGroupRatio":
+			if err := common.UnmarshalJsonStr(row.Value, &snapshot.GroupOverrides); err != nil {
+				return nil, err
+			}
+		default:
+			var entries map[string]any
+			if err := common.UnmarshalJsonStr(row.Value, &entries); err != nil {
+				return nil, err
+			}
+			if entries == nil {
+				return nil, fmt.Errorf("%s must be a JSON object", row.Key)
+			}
+			values[row.Key] = entries
+		}
+	}
+	for _, name := range candidates {
+		effective := effectiveModelPricing(values, name)
+		alias := ratio_setting.FormatMatchingModelName(name)
+		_, price := values["ModelPrice"][alias]
+		_, ratio := values["ModelRatio"][alias]
+		if price || ratio || effective["billing_setting.billing_mode"] == billing_setting.BillingModeTieredExpr {
+			snapshot.ModelName, snapshot.Values = name, effective
+			return snapshot, nil
+		}
+	}
+	snapshot.Values = effectiveModelPricing(values, fallback)
+	return snapshot, nil
 }
 
 func modelPricingValues(values map[string]map[string]any, name string) PricingValues {
@@ -225,10 +329,15 @@ func effectiveModelPricing(values map[string]map[string]any, name string) Pricin
 // PreviewModelPricing resolves a complete editable draft using the same defaults
 // as the saved-price display and conversion. It has no write side effects.
 func PreviewModelPricing(name string, draft PricingValues) (PricingValues, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return PreviewModelPricingForTenant(tenantID, isDefault, name, draft)
+}
+
+func PreviewModelPricingForTenant(tenantID int, isDefault bool, name string, draft PricingValues) (PricingValues, error) {
 	if draft == nil {
 		return nil, errors.New("pricing draft is required")
 	}
-	values, _, _, err := readModelPricingMaps(DB)
+	values, err := readModelPricingMapsForTenant(DB, tenantID, isDefault)
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +349,12 @@ func PreviewModelPricing(name string, draft PricingValues) (PricingValues, error
 }
 
 func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
-	values, _, _, err := readModelPricingMaps(DB)
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetModelPricingSnapshotForTenant(tenantID, isDefault, names)
+}
+
+func GetModelPricingSnapshotForTenant(tenantID int, isDefault bool, names []string) (*ModelPricingSnapshot, error) {
+	values, err := readModelPricingMapsForTenant(DB, tenantID, isDefault)
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +375,7 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 		}
 		// A built-in price is listed once it is saved or an enabled channel
 		// serves its model; unused built-ins stay out of the full snapshot.
-		for _, name := range GetEnabledModels() {
+		for _, name := range GetTenantEnabledModels(tenantID, isDefault) {
 			if _, builtin := builtins[name]; builtin {
 				nameSet[name] = true
 			}
@@ -380,9 +494,14 @@ type ModelPricingIssue struct {
 // plugin switched off keeps its prices for when it is switched back on. An
 // empty pluginKey covers every plugin.
 func GetModelPricingIssues(pluginKey string) ([]ModelPricingIssue, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetModelPricingIssuesForTenant(tenantID, isDefault, pluginKey)
+}
+
+func GetModelPricingIssuesForTenant(tenantID int, isDefault bool, pluginKey string) ([]ModelPricingIssue, error) {
 	generation := jsplugin.DefaultRegistry.Generation()
 	served := make(map[string]bool)
-	for _, name := range GetEnabledModels() {
+	for _, name := range GetTenantEnabledModels(tenantID, isDefault) {
 		if declared, ok := generation.CanonicalModel(name); ok {
 			served[declared] = true
 		} else if target, ok := ResolveTaskModelAlias(generation, name); ok && target.Declared != "" {
@@ -402,7 +521,17 @@ func GetModelPricingIssues(pluginKey string) ([]ModelPricingIssue, error) {
 	// Models of the installed versions of plugins with saved prices that are
 	// missing from the live generation, such as plugins switched off.
 	stopped := make(map[string][]string)
-	for key := range billing_setting.GetPluginBillingExprCopy() {
+	var savedVariants map[string]string
+	if isDefault || tenantID <= 0 {
+		savedVariants = billing_setting.GetPluginBillingExprCopy()
+	} else {
+		values, err := readTenantModelPricingMaps(DB, tenantID)
+		if err != nil {
+			return nil, err
+		}
+		savedVariants = pluginBillingExprFromValues(values)
+	}
+	for key := range savedVariants {
 		plugin, name, ok := billing_setting.SplitPluginBillingExprKey(key)
 		if !ok || (pluginKey != "" && plugin != pluginKey) {
 			continue
@@ -424,7 +553,7 @@ func GetModelPricingIssues(pluginKey string) ([]ModelPricingIssue, error) {
 	if len(names) == 0 {
 		return issues, nil
 	}
-	snapshot, err := GetModelPricingSnapshot(slices.Collect(maps.Keys(names)))
+	snapshot, err := GetModelPricingSnapshotForTenant(tenantID, isDefault, slices.Collect(maps.Keys(names)))
 	if err != nil {
 		return nil, err
 	}
@@ -627,7 +756,7 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 	return nil
 }
 
-func UpdateModelPricing(changes []ModelPricingChange) error {
+func validateModelPricingChangesRequest(changes []ModelPricingChange) error {
 	if len(changes) == 0 {
 		return errors.New("select model pricing changes before saving")
 	}
@@ -641,23 +770,82 @@ func UpdateModelPricing(changes []ModelPricingChange) error {
 			return ErrModelPricingConflict
 		}
 	}
-	return mutateModelPricingOptions(func(_ *gorm.DB, values map[string]map[string]any) error {
-		defaults := defaultPricingMaps()
-		for _, change := range changes {
-			previous := modelPricingValues(values, change.ModelName)
-			if ModelPricingVersion(previous) != change.ExpectedVersion {
-				return fmt.Errorf("%w: %s", ErrModelPricingConflict, change.ModelName)
-			}
-			pricing := change.Pricing
-			if change.Reset {
-				pricing = modelPricingValues(defaults, change.ModelName)
-			}
-			if err := validateModelPricing(change.ModelName, pricing, previous); err != nil {
-				return err
-			}
-			replaceModelPricing(values, change.ModelName, pricing)
+	return nil
+}
+
+func applyModelPricingChanges(values map[string]map[string]any, changes []ModelPricingChange) error {
+	defaults := defaultPricingMaps()
+	for _, change := range changes {
+		previous := modelPricingValues(values, change.ModelName)
+		if ModelPricingVersion(previous) != change.ExpectedVersion {
+			return fmt.Errorf("%w: %s", ErrModelPricingConflict, change.ModelName)
 		}
-		return nil
+		pricing := change.Pricing
+		if change.Reset {
+			pricing = modelPricingValues(defaults, change.ModelName)
+		}
+		if err := validateModelPricing(change.ModelName, pricing, previous); err != nil {
+			return err
+		}
+		replaceModelPricing(values, change.ModelName, pricing)
+	}
+	return nil
+}
+
+func applyModelPricingOptionUpdates(values map[string]map[string]any, updates map[string]string) error {
+	previous := maps.Clone(values)
+	names := make(map[string]bool)
+	for key, raw := range updates {
+		if !IsModelPricingOption(key) {
+			return fmt.Errorf("unsupported pricing field: %s", key)
+		}
+		var entries map[string]any
+		if err := common.UnmarshalJsonStr(raw, &entries); err != nil {
+			return err
+		}
+		if entries == nil {
+			return fmt.Errorf("%s must be a JSON object", key)
+		}
+		for _, entriesForKey := range []map[string]any{values[key], entries} {
+			for name := range entriesForKey {
+				if key == billing_setting.PluginBillingExprOption {
+					_, model, ok := billing_setting.SplitPluginBillingExprKey(name)
+					if !ok {
+						return fmt.Errorf("invalid plugin billing expression key: %s", name)
+					}
+					name = model
+				}
+				names[name] = true
+			}
+		}
+		values[key] = entries
+	}
+	for name := range names {
+		if err := validateModelPricing(name, modelPricingValues(values, name), modelPricingValues(previous, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func UpdateModelPricing(changes []ModelPricingChange) error {
+	if err := validateModelPricingChangesRequest(changes); err != nil {
+		return err
+	}
+	return mutateModelPricingOptions(func(_ *gorm.DB, values map[string]map[string]any) error {
+		return applyModelPricingChanges(values, changes)
+	})
+}
+
+func UpdateModelPricingForTenant(tenantID int, isDefault bool, changes []ModelPricingChange) error {
+	if isDefault || tenantID <= 0 {
+		return UpdateModelPricing(changes)
+	}
+	if err := validateModelPricingChangesRequest(changes); err != nil {
+		return err
+	}
+	return mutateTenantModelPricingOptions(tenantID, nil, func(_ *gorm.DB, values map[string]map[string]any) error {
+		return applyModelPricingChanges(values, changes)
 	})
 }
 
@@ -665,35 +853,70 @@ func UpdateModelPricing(changes []ModelPricingChange) error {
 // locking, validation and transaction path as the model-level API.
 func UpdateModelPricingOptions(updates map[string]string) error {
 	return mutateModelPricingOptions(func(_ *gorm.DB, values map[string]map[string]any) error {
-		previous := maps.Clone(values)
-		names := make(map[string]bool)
-		for key, raw := range updates {
-			if !IsModelPricingOption(key) {
-				return fmt.Errorf("unsupported pricing field: %s", key)
-			}
-			var entries map[string]any
-			if err := common.UnmarshalJsonStr(raw, &entries); err != nil {
+		return applyModelPricingOptionUpdates(values, updates)
+	})
+}
+
+func UpdateTenantModelPricingOptions(tenantID int, updates map[string]string) error {
+	if tenantID <= 0 {
+		return errors.New("tenant id is required")
+	}
+	explicitKeys := make([]string, 0, len(updates))
+	for key := range updates {
+		explicitKeys = append(explicitKeys, key)
+	}
+	return mutateTenantModelPricingOptions(tenantID, explicitKeys, func(_ *gorm.DB, values map[string]map[string]any) error {
+		return applyModelPricingOptionUpdates(values, updates)
+	})
+}
+
+func ResetModelRatioForTenant(tenantID int, isDefault bool) error {
+	defaultStr := ratio_setting.DefaultModelRatio2JSONString()
+	if isDefault || tenantID <= 0 {
+		if err := UpdateOption("ModelRatio", defaultStr); err != nil {
+			return err
+		}
+		return ratio_setting.UpdateModelRatioByJSONString(defaultStr)
+	}
+	return UpdateTenantModelPricingOptions(tenantID, map[string]string{"ModelRatio": defaultStr})
+}
+
+func mutateTenantModelPricingOptions(tenantID int, explicitKeys []string, mutate func(*gorm.DB, map[string]map[string]any) error) error {
+	tenantModelPricingMutationMu.Lock()
+	defer tenantModelPricingMutationMu.Unlock()
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var target Tenant
+		if err := lockForUpdate(tx).First(&target, tenantID).Error; err != nil {
+			return err
+		}
+		if target.Slug == "default" {
+			return errors.New("use default pricing update path for default tenant")
+		}
+		values, err := readTenantModelPricingMaps(lockForUpdate(tx), tenantID)
+		if err != nil {
+			return err
+		}
+		before := make(map[string]string, len(modelPricingOptionKeys))
+		for _, key := range modelPricingOptionKeys {
+			encoded, err := common.Marshal(values[key])
+			if err != nil {
 				return err
 			}
-			if entries == nil {
-				return fmt.Errorf("%s must be a JSON object", key)
-			}
-			for _, entriesForKey := range []map[string]any{values[key], entries} {
-				for name := range entriesForKey {
-					if key == billing_setting.PluginBillingExprOption {
-						_, model, ok := billing_setting.SplitPluginBillingExprKey(name)
-						if !ok {
-							return fmt.Errorf("invalid plugin billing expression key: %s", name)
-						}
-						name = model
-					}
-					names[name] = true
-				}
-			}
-			values[key] = entries
+			before[key] = string(encoded)
 		}
-		for name := range names {
-			if err := validateModelPricing(name, modelPricingValues(values, name), modelPricingValues(previous, name)); err != nil {
+		if err := mutate(tx, values); err != nil {
+			return err
+		}
+		for _, key := range modelPricingOptionKeys {
+			encoded, err := common.Marshal(values[key])
+			if err != nil {
+				return err
+			}
+			after := string(encoded)
+			if after == before[key] && !slices.Contains(explicitKeys, key) {
+				continue
+			}
+			if err := upsertTenantOptionRow(tx, tenantID, key, after); err != nil {
 				return err
 			}
 		}

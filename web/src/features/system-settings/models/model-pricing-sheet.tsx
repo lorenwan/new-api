@@ -88,6 +88,7 @@ import {
 import type { BillingUsageSchema } from '@/features/pricing/types'
 import { useDebounce } from '@/hooks/use-debounce'
 import { handleServerError } from '@/lib/handle-server-error'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { cn } from '@/lib/utils'
 import { usePricingPreferencesStore } from '@/stores/pricing-preferences-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
@@ -299,7 +300,11 @@ export const ModelPricingEditorPanel = forwardRef<
   }
   const debouncedPreviewRequest = useDebounce(previewRequest, 250)
   const pricePreview = useQuery({
-    queryKey: ['model-pricing-preview', debouncedPreviewRequest],
+    queryKey: [
+      'model-pricing-preview',
+      getCurrentTenantKey(),
+      debouncedPreviewRequest,
+    ],
     queryFn: () => previewModelPricing(JSON.parse(debouncedPreviewRequest)),
     enabled:
       Boolean(debouncedPreviewRequest) &&

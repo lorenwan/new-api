@@ -3,12 +3,15 @@ package model
 import (
 	"fmt"
 	"maps"
+	"math"
 	"strconv"
 	"sync"
 	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/console_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -43,6 +46,15 @@ var tenantOptionKeys = map[string]struct{}{
 	"checkin_setting.min_quota": {},
 	"checkin_setting.max_quota": {},
 
+	// Group routing and pricing
+	"GroupRatio":          {},
+	"GroupGroupRatio":     {},
+	"UserUsableGroups":    {},
+	"AutoGroups":          {},
+	"MaxTokenAutoGroups":  {},
+	"DefaultUseAutoGroup": {},
+	"group_ratio_setting.group_special_usable_group": {},
+
 	// Module visibility
 	"HeaderNavModules":    {},
 	"SidebarModulesAdmin": {},
@@ -51,7 +63,7 @@ var tenantOptionKeys = map[string]struct{}{
 // IsTenantOptionKey reports whether key is stored and applied per tenant.
 func IsTenantOptionKey(key string) bool {
 	_, ok := tenantOptionKeys[key]
-	return ok
+	return ok || IsModelPricingOption(key)
 }
 
 // tenantOptionDefaults holds the program built-in values a tenant without a
@@ -106,6 +118,16 @@ func TenantOptions(tenantID int) (map[string]string, error) {
 func UpdateTenantOption(tenantID int, key, value string) error {
 	if tenantID <= 0 || !IsTenantOptionKey(key) {
 		return fmt.Errorf("invalid tenant option")
+	}
+	if IsModelPricingOption(key) {
+		var target Tenant
+		if err := DB.First(&target, tenantID).Error; err != nil {
+			return err
+		}
+		if target.Slug == "default" {
+			return UpdateModelPricingOptions(map[string]string{key: value})
+		}
+		return UpdateTenantModelPricingOptions(tenantID, map[string]string{key: value})
 	}
 	if err := validateTenantOption(key, value); err != nil {
 		return err
@@ -220,9 +242,61 @@ func validateTenantOption(key, value string) error {
 		return validateJSONOptionShape(key, value, true)
 	case "Chats":
 		return validateJSONOptionShape(key, value, false)
-	case "checkin_setting.enabled":
+	case "checkin_setting.enabled", "DefaultUseAutoGroup":
 		if _, err := strconv.ParseBool(value); err != nil {
 			return common.NewMessage("Invalid parameters")
+		}
+	case "GroupRatio":
+		if err := validateJSONOptionShape(key, value, true); err != nil {
+			return err
+		}
+		return ratio_setting.CheckGroupRatio(value)
+	case "GroupGroupRatio":
+		if err := validateJSONOptionShape(key, value, true); err != nil {
+			return err
+		}
+		var overrides map[string]map[string]float64
+		if err := common.UnmarshalJsonStr(value, &overrides); err != nil {
+			return common.NewMessage("{{key}} contains invalid JSON: {{error}}", map[string]any{"key": key, "error": err.Error()})
+		}
+		for sourceGroup, targets := range overrides {
+			if targets == nil {
+				return common.NewMessage("{{key}} entry {{group}} must be a JSON object", map[string]any{"key": key, "group": sourceGroup})
+			}
+			for targetGroup, ratio := range targets {
+				if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio < 0 {
+					return common.NewMessage("group ratio must be not less than 0: {{group}}", map[string]any{"group": targetGroup})
+				}
+			}
+		}
+	case "UserUsableGroups":
+		if err := validateJSONOptionShape(key, value, true); err != nil {
+			return err
+		}
+		var groups map[string]string
+		if err := common.UnmarshalJsonStr(value, &groups); err != nil {
+			return common.NewMessage("{{key}} contains invalid JSON: {{error}}", map[string]any{"key": key, "error": err.Error()})
+		}
+	case "group_ratio_setting.group_special_usable_group":
+		if err := validateJSONOptionShape(key, value, true); err != nil {
+			return err
+		}
+		var special map[string]map[string]string
+		if err := common.UnmarshalJsonStr(value, &special); err != nil {
+			return common.NewMessage("{{key}} contains invalid JSON: {{error}}", map[string]any{"key": key, "error": err.Error()})
+		}
+		for groupName, entries := range special {
+			if entries == nil {
+				return common.NewMessage("{{key}} entry {{group}} must be a JSON object", map[string]any{"key": key, "group": groupName})
+			}
+		}
+	case "AutoGroups":
+		if err := validateJSONOptionShape(key, value, false); err != nil {
+			return err
+		}
+		var groups []string
+		if err := common.UnmarshalJsonStr(value, &groups); err != nil {
+			return common.NewMessage("{{key}} contains invalid JSON: {{error}}", map[string]any{"key": key, "error": err.Error()})
 		}
 	case "checkin_setting.min_quota", "checkin_setting.max_quota":
 		quota, err := strconv.Atoi(value)
@@ -263,6 +337,96 @@ func validateJSONOptionShape(key, value string, wantObject bool) error {
 		shape = "a JSON object"
 	}
 	return common.NewMessage("{{key}} must be {{shape}}", map[string]any{"key": key, "shape": shape})
+}
+
+type TenantGroupSettings struct {
+	UserUsableGroups        map[string]string
+	GroupSpecialUsableGroup map[string]map[string]string
+	GroupRatios             map[string]float64
+	GroupGroupRatios        map[string]map[string]float64
+	AutoGroups              []string
+	MaxTokenAutoGroups      int
+	DefaultUseAutoGroup     bool
+}
+
+var tenantGroupSettingKeys = []string{
+	"UserUsableGroups",
+	"group_ratio_setting.group_special_usable_group",
+	"GroupRatio",
+	"GroupGroupRatio",
+	"AutoGroups",
+	"MaxTokenAutoGroups",
+	"DefaultUseAutoGroup",
+}
+
+func defaultTenantGroupSettings() *TenantGroupSettings {
+	return &TenantGroupSettings{
+		UserUsableGroups:        setting.DefaultUserUsableGroupsCopy(),
+		GroupSpecialUsableGroup: ratio_setting.DefaultGroupSpecialUsableGroupCopy(),
+		GroupRatios:             ratio_setting.DefaultGroupRatioCopy(),
+		GroupGroupRatios:        ratio_setting.DefaultGroupGroupRatioCopy(),
+		AutoGroups:              setting.DefaultAutoGroupsCopy(),
+		MaxTokenAutoGroups:      setting.DefaultMaxTokenAutoGroups,
+		DefaultUseAutoGroup:     false,
+	}
+}
+
+func GetTenantGroupSettings(tenantID int, isDefault bool) (*TenantGroupSettings, error) {
+	if isDefault || tenantID <= 0 {
+		return &TenantGroupSettings{
+			UserUsableGroups:        setting.GetUserUsableGroupsCopy(),
+			GroupSpecialUsableGroup: ratio_setting.GetGroupRatioSetting().GroupSpecialUsableGroup.ReadAll(),
+			GroupRatios:             ratio_setting.GetGroupRatioCopy(),
+			GroupGroupRatios:        ratio_setting.GetGroupRatioSetting().GroupGroupRatio.ReadAll(),
+			AutoGroups:              setting.GetAutoGroups(),
+			MaxTokenAutoGroups:      setting.GetMaxTokenAutoGroups(),
+			DefaultUseAutoGroup:     setting.DefaultUseAutoGroup,
+		}, nil
+	}
+	cfg := defaultTenantGroupSettings()
+	if DB == nil {
+		return cfg, nil
+	}
+	var rows []TenantOption
+	if err := DB.Where("tenant_id = ?", tenantID).Where(commonKeyCol+" IN ?", tenantGroupSettingKeys).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		switch row.Key {
+		case "UserUsableGroups":
+			var parsed map[string]string
+			if err := common.UnmarshalJsonStr(row.Value, &parsed); err == nil && parsed != nil {
+				cfg.UserUsableGroups = parsed
+			}
+		case "group_ratio_setting.group_special_usable_group":
+			var parsed map[string]map[string]string
+			if err := common.UnmarshalJsonStr(row.Value, &parsed); err == nil && parsed != nil {
+				cfg.GroupSpecialUsableGroup = parsed
+			}
+		case "GroupRatio":
+			var parsed map[string]float64
+			if err := common.UnmarshalJsonStr(row.Value, &parsed); err == nil && parsed != nil {
+				cfg.GroupRatios = parsed
+			}
+		case "GroupGroupRatio":
+			var parsed map[string]map[string]float64
+			if err := common.UnmarshalJsonStr(row.Value, &parsed); err == nil && parsed != nil {
+				cfg.GroupGroupRatios = parsed
+			}
+		case "AutoGroups":
+			var parsed []string
+			if err := common.UnmarshalJsonStr(row.Value, &parsed); err == nil && parsed != nil {
+				cfg.AutoGroups = parsed
+			}
+		case "MaxTokenAutoGroups":
+			if count, err := strconv.Atoi(row.Value); err == nil && count > 0 {
+				cfg.MaxTokenAutoGroups = count
+			}
+		case "DefaultUseAutoGroup":
+			cfg.DefaultUseAutoGroup = row.Value == "true"
+		}
+	}
+	return cfg, nil
 }
 
 // backfillDefaultTenantOptions copies the legacy business settings of the

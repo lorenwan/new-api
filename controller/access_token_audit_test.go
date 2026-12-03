@@ -1232,6 +1232,7 @@ func TestIndependentAuditLogStores(t *testing.T) {
 					assert.NotContains(t, strings.ToUpper(create), "TTL")
 					require.NoError(t, model.LOG_DB.Raw("SHOW CREATE TABLE logs").Scan(&create).Error)
 					assert.Contains(t, strings.ToUpper(create), "TTL")
+					assert.Contains(t, create, "tenant_id")
 				}
 			})
 		}

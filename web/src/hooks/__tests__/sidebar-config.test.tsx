@@ -368,11 +368,14 @@ describe('tenant settings navigation', () => {
       '/system-settings/site/notice',
       '/system-settings/site/header-navigation',
       '/system-settings/site/sidebar-modules',
+      '/system-settings/billing/model-pricing',
+      '/system-settings/billing/group-pricing',
+      '/system-settings/billing/checkin',
       '/system-settings/content/announcements',
       '/system-settings/content/api-info',
       '/system-settings/content/faq',
       '/system-settings/content/chat',
     ])
-    expect(get).not.toHaveBeenCalledWith('/api/option/model_pricing/issues')
+    expect(get).toHaveBeenCalledWith('/api/option/model_pricing/issues')
   })
 })
