@@ -590,6 +590,13 @@ func GetAuditLogs(c *gin.Context) {
 	}
 	filter := model.AuditLogFilter{Username: c.Query("username"), Category: c.Query("category"), TokenRef: c.Query("token_ref"), ExcludeTokenRef: c.Query("exclude_token_ref"), RequestId: c.Query("request_id")}
 	viewerRole := c.GetInt("role")
+	if c.Query("tenant") != "" {
+		tenantID, _ := resolveCatalogTenant(c)
+		filter.TenantID = &tenantID
+	} else if c.FullPath() != "/api/audit/self" {
+		tenantID := 0
+		filter.TenantID = &tenantID
+	}
 	if c.FullPath() == "/api/audit/self" {
 		filter.UserId = c.GetInt("id")
 		filter.Username = ""

@@ -162,3 +162,28 @@ func resolveTenantFilterTarget(db *gorm.DB, tenantID int) (int, bool) {
 	}
 	return tenantID, err == nil && tenantID == defID
 }
+
+// TenantQueryScope carries the server-resolved tenant boundary into reports.
+// A zero value is reserved for trusted legacy callers without a tenant filter.
+type TenantQueryScope struct {
+	TenantID  int
+	IsDefault bool
+}
+
+func (s TenantQueryScope) Apply(query *gorm.DB, table string) *gorm.DB {
+	if s.TenantID <= 0 && !s.IsDefault {
+		return query
+	}
+	return applyTenantFilter(query, table, s.TenantID, s.IsDefault)
+}
+
+func (s TenantQueryScope) Matches(tenantID int) bool {
+	return (s.TenantID <= 0 && !s.IsDefault) || matchesTenantID(tenantID, s.TenantID, s.IsDefault)
+}
+
+func reportingScope(scopes []TenantQueryScope) TenantQueryScope {
+	if len(scopes) == 0 {
+		return TenantQueryScope{}
+	}
+	return scopes[0]
+}

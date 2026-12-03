@@ -73,3 +73,11 @@ func resolvePublicTenant(c *gin.Context) (int, bool, error) {
 	tenantID, isDefault := model.ResolveTenantFilterTarget(model.DB, 0)
 	return tenantID, isDefault, nil
 }
+
+func reportingTenant(c *gin.Context) model.TenantQueryScope {
+	tenantID, isDefault := resolveCatalogTenant(c)
+	if c.GetInt("tenant_id") > 0 {
+		tenantID, isDefault = model.ResolveTenantFilterTarget(model.DB, c.GetInt("tenant_id"))
+	}
+	return model.TenantQueryScope{TenantID: tenantID, IsDefault: isDefault}
+}

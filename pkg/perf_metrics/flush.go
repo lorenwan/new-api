@@ -38,6 +38,7 @@ func flushCompletedBuckets() {
 		}
 
 		err := model.UpsertPerfMetric(&model.PerfMetric{
+			TenantID:       k.tenantID,
 			ModelName:      k.model,
 			Group:          k.group,
 			BucketTs:       k.bucketTs,

@@ -33,6 +33,7 @@ func setupTenantCatalogRouterTest(t *testing.T) (*gin.Engine, []model.Tenant, *m
 		&model.UserAccessToken{},
 		&model.AuditLog{},
 		&model.Log{},
+		&model.QuotaData{},
 		&model.Tenant{},
 		&model.TenantMembership{},
 		&model.TenantUserAccount{},

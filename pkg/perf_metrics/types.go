@@ -1,6 +1,9 @@
 package perfmetrics
 
-import "sync/atomic"
+import (
+	"github.com/QuantumNous/new-api/model"
+	"sync/atomic"
+)
 
 type Store interface {
 	Record(sample Sample)
@@ -8,6 +11,7 @@ type Store interface {
 }
 
 type Sample struct {
+	TenantID     int
 	Model        string
 	Group        string
 	LatencyMs    int64
@@ -19,9 +23,10 @@ type Sample struct {
 }
 
 type QueryParams struct {
-	Model string
-	Group string
-	Hours int
+	Tenant model.TenantQueryScope
+	Model  string
+	Group  string
+	Hours  int
 	// AllowedGroups restricts both the per-group results and the model summary;
 	// nil allows every group.
 	AllowedGroups []string
@@ -86,6 +91,7 @@ type SummaryAllResult struct {
 }
 
 type bucketKey struct {
+	tenantID int
 	model    string
 	group    string
 	bucketTs int64

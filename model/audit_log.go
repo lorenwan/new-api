@@ -24,12 +24,13 @@ const (
 // AuditLog is retained independently of usage logs and their cleanup/TTL policy.
 // TokenRef identifies a PAT generation without storing its bearer credential.
 type AuditLog struct {
+	TenantID   int        `json:"tenant_id" gorm:"not null;default:0;index:idx_audit_tenant_time,priority:1"`
 	Id         int        `json:"id"`
 	EventId    string     `json:"event_id" gorm:"type:varchar(64);uniqueIndex;index:idx_audit_time_event,priority:2"`
 	UserId     int        `json:"user_id" gorm:"index:idx_audit_user_time,priority:1"`
 	Username   string     `json:"username" gorm:"type:varchar(64);index"`
 	ActorRole  int        `json:"actor_role"` // Immutable role of the actor when the event began, not the log owner.
-	CreatedAt  int64      `json:"created_at" gorm:"type:bigint;index:idx_audit_user_time,priority:2;index:idx_audit_token_time,priority:2;index;index:idx_audit_time_event,priority:1"`
+	CreatedAt  int64      `json:"created_at" gorm:"type:bigint;index:idx_audit_user_time,priority:2;index:idx_audit_token_time,priority:2;index;index:idx_audit_time_event,priority:1;index:idx_audit_tenant_time,priority:2"`
 	Category   string     `json:"category" gorm:"type:varchar(24);index"`
 	Action     string     `json:"action" gorm:"type:varchar(128)"`
 	TokenRef   string     `json:"token_ref" gorm:"type:varchar(64);index:idx_audit_token_time,priority:1"`
@@ -46,6 +47,7 @@ type AuditLog struct {
 }
 
 type AuditLogFilter struct {
+	TenantID        *int // nil preserves the global account audit view; zero selects global events.
 	SelfView        bool // Server-selected metadata projection, independent of the viewer's actual role.
 	UserId          int
 	Username        string
@@ -87,6 +89,18 @@ func RecordAuditLog(c *gin.Context, entry AuditLog) {
 			entry.AuthMethod = "session"
 			if c.GetBool("use_access_token") {
 				entry.AuthMethod = "access_token"
+			}
+		}
+	}
+	if entry.Category == AuditCategoryOperation || entry.Category == AuditCategoryAccessToken {
+		if entry.TenantID == 0 && c != nil {
+			entry.TenantID = c.GetInt("tenant_id")
+		}
+		if entry.Other.Op != nil {
+			if id, ok := entry.Other.Op.Params["target_tenant_id"].(int); ok && id > 0 {
+				entry.TenantID = id
+			} else if id, ok := entry.Other.Op.Params["tenant_id"].(int); ok && id > 0 && entry.TenantID == 0 {
+				entry.TenantID = id
 			}
 		}
 	}
@@ -138,6 +152,9 @@ func RecordAuditLog(c *gin.Context, entry AuditLog) {
 
 func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*AuditLog, int64, error) {
 	query := LOG_DB.Model(&AuditLog{})
+	if filter.TenantID != nil {
+		query = query.Where("tenant_id = ?", *filter.TenantID)
+	}
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		// Decode native JSON through database/sql as text for AuditOther.Scan.
 		// Preserve numeric metadata instead of returning quoted Int64 values.
@@ -252,14 +269,18 @@ func MigrateAuditLogs() error {
 	if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return LOG_DB.AutoMigrate(&AuditLog{})
 	}
-	return LOG_DB.Exec(`CREATE TABLE IF NOT EXISTS audit_logs (
+	if err := LOG_DB.Exec(`CREATE TABLE IF NOT EXISTS audit_logs (
+ tenant_id Int64 DEFAULT 0,
 		id Int64 DEFAULT 0, event_id String, user_id Int64, username String, actor_role Int32,
 		created_at Int64, category String, action String, token_ref String,
 		auth_method String, ip String, user_agent String, method String, route String,
 		status Int32, success UInt8, request_id String, content String, other JSON
 	) ENGINE = MergeTree()
 	PARTITION BY toYYYYMM(toDateTime(created_at))
-	ORDER BY (created_at, event_id)`).Error
+	ORDER BY (created_at, event_id)`).Error; err != nil {
+		return err
+	}
+	return LOG_DB.Exec("ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS tenant_id Int64 DEFAULT 0").Error
 }
 
 func ValidAuditCategory(category string) bool {
