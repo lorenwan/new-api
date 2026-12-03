@@ -90,6 +90,7 @@ func setupSecurityEnrollmentTest(t *testing.T) (*model.User, service.AuthIdentit
 		dbType = common.DatabaseTypePostgreSQL
 	}
 	common.SetDatabaseTypes(dbType, dbType)
+	model.InitColumnVars()
 	common.PasswordLoginEncryptionEnabled = false
 	common.RedisEnabled = false
 	common.SessionSecret = "security-enrollment-test-secret"

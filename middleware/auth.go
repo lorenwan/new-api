@@ -64,7 +64,11 @@ func authHelper(c *gin.Context, minRole int) {
 	}
 	slug, explicit := c.GetQuery("tenant")
 	tenantRoute := requiresTenantScope(c)
-	if explicit && tenantRoute && slug != "default" && (useAccessToken || !isTenantSelfRoute(c)) {
+	if explicit && tenantRoute && slug != "default" && (useAccessToken || (!isTenantSelfRoute(c) && !isTenantUserManagementRoute(c))) {
+		abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
+		return
+	}
+	if tenantRoute && c.Query("scope") == "platform" && !isTenantUserManagementRoute(c) && !isTenantSelfRoute(c) {
 		abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
 		return
 	}
@@ -84,7 +88,15 @@ func authHelper(c *gin.Context, minRole int) {
 		abortWithWebMessage(c, http.StatusForbidden, "TENANT_ACCESS_DENIED", common.NewMessage("Tenant access denied"))
 		return
 	}
-	if user.Role < minRole {
+	effectiveRole := user.Role
+	if scope, ok := c.Get("tenant_scope"); ok {
+		if isTenantUserManagementRoute(c) {
+			effectiveRole = scope.(TenantScope).Role
+		} else {
+			effectiveRole = min(effectiveRole, scope.(TenantScope).Role)
+		}
+	}
+	if effectiveRole < minRole {
 		abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
 		return
 	}
@@ -100,6 +112,10 @@ func authHelper(c *gin.Context, minRole int) {
 		return
 	}
 	setDashboardAuthContext(c, user, identity, useAccessToken)
+	if tenantRoute {
+		c.Set("platform_role", user.Role)
+		c.Set("role", effectiveRole)
+	}
 	if lookup != nil {
 		setAccessTokenContext(c, lookup)
 	}

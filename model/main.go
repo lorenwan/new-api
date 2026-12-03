@@ -64,6 +64,13 @@ func initCol() {
 	}
 }
 
+// InitColumnVars applies dialect-specific column quoting for the currently
+// configured main and log database types. Tests that open their own database
+// and set the database types directly must call it after SetDatabaseTypes.
+func InitColumnVars() {
+	initCol()
+}
+
 var DB *gorm.DB
 
 var LOG_DB *gorm.DB
