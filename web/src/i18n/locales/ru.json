@@ -6608,6 +6608,7 @@
     "Text, {{value}} characters": "Текст, символов: {{value}}",
     "That page's address starts with:": "Адрес этой страницы начинается с:",
     "The # Changelog heading is missing": "Нет заголовка # Changelog",
+    "The access token is not authorized for this tenant": "Этот токен доступа не даёт доступа к данному арендатору",
     "The access token lacks the required permission": "У токена доступа нет нужного права",
     "The access token lacks the required permission: {{scope}}": "У токена доступа нет нужного разрешения: {{scope}}",
     "The account and history are preserved. Tenant API keys will be revoked.": "Учётная запись и история сохранятся. Ключи API арендатора будут отозваны.",

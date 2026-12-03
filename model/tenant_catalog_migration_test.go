@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -244,4 +245,122 @@ func TestTenantCatalogMigrationThreeDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.Create(&Ability{TenantID: 2, Group: "default", Model: "legacy-model", ChannelId: 1, Enabled: true}).Error)
 		})
 	}
+}
+
+func TestTenantTokenMigrationThreeDatabaseMatrix(t *testing.T) {
+	dialects := []string{"sqlite", "mysql", "postgres"}
+	for _, dialect := range dialects {
+		t.Run(dialect+"/fresh", func(t *testing.T) {
+			db := openIsolatedCatalogTestDB(t, dialect)
+			recorder := &migrationSQLRecorder{}
+			migDB := db.Session(&gorm.Session{Logger: recorder})
+			require.NoError(t, migDB.AutoMigrate(&Tenant{}, &Token{}, &UserAccessToken{}))
+			_ = recorder.schemaMutations()
+			secondPass := db.Session(&gorm.Session{Logger: &migrationSQLRecorder{}})
+			require.NoError(t, secondPass.AutoMigrate(&Tenant{}, &Token{}, &UserAccessToken{}))
+			assert.Empty(t, secondPass.Logger.(*migrationSQLRecorder).schemaMutations(), "second AutoMigrate on fresh %s DB must emit zero DDL", dialect)
+			assert.True(t, db.Migrator().HasIndex(&Token{}, "idx_token_tenant_user"))
+			assert.True(t, db.Migrator().HasIndex(&UserAccessToken{}, "idx_user_access_token_user_tenant"))
+		})
+
+		t.Run(dialect+"/upgrade_from_rc52", func(t *testing.T) {
+			db := openIsolatedCatalogTestDB(t, dialect)
+			type legacyToken struct {
+				Id                 int            `json:"id"`
+				UserId             int            `json:"user_id" gorm:"index"`
+				Key                string         `json:"key" gorm:"type:varchar(128);uniqueIndex"`
+				Status             int            `json:"status" gorm:"default:1"`
+				Name               string         `json:"name" gorm:"index" `
+				CreatedTime        int64          `json:"created_time" gorm:"bigint"`
+				AccessedTime       int64          `json:"accessed_time" gorm:"bigint"`
+				ExpiredTime        int64          `json:"expired_time" gorm:"bigint;default:-1"` // -1 means never expired
+				RemainQuota        int            `json:"remain_quota" gorm:"default:0"`
+				UnlimitedQuota     bool           `json:"unlimited_quota"`
+				ModelLimitsEnabled bool           `json:"model_limits_enabled"`
+				ModelLimits        string         `json:"model_limits" gorm:"type:text"`
+				AllowIps           *string        `json:"allow_ips" gorm:"default:''"`
+				UsedQuota          int            `json:"used_quota" gorm:"default:0"` // used quota
+				Group              string         `json:"group" gorm:"default:''"`
+				CrossGroupRetry    bool           `json:"cross_group_retry"` // 跨分组重试，仅auto分组有效
+				AutoGroups         string         `json:"-" gorm:"type:text"`
+				DeletedAt          gorm.DeletedAt `gorm:"index"`
+				// 允许用此令牌查询所属用户的额度；新建令牌默认开启，已有令牌升级后保持关闭
+				AllowUserQuotaQuery bool `json:"allow_user_quota_query"`
+			}
+			type legacyUserAccessToken struct {
+				Id         int    `json:"id"`
+				UserId     int    `json:"-" gorm:"index"`
+				Name       string `json:"name" gorm:"type:varchar(64)"`
+				TokenHash  string `json:"token_ref" gorm:"type:varchar(64);uniqueIndex"`
+				TokenHint  string `json:"token_hint" gorm:"type:varchar(8)"`
+				Scopes     string `json:"-" gorm:"type:varchar(2048)"`
+				ExpiresAt  int64  `json:"expires_at" gorm:"type:bigint;index"`
+				LastUsedAt int64  `json:"last_used_at" gorm:"type:bigint"`
+				LastUsedIp string `json:"last_used_ip" gorm:"type:varchar(64)"`
+				CreatedAt  int64  `json:"created_at" gorm:"type:bigint"`
+			}
+			require.NoError(t, db.Table("tokens").AutoMigrate(&legacyToken{}))
+			require.NoError(t, db.Table("user_access_tokens").AutoMigrate(&legacyUserAccessToken{}))
+			require.NoError(t, db.Table("tokens").Create(&legacyToken{UserId: 10, Key: "legacy-api-key-0123456789012345678901234567890123", Name: "legacy-key", Status: 1}).Error)
+			require.NoError(t, db.Table("user_access_tokens").Create(&legacyUserAccessToken{UserId: 10, Name: "legacy-pat", TokenHash: "hash-legacy-pat", TokenHint: "pat1", Scopes: `["api_key:read"]`}).Error)
+
+			require.NoError(t, db.AutoMigrate(&Tenant{}, &Token{}, &UserAccessToken{}))
+			secondPass := db.Session(&gorm.Session{Logger: &migrationSQLRecorder{}})
+			require.NoError(t, secondPass.AutoMigrate(&Tenant{}, &Token{}, &UserAccessToken{}))
+			assert.Empty(t, secondPass.Logger.(*migrationSQLRecorder).schemaMutations(), "second AutoMigrate after %s upgrade must emit zero DDL", dialect)
+
+			defTenant := Tenant{Slug: "default", Name: "Default", Status: 1}
+			require.NoError(t, db.Create(&defTenant).Error)
+
+			var storedToken Token
+			require.NoError(t, db.Where("name = ?", "legacy-key").First(&storedToken).Error)
+			assert.Equal(t, 0, storedToken.TenantID)
+			assert.Equal(t, "legacy-api-key-0123456789012345678901234567890123", storedToken.Key)
+			assert.True(t, db.Migrator().HasIndex(&Token{}, "idx_tokens_key"))
+			var filteredTokens []Token
+			require.NoError(t, applyTenantFilter(db.Model(&Token{}).Where("user_id = ?", 10), "", defTenant.ID, true).Find(&filteredTokens).Error)
+			require.Len(t, filteredTokens, 1)
+			var nonDefault []Token
+			require.NoError(t, applyTenantFilter(db.Model(&Token{}).Where("user_id = ?", 10), "", defTenant.ID+1, false).Find(&nonDefault).Error)
+			assert.Empty(t, nonDefault)
+
+			var storedPAT UserAccessToken
+			require.NoError(t, db.Where("token_hash = ?", "hash-legacy-pat").First(&storedPAT).Error)
+			assert.Equal(t, 0, storedPAT.TenantID)
+			assert.Equal(t, `["api_key:read"]`, storedPAT.Scopes)
+			assert.True(t, db.Migrator().HasIndex(&UserAccessToken{}, "idx_user_access_tokens_token_hash"))
+			resolvedTenant, isDefault, err := ResolveAccessTokenTenant(db, &storedPAT)
+			require.NoError(t, err)
+			assert.True(t, isDefault)
+			assert.Equal(t, defTenant.ID, resolvedTenant.ID)
+		})
+	}
+}
+
+func TestTokenCachePreservesTenantID(t *testing.T) {
+	useUserCacheMiniRedis(t)
+	token := Token{
+		Id:             42,
+		TenantID:       7,
+		UserId:         9,
+		Key:            "cache-tenant-key-0123456789abcdef0123456789abcdef",
+		Status:         1,
+		Name:           "tenant-7-key",
+		UnlimitedQuota: true,
+		ExpiredTime:    -1,
+	}
+	res, err := cacheInitToken(token)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res)
+
+	cached, err := cacheGetTokenByKey(token.Key)
+	require.NoError(t, err)
+	assert.Equal(t, 7, cached.TenantID)
+	assert.Equal(t, token.UserId, cached.UserId)
+
+	// Mutating TenantID in Redis without re-signing HMAC must fail verification.
+	rdbKey := getTokenCacheKey(token.Key)
+	require.NoError(t, common.RDB.HSet(t.Context(), rdbKey, "TenantID", 99).Err())
+	_, err = cacheGetTokenByKey(token.Key)
+	require.Error(t, err)
 }

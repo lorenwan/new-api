@@ -13,7 +13,7 @@ import (
 
 type Token struct {
 	Id                 int            `json:"id"`
-	TenantID           int            `json:"tenant_id,omitempty" gorm:"index:idx_token_tenant_user,priority:1"`
+	TenantID           int            `json:"tenant_id,omitempty" gorm:"not null;default:0;index:idx_token_tenant_user,priority:1"`
 	UserId             int            `json:"user_id" gorm:"index;index:idx_token_tenant_user,priority:2"`
 	Key                string         `json:"key" gorm:"type:varchar(128);uniqueIndex"`
 	Status             int            `json:"status" gorm:"default:1"`
@@ -110,8 +110,14 @@ func (token *Token) GetIpLimits() []string {
 
 func GetAllUserTokens(userId int, startIdx int, num int) ([]*Token, error) {
 	var tokens []*Token
-	var err error
-	err = DB.Where("user_id = ?", userId).Order("id desc").Limit(num).Offset(startIdx).Find(&tokens).Error
+	err := DB.Where("user_id = ?", userId).Order("id desc").Limit(num).Offset(startIdx).Find(&tokens).Error
+	return tokens, err
+}
+
+func GetAllUserTokensForTenant(tenantID int, isDefault bool, userId int, startIdx int, num int) ([]*Token, error) {
+	var tokens []*Token
+	err := applyTenantFilter(DB.Where("user_id = ?", userId), "", tenantID, isDefault).
+		Order("id desc").Limit(num).Offset(startIdx).Find(&tokens).Error
 	return tokens, err
 }
 
@@ -162,6 +168,14 @@ func validateLikePattern(input string) error {
 const searchHardLimit = 100
 
 func SearchUserTokens(userId int, keyword string, token string, offset int, limit int) (tokens []*Token, total int64, err error) {
+	return searchUserTokensScoped(false, 0, false, userId, keyword, token, offset, limit)
+}
+
+func SearchUserTokensForTenant(tenantID int, isDefault bool, userId int, keyword string, token string, offset int, limit int) (tokens []*Token, total int64, err error) {
+	return searchUserTokensScoped(true, tenantID, isDefault, userId, keyword, token, offset, limit)
+}
+
+func searchUserTokensScoped(tenantScoped bool, tenantID int, isDefault bool, userId int, keyword string, token string, offset int, limit int) (tokens []*Token, total int64, err error) {
 	// model 层强制截断
 	if limit <= 0 || limit > searchHardLimit {
 		limit = searchHardLimit
@@ -178,7 +192,12 @@ func SearchUserTokens(userId int, keyword string, token string, offset int, limi
 	maxTokens := operation_setting.GetMaxUserTokens()
 	hasFuzzy := strings.Contains(keyword, "%") || strings.Contains(token, "%")
 	if hasFuzzy {
-		count, err := CountUserTokens(userId)
+		var count int64
+		if tenantScoped {
+			count, err = CountUserTokensForTenant(tenantID, isDefault, userId)
+		} else {
+			count, err = CountUserTokens(userId)
+		}
 		if err != nil {
 			common.SysLog(common.LogText("failed to count user tokens: %s", err.Error()))
 			return nil, 0, common.NewMessage("Failed to get the token count")
@@ -189,6 +208,9 @@ func SearchUserTokens(userId int, keyword string, token string, offset int, limi
 	}
 
 	baseQuery := DB.Model(&Token{}).Where("user_id = ?", userId)
+	if tenantScoped {
+		baseQuery = applyTenantFilter(baseQuery, "", tenantID, isDefault)
+	}
 
 	// 非空才加 LIKE 条件，空则跳过（不过滤该字段）
 	if keyword != "" {
@@ -267,8 +289,16 @@ func GetTokenByIds(id int, userId int) (*Token, error) {
 		return nil, common.NewMessage("Token ID or user ID is empty")
 	}
 	token := Token{Id: id, UserId: userId}
-	var err error = nil
-	err = DB.First(&token, "id = ? and user_id = ?", id, userId).Error
+	err := DB.First(&token, "id = ? and user_id = ?", id, userId).Error
+	return &token, err
+}
+
+func GetTokenByIdsForTenant(tenantID int, isDefault bool, id int, userId int) (*Token, error) {
+	if id == 0 || userId == 0 {
+		return nil, common.NewMessage("Token ID or user ID is empty")
+	}
+	var token Token
+	err := applyTenantFilter(DB.Where("id = ? AND user_id = ?", id, userId), "", tenantID, isDefault).First(&token).Error
 	return &token, err
 }
 
@@ -308,13 +338,35 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 // InsertForTenant checks the same membership row the removal transaction locks.
 func (token *Token) InsertForTenant(tenantID int) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
-		var membership TenantMembership
-		err := lockForUpdate(tx).Where("tenant_id = ? AND user_id = ?", tenantID, token.UserId).First(&membership).Error
-		if err != nil {
+		var tenant Tenant
+		if err := tx.Select("id", "status").First(&tenant, tenantID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return common.NewMessage("Tenant access denied")
+			}
 			return err
 		}
-		if membership.Status != common.UserStatusEnabled {
+		if tenant.Status != common.UserStatusEnabled {
 			return common.NewMessage("Tenant access denied")
+		}
+		var membership TenantMembership
+		err := lockForUpdate(tx).Where("tenant_id = ? AND user_id = ?", tenantID, token.UserId).First(&membership).Error
+		if err == nil {
+			if membership.Status != common.UserStatusEnabled {
+				return common.NewMessage("Tenant access denied")
+			}
+		} else if errors.Is(err, gorm.ErrRecordNotFound) {
+			var user User
+			if userErr := tx.Select("id", "role", "status").First(&user, token.UserId).Error; userErr != nil {
+				if errors.Is(userErr, gorm.ErrRecordNotFound) {
+					return common.NewMessage("Tenant access denied")
+				}
+				return userErr
+			}
+			if user.Role != common.RoleRootUser || user.Status != common.UserStatusEnabled {
+				return common.NewMessage("Tenant access denied")
+			}
+		} else {
+			return err
 		}
 		token.TenantID = tenantID
 		return tx.Create(token).Error
@@ -396,6 +448,14 @@ func DeleteTokenById(id int, userId int) (err error) {
 	return token.Delete()
 }
 
+func DeleteTokenByIdForTenant(tenantID int, isDefault bool, id int, userId int) error {
+	token, err := GetTokenByIdsForTenant(tenantID, isDefault, id, userId)
+	if err != nil {
+		return err
+	}
+	return token.Delete()
+}
+
 func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
@@ -463,6 +523,44 @@ func CountUserTokens(userId int) (int64, error) {
 	return total, err
 }
 
+func CountUserTokensForTenant(tenantID int, isDefault bool, userId int) (int64, error) {
+	var total int64
+	err := applyTenantFilter(DB.Model(&Token{}).Where("user_id = ?", userId), "", tenantID, isDefault).Count(&total).Error
+	return total, err
+}
+
+func ensureNoForeignTokensForTenant(db *gorm.DB, tenantID int, isDefault bool, userId int, ids []int) ([]int, error) {
+	seen := make(map[int]struct{}, len(ids))
+	unique := make([]int, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			return nil, gorm.ErrRecordNotFound
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return unique, nil
+	}
+	var foreignCount int64
+	query := db.Model(&Token{}).Where("user_id = ? AND id IN ?", userId, unique)
+	if isDefault {
+		query = query.Where("(tenant_id <> ? AND tenant_id <> 0)", tenantID)
+	} else {
+		query = query.Where("tenant_id <> ?", tenantID)
+	}
+	if err := query.Count(&foreignCount).Error; err != nil {
+		return nil, err
+	}
+	if foreignCount > 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	return unique, nil
+}
+
 // BatchDeleteTokens 删除指定用户的一组令牌，返回成功删除数量
 func BatchDeleteTokens(ids []int, userId int) (int, error) {
 	if len(ids) == 0 {
@@ -492,10 +590,60 @@ func BatchDeleteTokens(ids []int, userId int) (int, error) {
 	return len(tokens), nil
 }
 
+func BatchDeleteTokensForTenant(tenantID int, isDefault bool, ids []int, userId int) (int, error) {
+	if len(ids) == 0 {
+		return 0, common.NewMessage("Token IDs cannot be empty")
+	}
+
+	tx := DB.Begin()
+	if tx.Error != nil {
+		return 0, tx.Error
+	}
+	uniqueIDs, err := ensureNoForeignTokensForTenant(tx, tenantID, isDefault, userId, ids)
+	if err != nil {
+		tx.Rollback()
+		return 0, err
+	}
+
+	var tokens []Token
+	if err := applyTenantFilter(tx.Where("user_id = ? AND id IN ?", userId, uniqueIDs), "", tenantID, isDefault).Find(&tokens).Error; err != nil {
+		tx.Rollback()
+		return 0, err
+	}
+	if err := invalidateTokensCache(tokens); err != nil {
+		common.SysLog(common.LogText("failed to invalidate token cache before batch delete: %s", err.Error()))
+	}
+
+	if err := applyTenantFilter(tx.Where("user_id = ? AND id IN ?", userId, uniqueIDs), "", tenantID, isDefault).Delete(&Token{}).Error; err != nil {
+		tx.Rollback()
+		return 0, err
+	}
+
+	if err := tx.Commit().Error; err != nil {
+		return 0, err
+	}
+
+	return len(tokens), nil
+}
+
 func GetTokenKeysByIds(ids []int, userId int) ([]Token, error) {
 	var tokens []Token
 	err := DB.Select("id", commonKeyCol).
 		Where("user_id = ? AND id IN (?)", userId, ids).
+		Find(&tokens).Error
+	return tokens, err
+}
+
+func GetTokenKeysByIdsForTenant(tenantID int, isDefault bool, ids []int, userId int) ([]Token, error) {
+	uniqueIDs, err := ensureNoForeignTokensForTenant(DB, tenantID, isDefault, userId, ids)
+	if err != nil {
+		return nil, err
+	}
+	if len(uniqueIDs) == 0 {
+		return []Token{}, nil
+	}
+	var tokens []Token
+	err = applyTenantFilter(DB.Select("id", commonKeyCol).Where("user_id = ? AND id IN ?", userId, uniqueIDs), "", tenantID, isDefault).
 		Find(&tokens).Error
 	return tokens, err
 }

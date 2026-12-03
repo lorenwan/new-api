@@ -6608,6 +6608,7 @@
     "Text, {{value}} characters": "文字，{{value}} 字",
     "That page's address starts with:": "該頁面的網址開頭是：",
     "The # Changelog heading is missing": "缺少 # Changelog 標題",
+    "The access token is not authorized for this tenant": "此存取權杖無權存取此租戶",
     "The access token lacks the required permission": "存取令牌缺少所需權限",
     "The access token lacks the required permission: {{scope}}": "存取權杖缺少所需權限：{{scope}}",
     "The account and history are preserved. Tenant API keys will be revoked.": "帳號和歷史紀錄會保留，租戶 API 金鑰將被撤銷。",

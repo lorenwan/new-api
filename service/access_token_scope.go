@@ -123,19 +123,39 @@ func AccessTokenScopeOf(permission authz.Permission) string {
 // for display. Resources without a grantable action and empty groups are
 // omitted.
 func AccessTokenCatalog(userID, role int) []AccessTokenCatalogGroup {
+	return AccessTokenCatalogForTenant(0, true, userID, role, role)
+}
+
+// AccessTokenCatalogForTenant lists the scopes userID may grant inside the
+// selected tenant (or globally when tenantID <= 0).
+func AccessTokenCatalogForTenant(tenantID int, isDefault bool, userID, tenantRole, platformRole int) []AccessTokenCatalogGroup {
 	resources := map[string][]AccessTokenResource{}
 	for _, resource := range accessTokenStaticResources {
-		if role < resource.minRole {
+		effectiveRole := tenantRole
+		if resource.group == AccessTokenGroupSystem {
+			if platformRole != common.RoleRootUser || (tenantID > 0 && !isDefault) {
+				continue
+			}
+			effectiveRole = platformRole
+		}
+		if effectiveRole < resource.minRole {
 			continue
 		}
 		resource.Actions = slices.Clone(resource.Actions)
 		resources[resource.group] = append(resources[resource.group], resource)
 	}
-	if role >= common.RoleAdminUser {
+	if tenantRole >= common.RoleAdminUser {
 		for _, definition := range authz.Catalog() {
 			resource := AccessTokenResource{Resource: definition.Resource, LabelKey: definition.LabelKey}
 			for _, action := range definition.Actions {
-				if authz.Can(userID, role, authz.Permission{Resource: definition.Resource, Action: action.Action}) {
+				permission := authz.Permission{Resource: definition.Resource, Action: action.Action}
+				allowed := false
+				if tenantID > 0 {
+					allowed = authz.CanInTenant(tenantID, userID, tenantRole, permission)
+				} else {
+					allowed = authz.Can(userID, tenantRole, permission)
+				}
+				if allowed {
 					resource.Actions = append(resource.Actions, action)
 				}
 			}
@@ -172,12 +192,23 @@ func AccessTokenScopeDictionary() []AccessTokenResource {
 // NormalizeAccessTokenScopes validates a requested grant against the catalog
 // the user sees and returns it trimmed, de-duplicated and sorted.
 func NormalizeAccessTokenScopes(userID, role int, scopes []string) ([]string, error) {
+	return normalizeAccessTokenScopesFromCatalog(AccessTokenCatalog(userID, role), scopes)
+}
+
+func NormalizeAccessTokenScopesForTenant(tenantID int, isDefault bool, userID, tenantRole, platformRole int, scopes []string) ([]string, error) {
+	return normalizeAccessTokenScopesFromCatalog(
+		AccessTokenCatalogForTenant(tenantID, isDefault, userID, tenantRole, platformRole),
+		scopes,
+	)
+}
+
+func normalizeAccessTokenScopesFromCatalog(catalog []AccessTokenCatalogGroup, scopes []string) ([]string, error) {
 	normalized, ok := NormalizeAccessTokenScopeList(scopes)
 	if !ok {
 		return nil, ErrAccessTokenScopeInvalid
 	}
 	grantable := make(map[string]bool)
-	for _, group := range AccessTokenCatalog(userID, role) {
+	for _, group := range catalog {
 		for _, resource := range group.Resources {
 			for _, action := range resource.Actions {
 				grantable[resource.Resource+accessTokenScopeSeparator+action.Action] = true
@@ -249,8 +280,8 @@ func AccessTokenVerificationScope(verificationScope string) (scope string, liste
 }
 
 // requireAccessTokenVerificationScope rejects a step-up request from a PAT
-// whose grant does not cover the operation. Browser sessions pass through.
-func requireAccessTokenVerificationScope(identity AuthIdentity, verificationScope string) error {
+// whose grant or tenant binding does not cover the operation. Browser sessions pass through.
+func requireAccessTokenVerificationScope(identity AuthIdentity, verificationScope string, tenantIDs ...int) error {
 	tokenID, ok := model.ParseAccessTokenSessionID(identity.SessionID)
 	if !ok {
 		return nil
@@ -268,6 +299,27 @@ func requireAccessTokenVerificationScope(identity AuthIdentity, verificationScop
 	}
 	if !AccessTokenScopeGranted(token.GetScopes(), required) {
 		return ErrVerificationForbidden
+	}
+	requestedTenantID := 0
+	if len(tenantIDs) == 1 {
+		requestedTenantID = tenantIDs[0]
+	}
+	if requestedTenantID > 0 {
+		if token.TenantID > 0 {
+			if token.TenantID != requestedTenantID {
+				return ErrVerificationForbidden
+			}
+		} else {
+			tenant, _, tenantErr := model.ResolveAccessTokenTenant(model.DB, token)
+			if tenantErr != nil || tenant.ID != requestedTenantID {
+				return ErrVerificationForbidden
+			}
+		}
+	} else if token.TenantID > 0 && tenantVerificationScope(verificationScope) {
+		_, isDefault, tenantErr := model.ResolveAccessTokenTenant(model.DB, token)
+		if tenantErr != nil || !isDefault {
+			return ErrVerificationForbidden
+		}
 	}
 	return nil
 }

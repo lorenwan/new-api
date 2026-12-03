@@ -661,12 +661,13 @@ func TestGetTokenUsageFollowsTheUserQuotaSwitchAndIPWhitelist(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := setupTokenControllerTestDB(t)
-			require.NoError(t, db.AutoMigrate(&model.User{}))
+			require.NoError(t, db.AutoMigrate(&model.User{}, &model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}))
+			require.NoError(t, db.Create(&model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}).Error)
 			// Initialize production column quoting for the token key lookup.
 			t.Setenv("LOG_SQL_DSN", "")
 			require.NoError(t, model.InitLogDB())
 			user := &model.User{Username: "quota-owner", Password: "placeholder", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", Quota: 12345, UsedQuota: 678, AuthVersion: 1, AffCode: "quota-owner"}
-			require.NoError(t, db.Create(user).Error)
+			require.NoError(t, model.CreateUserInDefaultTenant(user))
 			token := seedToken(t, db, user.Id, "usage-token", "usagekey1234")
 			updates := map[string]any{"allow_user_quota_query": tc.allow, "allow_ips": tc.allowIps, "used_quota": 30}
 			if tc.expired {
@@ -736,7 +737,9 @@ func TestAPITokenAuditDatabaseMatrix(t *testing.T) {
 				db, _ := newAuditTestDatabase(t, database.name, dsn)
 				model.DB = db
 				common.SetDatabaseTypes(database.typ, database.typ)
-				require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Token{}, &model.Tenant{}, &model.TenantMembership{}))
+				require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Token{}, &model.Tenant{}, &model.TenantMembership{}, &model.Option{}))
+				// The legacy PAT case needs an open transition window regardless of test order.
+				require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
 				// Initialize production column quoting as well as the existing audit table.
 				require.NoError(t, model.InitLogDB())
 				if separateLog {
@@ -881,7 +884,7 @@ func verifyAPITokenAudit(t *testing.T) {
 			if tc.usePAT {
 				expectedEvents = 2
 			}
-			require.Len(t, events, expectedEvents)
+			require.Len(t, events, expectedEvents, response.Body.String())
 			var operation *model.AuditLog
 			for i := range events {
 				if events[i].Category == model.AuditCategorySecurity {
@@ -920,7 +923,16 @@ func verifyAPITokenAudit(t *testing.T) {
 			assert.Equal(t, authMethod, operation.AuthMethod)
 			require.NotNil(t, operation.Other.Op)
 			assert.Equal(t, tc.action, operation.Other.Op.Action)
-			params, err := common.Marshal(operation.Other.Op.Params)
+			var paramMap map[string]any
+			rawParams, err := common.Marshal(operation.Other.Op.Params)
+			require.NoError(t, err)
+			require.NoError(t, common.Unmarshal(rawParams, &paramMap))
+			// Every token operation records the tenant that owns the target.
+			assert.Equal(t, "default", paramMap["target_tenant_slug"])
+			assert.NotNil(t, paramMap["target_tenant_id"])
+			delete(paramMap, "target_tenant_slug")
+			delete(paramMap, "target_tenant_id")
+			params, err := common.Marshal(paramMap)
 			require.NoError(t, err)
 			if tc.name == "create" {
 				var created model.Token
@@ -928,7 +940,7 @@ func verifyAPITokenAudit(t *testing.T) {
 				assert.JSONEq(t, fmt.Sprintf(`{"id":%d,"name":"created"}`, created.Id), string(params))
 				assert.NotContains(t, string(params), created.Key)
 			} else if tc.params == `{}` {
-				assert.Empty(t, operation.Other.Op.Params)
+				assert.Empty(t, paramMap)
 			} else {
 				assert.JSONEq(t, replace.Replace(tc.params), string(params))
 			}

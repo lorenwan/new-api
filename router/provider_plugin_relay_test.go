@@ -143,7 +143,7 @@ func newRelayHarness(t *testing.T) *relayHarness {
 	})
 	service.InitHttpClient()
 	user := model.User{Username: "provider-relay", Status: common.UserStatusEnabled, Group: "default", Quota: 100_000_000}
-	require.NoError(t, model.DB.Create(&user).Error)
+	createRelayTestUser(t, &user)
 	token := model.Token{UserId: user.Id, Key: relayTestToken, Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: 100_000_000, Group: "default"}
 	require.NoError(t, model.DB.Create(&token).Error)
 	engine := gin.New()

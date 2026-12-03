@@ -27,7 +27,7 @@ func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
 		Group:    "default",
 		Quota:    100,
 	}
-	require.NoError(t, model.DB.Create(&user).Error)
+	createRelayTestUser(t, &user)
 	require.NoError(t, model.DB.Create(&model.Token{
 		UserId:         user.Id,
 		Key:            "modelstestkey",
@@ -96,7 +96,7 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, i18n.Init())
 	user := model.User{Username: "veo-user", Status: common.UserStatusEnabled, Group: "default", Quota: 100}
-	require.NoError(t, model.DB.Create(&user).Error)
+	createRelayTestUser(t, &user)
 	require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: "veotestkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
 
 	engine := gin.New()
@@ -180,4 +180,13 @@ func setupRelayRouterTestDB(t *testing.T) {
 			require.NoError(t, os.Unsetenv("SQL_DSN"))
 		}
 	})
+}
+
+// createRelayTestUser records the membership used by legacy API keys.
+func createRelayTestUser(t *testing.T, user *model.User) {
+	t.Helper()
+	require.NoError(t, model.DB.AutoMigrate(&model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}))
+	tenant := model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Where("slug = ?", tenant.Slug).FirstOrCreate(&tenant).Error)
+	require.NoError(t, model.CreateUserInDefaultTenant(user))
 }

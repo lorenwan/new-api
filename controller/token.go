@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
 )
 
 type tokenAutoGroupsInput struct {
@@ -81,6 +83,11 @@ func buildMaskedTokenResponses(tokens []*model.Token) []*tokenResponse {
 }
 
 func getTokenRequestUserGroup(c *gin.Context) (string, error) {
+	if rawScope, ok := c.Get("tenant_scope"); ok {
+		if scope, ok := rawScope.(middleware.TenantScope); ok && scope.Group != "" {
+			return scope.Group, nil
+		}
+	}
 	if userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup); userGroup != "" {
 		return userGroup, nil
 	}
@@ -131,27 +138,29 @@ func setTokenAutoGroups(c *gin.Context, token *model.Token, groups []string) boo
 }
 
 func GetAllTokens(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	userId := c.GetInt("id")
 	pageInfo := common.GetPageQuery(c)
-	tokens, err := model.GetAllUserTokens(userId, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	tokens, err := model.GetAllUserTokensForTenant(tenantID, isDefault, userId, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	total, _ := model.CountUserTokens(userId)
+	total, _ := model.CountUserTokensForTenant(tenantID, isDefault, userId)
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(buildMaskedTokenResponses(tokens))
 	common.ApiSuccess(c, pageInfo)
 }
 
 func SearchTokens(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	userId := c.GetInt("id")
 	keyword := c.Query("keyword")
 	token := c.Query("token")
 
 	pageInfo := common.GetPageQuery(c)
 
-	tokens, total, err := model.SearchUserTokens(userId, keyword, token, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	tokens, total, err := model.SearchUserTokensForTenant(tenantID, isDefault, userId, keyword, token, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -162,13 +171,14 @@ func SearchTokens(c *gin.Context) {
 }
 
 func GetToken(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	id, err := strconv.Atoi(c.Param("id"))
 	userId := c.GetInt("id")
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	token, err := model.GetTokenByIds(id, userId)
+	token, err := model.GetTokenByIdsForTenant(tenantID, isDefault, id, userId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -189,13 +199,14 @@ func GetTokenAutoGroups(c *gin.Context) {
 }
 
 func GetTokenKey(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	id, err := strconv.Atoi(c.Param("id"))
 	userId := c.GetInt("id")
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	token, err := model.GetTokenByIds(id, userId)
+	token, err := model.GetTokenByIdsForTenant(tenantID, isDefault, id, userId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -209,9 +220,10 @@ func GetTokenKey(c *gin.Context) {
 }
 
 func GetTokenStatus(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	tokenId := c.GetInt("token_id")
 	userId := c.GetInt("id")
-	token, err := model.GetTokenByIds(tokenId, userId)
+	token, err := model.GetTokenByIdsForTenant(tenantID, isDefault, tokenId, userId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -272,17 +284,39 @@ func GetTokenUsage(c *gin.Context) {
 		"model_limits_enabled": token.ModelLimitsEnabled,
 		"expires_at":           expiredAt,
 	}
-	// 用户额度只在令牌允许时返回；IP 白名单已由 TokenAuthReadOnly 检查。
+	// 用户额度只在令牌允许时返回；IP 白名单和租户归属已由 TokenAuthReadOnly 检查。
 	if token.AllowUserQuotaQuery {
-		userQuota, err := model.GetUserQuota(token.UserId, false)
-		var userUsedQuota int
-		if err == nil {
-			userUsedQuota, err = model.GetUserUsedQuota(token.UserId)
+		var userQuota, userUsedQuota int
+		resolvedTenantID := c.GetInt("tenant_id")
+		if resolvedTenantID <= 0 && token.TenantID > 0 {
+			resolvedTenantID = token.TenantID
 		}
-		if err != nil {
-			common.SysError(common.LogText("failed to get user quota: %s", err.Error()))
-			common.ApiErrorI18n(c, i18n.MsgTokenGetInfoFailed)
-			return
+		if resolvedTenantID <= 0 {
+			if tenantID, _ := model.ResolveTenantFilterTarget(model.DB, 0); tenantID > 0 {
+				resolvedTenantID = tenantID
+			}
+		}
+		if resolvedTenantID > 0 {
+			account, accErr := model.GetTenantUserAccount(resolvedTenantID, token.UserId)
+			if errors.Is(accErr, gorm.ErrRecordNotFound) {
+				userQuota, userUsedQuota = 0, 0
+			} else if accErr != nil {
+				common.SysError(common.LogText("failed to get user quota: %s", accErr.Error()))
+				common.ApiErrorI18n(c, i18n.MsgTokenGetInfoFailed)
+				return
+			} else {
+				userQuota, userUsedQuota = account.Quota, account.UsedQuota
+			}
+		} else {
+			userQuota, err = model.GetUserQuota(token.UserId, false)
+			if err == nil {
+				userUsedQuota, err = model.GetUserUsedQuota(token.UserId)
+			}
+			if err != nil {
+				common.SysError(common.LogText("failed to get user quota: %s", err.Error()))
+				common.ApiErrorI18n(c, i18n.MsgTokenGetInfoFailed)
+				return
+			}
 		}
 		data["user_quota"] = gin.H{
 			"total_available": userQuota,
@@ -323,9 +357,10 @@ func AddToken(c *gin.Context) {
 			return
 		}
 	}
+	tenantID, isDefault := resolveCatalogTenant(c)
 	// 检查用户令牌数量是否已达上限
 	maxTokens := operation_setting.GetMaxUserTokens()
-	count, err := model.CountUserTokens(c.GetInt("id"))
+	count, err := model.CountUserTokensForTenant(tenantID, isDefault, c.GetInt("id"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -368,6 +403,8 @@ func AddToken(c *gin.Context) {
 	if value, ok := c.Get("tenant_scope"); ok {
 		scope := value.(middleware.TenantScope)
 		err = cleanToken.InsertForTenant(scope.Tenant.ID)
+	} else if tenantID > 0 {
+		err = cleanToken.InsertForTenant(tenantID)
 	} else {
 		err = cleanToken.Insert()
 	}
@@ -384,9 +421,10 @@ func AddToken(c *gin.Context) {
 }
 
 func DeleteToken(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	id, _ := strconv.Atoi(c.Param("id"))
 	userId := c.GetInt("id")
-	token, err := model.GetTokenByIds(id, userId)
+	token, err := model.GetTokenByIdsForTenant(tenantID, isDefault, id, userId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -406,6 +444,7 @@ func DeleteToken(c *gin.Context) {
 }
 
 func UpdateToken(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	userId := c.GetInt("id")
 	statusOnly := c.Query("status_only")
 	request := tokenRequest{}
@@ -434,7 +473,7 @@ func UpdateToken(c *gin.Context) {
 			return
 		}
 	}
-	cleanToken, err := model.GetTokenByIds(token.Id, userId)
+	cleanToken, err := model.GetTokenByIdsForTenant(tenantID, isDefault, token.Id, userId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -522,6 +561,7 @@ type TokenBatch struct {
 }
 
 func DeleteTokenBatch(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	tokenBatch := TokenBatch{}
 	if err := c.ShouldBindJSON(&tokenBatch); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
@@ -533,7 +573,7 @@ func DeleteTokenBatch(c *gin.Context) {
 		return
 	}
 	userId := c.GetInt("id")
-	count, err := model.BatchDeleteTokens(tokenBatch.Ids, userId)
+	count, err := model.BatchDeleteTokensForTenant(tenantID, isDefault, tokenBatch.Ids, userId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -548,6 +588,7 @@ func DeleteTokenBatch(c *gin.Context) {
 }
 
 func GetTokenKeysBatch(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	tokenBatch := TokenBatch{}
 	if err := c.ShouldBindJSON(&tokenBatch); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
@@ -563,7 +604,7 @@ func GetTokenKeysBatch(c *gin.Context) {
 		return
 	}
 	userId := c.GetInt("id")
-	tokens, err := model.GetTokenKeysByIds(tokenBatch.Ids, userId)
+	tokens, err := model.GetTokenKeysByIdsForTenant(tenantID, isDefault, tokenBatch.Ids, userId)
 	if err != nil {
 		common.ApiError(c, err)
 		return

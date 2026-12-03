@@ -6608,6 +6608,7 @@
     "Text, {{value}} characters": "Text, {{value}} characters",
     "That page's address starts with:": "That page's address starts with:",
     "The # Changelog heading is missing": "The # Changelog heading is missing",
+    "The access token is not authorized for this tenant": "The access token is not authorized for this tenant",
     "The access token lacks the required permission": "The access token lacks the required permission",
     "The access token lacks the required permission: {{scope}}": "The access token lacks the required permission: {{scope}}",
     "The account and history are preserved. Tenant API keys will be revoked.": "The account and history are preserved. Tenant API keys will be revoked.",

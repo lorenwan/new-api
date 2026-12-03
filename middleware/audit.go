@@ -244,6 +244,11 @@ func TokenOperationAudit() gin.HandlerFunc {
 		if id, err := strconv.Atoi(c.Param("id")); err == nil && id > 0 {
 			params["id"] = id
 		}
+		if raw, ok := c.Get("tenant_scope"); ok {
+			scope := raw.(TenantScope)
+			params["target_tenant_id"] = scope.Tenant.ID
+			params["target_tenant_slug"] = scope.Tenant.Slug
+		}
 		common.SetContextKey(c, constant.ContextKeyTokenAuditParams, params)
 		entry := model.AuditLog{
 			UserId: c.GetInt("id"), Username: c.GetString("username"), ActorRole: c.GetInt("role"),
@@ -321,6 +326,18 @@ func finishAccessTokenAudit(c *gin.Context) {
 	audit, ok := value.(*accessTokenRequestAudit)
 	if !ok {
 		return
+	}
+	if raw, ok := c.Get("tenant_scope"); ok {
+		scope := raw.(TenantScope)
+		if audit.entry.Other.Op == nil {
+			audit.entry.Other.Op = &model.AuditOperation{Params: model.AuditFields{}}
+		}
+		if _, has := audit.entry.Other.Op.Params["target_tenant_id"]; !has {
+			audit.entry.Other.Op.Params["target_tenant_id"] = scope.Tenant.ID
+		}
+		if _, has := audit.entry.Other.Op.Params["target_tenant_slug"]; !has {
+			audit.entry.Other.Op.Params["target_tenant_slug"] = scope.Tenant.Slug
+		}
 	}
 	audit.entry.Status = audit.writer.Status()
 	audit.entry.Success = auditResponseSuccess(audit.entry.Status, audit.writer.body.Bytes())

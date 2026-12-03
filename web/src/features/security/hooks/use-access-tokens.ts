@@ -44,7 +44,18 @@ export function useAccessTokens() {
   const { t } = useTranslation()
   const client = useQueryClient()
   const userId = useAuthStore((state) => state.auth.user?.id)
+  const tenantId = useAuthStore((state) => state.auth.user?.tenant_id)
+  const tenantSlug = useAuthStore((state) => state.auth.user?.tenant_slug)
   const sessionId = useAuthStore((state) => state.auth.session?.sid)
+  const urlTenant =
+    typeof window !== 'undefined'
+      ? new URLSearchParams(window.location.search).get('tenant')?.trim() ||
+        undefined
+      : undefined
+  const targetTenantSlug =
+    urlTenant ||
+    (tenantSlug && tenantSlug !== 'default' ? tenantSlug : undefined)
+  const tenantKey = urlTenant || tenantSlug || 'default'
   const [createdToken, setCreatedToken] = useState<{
     value: string
     userId: number | undefined
@@ -61,8 +72,8 @@ export function useAccessTokens() {
     retry: false,
   })
   const catalog = useQuery({
-    queryKey: ['security', 'access-tokens', 'catalog', userId],
-    queryFn: getAccessTokenCatalog,
+    queryKey: ['security', 'access-tokens', 'catalog', userId, tenantKey],
+    queryFn: () => getAccessTokenCatalog(targetTenantSlug),
     retry: false,
   })
   useEffect(
@@ -74,7 +85,7 @@ export function useAccessTokens() {
       setPending(false)
       setCreatedToken(null)
     },
-    [cancelVerification, userId, sessionId]
+    [cancelVerification, userId, sessionId, tenantKey]
   )
 
   const invalidateList = useCallback(
@@ -121,18 +132,25 @@ export function useAccessTokens() {
 
   const create = useCallback(
     async (input: AccessTokenInput) => {
+      const includeTenantContext = Boolean(
+        targetTenantSlug && tenantId && tenantId > 0
+      )
+      const context = includeTenantContext
+        ? { scopes: input.scopes, expires_at: input.expires_at, tenant_id: tenantId }
+        : { scopes: input.scopes, expires_at: input.expires_at }
       const created = await runVerified(
         {
           scope: 'access_token.generate',
-          context: { scopes: input.scopes, expires_at: input.expires_at },
+          context,
         },
-        (proofToken, signal) => createAccessToken(input, proofToken, signal)
+        (proofToken, signal) =>
+          createAccessToken(input, proofToken, signal, targetTenantSlug)
       )
       if (!created) return false
       setCreatedToken({ value: created.token, userId, sessionId })
       return true
     },
-    [runVerified, userId, sessionId]
+    [runVerified, userId, sessionId, targetTenantSlug, tenantId]
   )
 
   const revoke = useCallback(

@@ -378,7 +378,8 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 func tenantVerificationScope(scope string) bool {
 	switch scope {
 	case VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate,
-		VerificationScopeAdminUserManage, VerificationScopeAdminUserDelete, VerificationScopeChannelKeyRead:
+		VerificationScopeAdminUserManage, VerificationScopeAdminUserDelete,
+		VerificationScopeChannelKeyRead, VerificationScopeAccessTokenGenerate:
 		return true
 	default:
 		return false
@@ -404,9 +405,6 @@ func GetVerificationRequirements(identity AuthIdentity, scope string, tenantIDs 
 		tenantID := tenantIDs[0]
 		if !tenantVerificationScope(scope) || tenantID < 0 {
 			return nil, ErrVerificationContextInvalid
-		}
-		if _, pat := model.ParseAccessTokenSessionID(identity.SessionID); pat {
-			return nil, ErrVerificationForbidden
 		}
 		var tenant model.Tenant
 		err := model.DB.Where("id = ? AND status = ?", tenantID, common.UserStatusEnabled).First(&tenant).Error
@@ -434,7 +432,7 @@ func GetVerificationRequirements(identity AuthIdentity, scope string, tenantIDs 
 	if strings.HasPrefix(scope, verificationScopeAdminUserPrefix) && role < common.RoleAdminUser {
 		return nil, ErrVerificationForbidden
 	}
-	if err := requireAccessTokenVerificationScope(identity, scope); err != nil {
+	if err := requireAccessTokenVerificationScope(identity, scope, tenantIDs...); err != nil {
 		return nil, err
 	}
 	methods, err := securityVerificationPolicy(scope, *state)

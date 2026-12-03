@@ -299,6 +299,7 @@ func TestAccessTokenLifecycleAndLateRequests(t *testing.T) {
 func TestAccessTokenScopeDictionaryIgnoresTheViewersGrants(t *testing.T) {
 	user, _ := setupAccessTokenAudit(t)
 	require.NoError(t, model.DB.Model(user).Update("role", common.RoleCommonUser).Error)
+	require.NoError(t, model.DB.Model(&model.TenantMembership{}).Where("user_id = ?", user.Id).Update("role", common.RoleCommonUser).Error)
 	router := newAccessTokenTestRouter()
 	_, browser := createAccessTokenTestSession(t, user.Id, "dictionary-session")
 	response := accessTokenRequest(router, "GET", "/api/user/access_tokens/scopes", browser, "", "")
@@ -360,6 +361,7 @@ func TestAccessTokenCreationChecksGrantBeforeConsumingProof(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			require.NoError(t, model.DB.Model(user).Update("role", test.role).Error)
+			require.NoError(t, model.DB.Model(&model.TenantMembership{}).Where("user_id = ?", user.Id).Update("role", test.role).Error)
 			proof := issueAccessTokenGenerateProof(t, identity, test.proofExpiry, test.proofScopes...)
 			response := accessTokenRequest(router, "POST", "/api/user/access_tokens", browser, proof, test.body)
 			assert.Equal(t, test.status, response.Code)
@@ -374,6 +376,7 @@ func TestAccessTokenCreationChecksGrantBeforeConsumingProof(t *testing.T) {
 	assert.Empty(t, tokens)
 
 	require.NoError(t, model.DB.Model(user).Update("role", common.RoleAdminUser).Error)
+	require.NoError(t, model.DB.Model(&model.TenantMembership{}).Where("user_id = ?", user.Id).Update("role", common.RoleAdminUser).Error)
 	proof := issueAccessTokenGenerateProof(t, identity, 0, "usage:read", "profile:read")
 	response = accessTokenRequest(router, "POST", "/api/user/access_tokens", browser, proof, `{"name":" ci ","scopes":["profile:read","usage:read","profile:read"],"expires_at":0}`)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())

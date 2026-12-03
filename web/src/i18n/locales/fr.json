@@ -6608,6 +6608,7 @@
     "Text, {{value}} characters": "Texte, {{value}} caractères",
     "That page's address starts with:": "L’adresse de cette page commence par :",
     "The # Changelog heading is missing": "Le titre # Changelog est absent",
+    "The access token is not authorized for this tenant": "Ce jeton d’accès n’est pas autorisé pour ce locataire",
     "The access token lacks the required permission": "Le jeton d’accès ne dispose pas de l’autorisation requise",
     "The access token lacks the required permission: {{scope}}": "Le jeton d'accès n'a pas l'autorisation requise : {{scope}}",
     "The account and history are preserved. Tenant API keys will be revoked.": "Le compte et l’historique sont conservés. Les clés API du locataire seront révoquées.",

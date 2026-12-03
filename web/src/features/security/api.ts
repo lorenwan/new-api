@@ -27,6 +27,9 @@ import {
 
 export interface AccessTokenItem {
   id: number
+  tenant_id?: number
+  tenant_slug?: string
+  tenant_name?: string
   name: string
   token_ref: string
   token_hint: string
@@ -85,9 +88,14 @@ export function listAccessTokens(): Promise<AccessTokenList> {
   )
 }
 
-export function getAccessTokenCatalog(): Promise<AccessTokenCatalog> {
+export function getAccessTokenCatalog(
+  tenant?: string
+): Promise<AccessTokenCatalog> {
+  const options = tenant
+    ? { ...authRequestOptions, params: { tenant } }
+    : authRequestOptions
   return authResult(
-    api.get('/api/user/access_tokens/catalog', authRequestOptions),
+    api.get('/api/user/access_tokens/catalog', options),
     'Failed to load access tokens'
   )
 }
@@ -106,11 +114,13 @@ export function getAccessTokenScopes(): Promise<{
 export async function createAccessToken(
   input: AccessTokenInput,
   proofToken: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  tenant?: string
 ): Promise<CreatedAccessToken> {
   const created = await authResult<CreatedAccessToken>(
     api.post('/api/user/access_tokens', input, {
       ...authRequestOptions,
+      ...(tenant ? { params: { tenant } } : {}),
       headers: { 'X-Security-Proof': proofToken },
       singleUseAuthorization: true,
       signal,
