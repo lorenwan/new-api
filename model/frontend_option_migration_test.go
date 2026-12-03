@@ -1,7 +1,9 @@
 package model
 
 import (
+	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -337,4 +339,92 @@ func TestDefaultTenantOptionWriteKeepsLegacyRuntimeInStep(t *testing.T) {
 	require.NoError(t, UpdateTenantOption(other.ID, "Notice", "acme value"))
 	assert.Equal(t, "default value", common.OptionMap["Notice"])
 	assert.Equal(t, "default value", requireOptionValue(t, db, "Notice"))
+}
+
+// The default tenant backs the legacy options store, so a save must commit the
+// tenant row and the legacy row together or leave both stores untouched.
+func TestDefaultTenantOptionWriteStaysConsistentOnLegacyWriteFailure(t *testing.T) {
+	db := useFrontendOptionMigrationDB(t)
+	require.NoError(t, db.AutoMigrate(&Tenant{}, &Option{}, &TenantOption{}))
+	defaultTenant := Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&defaultTenant).Error)
+	other := Tenant{Slug: "acme", Name: "Acme", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&other).Error)
+
+	require.NoError(t, UpdateTenantOption(defaultTenant.ID, "Notice", "first"))
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:fail_legacy_option_update", func(tx *gorm.DB) {
+		if tx.Statement.Table == "options" {
+			tx.AddError(errors.New("legacy options store unavailable"))
+		}
+	}))
+
+	err := UpdateTenantOption(defaultTenant.ID, "Notice", "second")
+	require.Error(t, err)
+	assert.Equal(t, "first", requireOptionValue(t, db, "Notice"))
+	var row TenantOption
+	require.NoError(t, db.Where("tenant_id = ? AND key = ?", defaultTenant.ID, "Notice").First(&row).Error)
+	assert.Equal(t, "first", row.Value)
+
+	// A tenant without a legacy mirror is unaffected by the failing callback.
+	require.NoError(t, UpdateTenantOption(other.ID, "Notice", "acme"))
+	require.NoError(t, db.Callback().Update().Remove("test:fail_legacy_option_update"))
+	var otherRow TenantOption
+	require.NoError(t, db.Where("tenant_id = ? AND key = ?", other.ID, "Notice").First(&otherRow).Error)
+	assert.Equal(t, "acme", otherRow.Value)
+	assert.Equal(t, "first", requireOptionValue(t, db, "Notice"))
+}
+
+// Concurrent saves of one default-tenant setting always leave the tenant row
+// and the legacy row carrying the same committed value.
+func TestDefaultTenantOptionConcurrentWritesConverge(t *testing.T) {
+	db := useFrontendOptionMigrationDB(t)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, db.AutoMigrate(&Tenant{}, &Option{}, &TenantOption{}))
+	defaultTenant := Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&defaultTenant).Error)
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_ = UpdateDefaultTenantOption("Notice", fmt.Sprintf("value-%d", i))
+		}(i)
+	}
+	wg.Wait()
+
+	legacy := requireOptionValue(t, db, "Notice")
+	require.Contains(t, legacy, "value-")
+	var row TenantOption
+	require.NoError(t, db.Where("tenant_id = ? AND key = ?", defaultTenant.ID, "Notice").First(&row).Error)
+	assert.Equal(t, legacy, row.Value)
+}
+
+// The JSON shape validation rejects numbers, booleans and null where the
+// configuration field expects an array, and arrays where it expects an object.
+func TestTenantOptionArrayValidationRejectsScalarPayloads(t *testing.T) {
+	db := useFrontendOptionMigrationDB(t)
+	require.NoError(t, db.AutoMigrate(&Tenant{}, &Option{}, &TenantOption{}))
+	other := Tenant{Slug: "acme", Name: "Acme", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&other).Error)
+
+	for _, tc := range []struct{ key, value string }{
+		{"Chats", "123"},
+		{"Chats", "true"},
+		{"Chats", "null"},
+		{"Chats", `"text"`},
+		{"HeaderNavModules", "[]"},
+		{"HeaderNavModules", "123"},
+		{"HeaderNavModules", "null"},
+	} {
+		assert.Error(t, UpdateTenantOption(other.ID, tc.key, tc.value), tc.key+"="+tc.value)
+	}
+	var count int64
+	require.NoError(t, db.Model(&TenantOption{}).Where("tenant_id = ?", other.ID).Count(&count).Error)
+	assert.Zero(t, count)
+
+	require.NoError(t, UpdateTenantOption(other.ID, "Chats", `[]`))
+	require.NoError(t, UpdateTenantOption(other.ID, "HeaderNavModules", `{"home":true}`))
 }

@@ -92,9 +92,10 @@ func TenantOptions(tenantID int) (map[string]string, error) {
 }
 
 // UpdateTenantOption validates and stores one tenant-scoped setting. Writes
-// for the default tenant also refresh the legacy options store and the
-// in-memory runtime, so unscoped interfaces and option reloads keep serving
-// the same effective value during the migration.
+// for the default tenant commit the tenant row and the legacy options row in
+// one transaction — the legacy interfaces and the tenant console must never
+// observe different values — and then refresh the in-memory runtime the way a
+// legacy option save does.
 func UpdateTenantOption(tenantID int, key, value string) error {
 	if tenantID <= 0 || !IsTenantOptionKey(key) {
 		return fmt.Errorf("invalid tenant option")
@@ -102,16 +103,35 @@ func UpdateTenantOption(tenantID int, key, value string) error {
 	if err := validateTenantOption(key, value); err != nil {
 		return err
 	}
-	if err := upsertTenantOptionRow(DB, tenantID, key, value); err != nil {
+	var refreshRuntime bool
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		var target Tenant
+		if err := tx.First(&target, tenantID).Error; err != nil {
+			return err
+		}
+		if err := upsertTenantOptionRow(tx, tenantID, key, value); err != nil {
+			return err
+		}
+		if target.Slug != "default" {
+			return nil
+		}
+		// The default tenant backs the unscoped legacy interfaces, so its
+		// values also stay in the legacy store.
+		refreshRuntime = true
+		var option Option
+		if err := tx.FirstOrCreate(&option, Option{Key: key}).Error; err != nil {
+			return err
+		}
+		option.Value = value
+		return tx.Save(&option).Error
+	}); err != nil {
 		return err
 	}
-	// The default tenant backs the unscoped legacy interfaces, so its values
-	// also stay in the legacy store and the in-memory runtime.
-	var target Tenant
-	if err := DB.First(&target, tenantID).Error; err == nil && target.Slug == "default" {
-		return saveOptionRow(key, value)
+	if !refreshRuntime {
+		return nil
 	}
-	return nil
+	BumpSyncTopic(SyncTopicOptions)
+	return updateOptionMap(key, value)
 }
 
 // UpdateDefaultTenantOption stores one tenant-scoped setting for the default
@@ -163,21 +183,28 @@ func validateTenantOption(key, value string) error {
 }
 
 // validateJSONOptionShape rejects a value whose JSON type does not match the
-// configuration field, so a bad save cannot silently disable a tenant's setting.
+// configuration field, so a bad save cannot silently disable a tenant's
+// setting. Numbers, booleans and null are never a valid array.
 func validateJSONOptionShape(key, value string, wantObject bool) error {
 	var parsed any
 	if err := common.Unmarshal([]byte(value), &parsed); err != nil {
 		return common.NewMessage("{{key}} contains invalid JSON: {{error}}", map[string]any{"key": key, "error": err.Error()})
 	}
-	_, isObject := parsed.(map[string]any)
-	if isObject != wantObject {
-		shape := "a JSON array"
+	switch parsed.(type) {
+	case map[string]any:
 		if wantObject {
-			shape = "a JSON object"
+			return nil
 		}
-		return common.NewMessage("{{key}} must be {{shape}}", map[string]any{"key": key, "shape": shape})
+	case []any:
+		if !wantObject {
+			return nil
+		}
 	}
-	return nil
+	shape := "a JSON array"
+	if wantObject {
+		shape = "a JSON object"
+	}
+	return common.NewMessage("{{key}} must be {{shape}}", map[string]any{"key": key, "shape": shape})
 }
 
 // backfillDefaultTenantOptions copies the legacy business settings of the
