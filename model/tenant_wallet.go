@@ -339,3 +339,87 @@ func UpdateTenantUserUsedQuotaAndRequestCount(tenantID, userID int, quota int) {
 		common.SysLog(common.LogText("failed to update tenant user used quota: %s", err.Error()))
 	}
 }
+
+// UpdateTenantUserUsedQuota adjusts accumulated usage inside tenantID without
+// incrementing request_count (used by async task settlement and refunds).
+func UpdateTenantUserUsedQuota(tenantID, userID int, quota int) {
+	if tenantID <= 0 {
+		UpdateUserUsedQuota(userID, quota)
+		return
+	}
+	var tenant Tenant
+	if err := DB.Select("id", "slug").First(&tenant, tenantID).Error; err != nil {
+		common.SysLog(common.LogText("failed to resolve tenant %d for usage update: %s", tenantID, err.Error()))
+		return
+	}
+	if tenant.Slug == "default" {
+		UpdateUserUsedQuota(userID, quota)
+		return
+	}
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		if _, err := EnsureTenantUserAccountWithTx(tx, tenantID, userID); err != nil {
+			return err
+		}
+		return tx.Model(&TenantUserAccount{}).
+			Where("tenant_id = ? AND user_id = ?", tenantID, userID).
+			Update("used_quota", gorm.Expr("used_quota + ?", quota)).Error
+	}); err != nil {
+		common.SysLog(common.LogText("failed to update tenant user used quota: %s", err.Error()))
+	}
+}
+
+// GetTenantUserGroup returns the user's effective group inside tenantID,
+// falling back to the legacy user group when unset or in the default tenant.
+func GetTenantUserGroup(tenantID, userID int) string {
+	effectiveID := resolveEffectiveTenantID(DB, tenantID)
+	if effectiveID > 0 {
+		var membership TenantMembership
+		if err := DB.Select(commonGroupCol).
+			Where("tenant_id = ? AND user_id = ?", effectiveID, userID).
+			First(&membership).Error; err == nil && membership.Group != "" {
+			return membership.Group
+		}
+	}
+	user, err := GetUserById(userID, false)
+	if err == nil && user != nil {
+		return user.Group
+	}
+	return ""
+}
+
+// IsTenantMemberAccessible reports whether the user and target tenant are both
+// enabled and the user retains active membership in that tenant.
+func IsTenantMemberAccessible(tenantID, userID int) bool {
+	owner, err := GetUserCache(userID)
+	if err != nil || owner == nil || owner.Status != common.UserStatusEnabled {
+		return false
+	}
+	effectiveID := resolveEffectiveTenantID(DB, tenantID)
+	if effectiveID <= 0 {
+		return true
+	}
+	var tenant Tenant
+	if err := DB.Select("id", "status").First(&tenant, effectiveID).Error; err != nil {
+		return false
+	}
+	if tenant.Status != common.UserStatusEnabled {
+		return false
+	}
+	if owner.Role == common.RoleRootUser {
+		return true
+	}
+	var membership TenantMembership
+	err = DB.Select("status").
+		Where("tenant_id = ? AND user_id = ?", effectiveID, userID).
+		First(&membership).Error
+	if err != nil {
+		return false
+	}
+	return membership.Status == common.UserStatusEnabled
+}
+
+// ResolveEffectiveTenantID exposes resolveEffectiveTenantID for cross-package
+// task and artifact attribution.
+func ResolveEffectiveTenantID(tenantID int) int {
+	return resolveEffectiveTenantID(DB, tenantID)
+}

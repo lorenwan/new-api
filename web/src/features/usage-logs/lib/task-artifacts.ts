@@ -30,7 +30,8 @@ const taskArtifactTypes = new Set(['image', 'video', 'audio', 'file'])
 const safeArtifactKeyPattern = /^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$/
 const taskArtifactContentPathPattern =
   /\/v1\/tasks\/[^/]+\/artifacts\/[^/]+\/content$/
-const taskArtifactAccessTokenPattern = /^[A-Za-z0-9_-]{43}$/
+const taskArtifactAccessTokenPattern =
+  /^(?:[A-Za-z0-9_-]{43}|v2\.\d+\.\d+\.[A-Za-z0-9_-]{43})$/
 const maxTaskArtifacts = 64
 export type TaskPreviewMode =
   | 'plugin'

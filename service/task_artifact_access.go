@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -16,7 +18,9 @@ import (
 const (
 	TaskArtifactAccessQueryParameter = "access"
 	taskArtifactAccessVersion        = "v1"
+	taskArtifactAccessVersionV2      = "v2"
 	taskArtifactAccessLength         = 43
+	defaultTaskArtifactAccessTTL     = 7 * 24 * time.Hour
 	maxTaskArtifactTaskIDLength      = 191
 	maxTaskArtifactKeyLength         = 128
 )
@@ -25,6 +29,10 @@ var ErrTaskArtifactAccessInvalid = errors.New("task artifact access is invalid")
 
 func taskArtifactAccessMessage(taskID, artifactKey string) []byte {
 	return []byte(taskArtifactAccessVersion + "\x00" + taskID + "\x00" + artifactKey)
+}
+
+func taskArtifactAccessMessageV2(tenantID int, expUnix int64, taskID, artifactKey string) []byte {
+	return []byte(fmt.Sprintf("%s\x00%d\x00%d\x00%s\x00%s", taskArtifactAccessVersionV2, tenantID, expUnix, taskID, artifactKey))
 }
 
 // IssueTaskArtifactAccess creates a stable capability bound to exactly one
@@ -43,26 +51,85 @@ func IssueTaskArtifactAccess(taskID, artifactKey string) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
-// VerifyTaskArtifactAccess verifies the route binding without reading task,
-// user, or token state. Signature comparison is constant-time.
-func VerifyTaskArtifactAccess(access, taskID, artifactKey string) bool {
+// IssueTaskArtifactAccessForTenant creates a tenant-scoped, expiring capability
+// bound to a single tenant, public task ID, and artifact key.
+func IssueTaskArtifactAccessForTenant(tenantID int, taskID, artifactKey string) (string, error) {
+	return issueTaskArtifactAccessForTenantAt(tenantID, taskID, artifactKey, time.Now().Add(defaultTaskArtifactAccessTTL).Unix())
+}
+
+func issueTaskArtifactAccessForTenantAt(tenantID int, taskID, artifactKey string, expUnix int64) (string, error) {
 	taskID = strings.TrimSpace(taskID)
 	artifactKey = strings.TrimSpace(artifactKey)
-	if len(access) != taskArtifactAccessLength ||
+	if tenantID < 0 || expUnix <= 0 ||
 		taskID == "" || len(taskID) > maxTaskArtifactTaskIDLength ||
 		artifactKey == "" || len(artifactKey) > maxTaskArtifactKeyLength ||
 		common.CryptoSecret == "" {
-		return false
+		return "", ErrTaskArtifactAccessInvalid
 	}
 
+	mac := hmac.New(sha256.New, []byte(common.CryptoSecret))
+	_, _ = mac.Write(taskArtifactAccessMessageV2(tenantID, expUnix, taskID, artifactKey))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return fmt.Sprintf("%s.%d.%d.%s", taskArtifactAccessVersionV2, tenantID, expUnix, sig), nil
+}
+
+// VerifyTaskArtifactAccess verifies the route binding without reading task,
+// user, or token state. Signature comparison is constant-time.
+func VerifyTaskArtifactAccess(access, taskID, artifactKey string) bool {
+	ok, _, _ := VerifyTaskArtifactAccessWithTenant(access, taskID, artifactKey, time.Now())
+	return ok
+}
+
+// VerifyTaskArtifactAccessWithTenant verifies either a v2 tenant-scoped
+// expiring capability or a legacy v1 default-tenant capability.
+func VerifyTaskArtifactAccessWithTenant(access, taskID, artifactKey string, now time.Time) (bool, int, bool) {
+	taskID = strings.TrimSpace(taskID)
+	artifactKey = strings.TrimSpace(artifactKey)
+	if taskID == "" || len(taskID) > maxTaskArtifactTaskIDLength ||
+		artifactKey == "" || len(artifactKey) > maxTaskArtifactKeyLength ||
+		common.CryptoSecret == "" {
+		return false, 0, false
+	}
+
+	if strings.HasPrefix(access, taskArtifactAccessVersionV2+".") {
+		parts := strings.Split(access, ".")
+		if len(parts) != 4 || parts[0] != taskArtifactAccessVersionV2 || len(parts[3]) != taskArtifactAccessLength {
+			return false, 0, false
+		}
+		tenantID, err := strconv.Atoi(parts[1])
+		if err != nil || tenantID < 0 {
+			return false, 0, false
+		}
+		expUnix, err := strconv.ParseInt(parts[2], 10, 64)
+		if err != nil || expUnix <= now.Unix() {
+			return false, 0, false
+		}
+		actualSignature, err := base64.RawURLEncoding.Strict().DecodeString(parts[3])
+		if err != nil || len(actualSignature) != sha256.Size {
+			return false, 0, false
+		}
+		mac := hmac.New(sha256.New, []byte(common.CryptoSecret))
+		_, _ = mac.Write(taskArtifactAccessMessageV2(tenantID, expUnix, taskID, artifactKey))
+		if !hmac.Equal(actualSignature, mac.Sum(nil)) {
+			return false, 0, false
+		}
+		return true, tenantID, false
+	}
+
+	if len(access) != taskArtifactAccessLength {
+		return false, 0, false
+	}
 	actualSignature, err := base64.RawURLEncoding.Strict().DecodeString(access)
 	if err != nil || len(actualSignature) != sha256.Size {
-		return false
+		return false, 0, false
 	}
 
 	mac := hmac.New(sha256.New, []byte(common.CryptoSecret))
 	_, _ = mac.Write(taskArtifactAccessMessage(taskID, artifactKey))
-	return hmac.Equal(actualSignature, mac.Sum(nil))
+	if !hmac.Equal(actualSignature, mac.Sum(nil)) {
+		return false, 0, false
+	}
+	return true, 0, true
 }
 
 // ValidateTaskArtifactBaseURL validates configuration syntax only. It
@@ -92,10 +159,16 @@ func ValidateTaskArtifactBaseURL(raw string) error {
 	return nil
 }
 
-// BuildTaskArtifactContentURL returns an absolute, long-lived capability URL.
+// BuildTaskArtifactContentURL returns an absolute capability URL.
 // TaskPublicAddress wins when configured; ServerAddress is the only fallback.
 // Request Host headers are intentionally not involved.
 func BuildTaskArtifactContentURL(taskID, artifactKey string) (string, error) {
+	return BuildTaskArtifactContentURLForTenant(0, taskID, artifactKey)
+}
+
+// BuildTaskArtifactContentURLForTenant returns an absolute capability URL bound
+// to the given tenant, task ID, artifact key, and default expiration.
+func BuildTaskArtifactContentURLForTenant(tenantID int, taskID, artifactKey string) (string, error) {
 	taskID = strings.TrimSpace(taskID)
 	artifactKey = strings.TrimSpace(artifactKey)
 	if taskID == "" || len(taskID) > maxTaskArtifactTaskIDLength ||
@@ -115,7 +188,7 @@ func BuildTaskArtifactContentURL(taskID, artifactKey string) (string, error) {
 		return "", err
 	}
 
-	access, err := IssueTaskArtifactAccess(taskID, artifactKey)
+	access, err := IssueTaskArtifactAccessForTenant(tenantID, taskID, artifactKey)
 	if err != nil {
 		return "", err
 	}

@@ -3,6 +3,7 @@ package service
 import (
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -96,4 +97,36 @@ func TestValidateTaskArtifactBaseURLOnlyAcceptsSafeAbsoluteHTTPURLs(t *testing.T
 	} {
 		assert.Error(t, ValidateTaskArtifactBaseURL(invalid), invalid)
 	}
+}
+
+func TestTaskArtifactAccessV2BindsTenantAndExpiry(t *testing.T) {
+	previousSecret := common.CryptoSecret
+	common.CryptoSecret = "task-artifact-v2-secret"
+	t.Cleanup(func() { common.CryptoSecret = previousSecret })
+
+	now := time.Unix(1_700_000_000, 0)
+	access, err := issueTaskArtifactAccessForTenantAt(42, "task-shared", "video-main", now.Add(time.Hour).Unix())
+	require.NoError(t, err)
+
+	ok, tenantID, isLegacy := VerifyTaskArtifactAccessWithTenant(access, "task-shared", "video-main", now)
+	assert.True(t, ok)
+	assert.Equal(t, 42, tenantID)
+	assert.False(t, isLegacy)
+
+	// Expired capability is rejected.
+	ok, _, _ = VerifyTaskArtifactAccessWithTenant(access, "task-shared", "video-main", now.Add(2*time.Hour))
+	assert.False(t, ok)
+
+	// Tampered tenant ID is rejected.
+	tampered := "v2.43." + access[len("v2.42."):]
+	ok, _, _ = VerifyTaskArtifactAccessWithTenant(tampered, "task-shared", "video-main", now)
+	assert.False(t, ok)
+
+	// Legacy v1 capability is marked legacy with tenant 0.
+	legacy, err := IssueTaskArtifactAccess("task-shared", "video-main")
+	require.NoError(t, err)
+	ok, tenantID, isLegacy = VerifyTaskArtifactAccessWithTenant(legacy, "task-shared", "video-main", now)
+	assert.True(t, ok)
+	assert.Zero(t, tenantID)
+	assert.True(t, isLegacy)
 }

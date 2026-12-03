@@ -62,6 +62,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { cn } from '@/lib/utils'
 
 import { getTaskArtifacts } from '../api'
@@ -103,10 +104,11 @@ function artifactTypeLabel(type: TaskArtifactType): string {
 function LegacyAudioPreview(props: { taskId: string }) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
+  const tenant = getCurrentTenantKey()
   const artifactsQuery = useQuery({
-    queryKey: ['usage-logs', 'task-artifacts', props.taskId],
+    queryKey: ['usage-logs', 'task-artifacts', props.taskId, tenant],
     queryFn: async () =>
-      requireServerSuccess(await getTaskArtifacts(props.taskId)),
+      requireServerSuccess(await getTaskArtifacts(props.taskId, tenant)),
     enabled: open,
     retry: false,
     staleTime: 30_000,
@@ -304,10 +306,11 @@ interface TaskArtifactsProps {
 
 function TaskArtifacts(props: TaskArtifactsProps) {
   const { t } = useTranslation()
+  const tenant = getCurrentTenantKey()
   const artifactsQuery = useQuery({
-    queryKey: ['usage-logs', 'task-artifacts', props.taskId],
+    queryKey: ['usage-logs', 'task-artifacts', props.taskId, tenant],
     queryFn: async () =>
-      requireServerSuccess(await getTaskArtifacts(props.taskId)),
+      requireServerSuccess(await getTaskArtifacts(props.taskId, tenant)),
     enabled: props.enabled,
     retry: false,
     staleTime: 30_000,

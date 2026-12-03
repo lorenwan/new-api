@@ -99,7 +99,13 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 		return true
 	}
 
-	if err := model.IncreaseUserQuota(task.UserId, quota, false); err != nil {
+	var err error
+	if task.TenantID > 0 {
+		err = model.IncreaseTenantUserQuota(task.TenantID, task.UserId, quota, false)
+	} else {
+		err = model.IncreaseUserQuota(task.UserId, quota, false)
+	}
+	if err != nil {
 		logger.LogWarn(ctx, common.LogText("failed to refund Midjourney user quota, task %s: %s", task.MjId, err.Error()))
 		return false
 	}
@@ -114,12 +120,17 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 	}
 
 	billingChannelId := task.GetBillingChannelId()
-	model.UpdateUserUsedQuota(task.UserId, -quota)
+	if task.TenantID > 0 {
+		model.UpdateTenantUserUsedQuota(task.TenantID, task.UserId, -quota)
+	} else {
+		model.UpdateUserUsedQuota(task.UserId, -quota)
+	}
 	model.UpdateChannelUsedQuota(billingChannelId, -quota)
 	other := model.NewLogOther()
 	other.SetPublic("task_id", task.MjId)
 	other.SetPublic("reason", reason)
 	model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
+		TenantID:  task.TenantID,
 		UserId:    task.UserId,
 		LogType:   model.LogTypeRefund,
 		ChannelId: billingChannelId,

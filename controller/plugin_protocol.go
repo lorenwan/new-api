@@ -958,7 +958,14 @@ func retrieveTaskPluginResponse(c *gin.Context, deps pluginProtocolBridgeDeps) {
 	userID := common.GetContextKeyInt(c, constant.ContextKeyUserId)
 	logger.LogDebug(c, "task_plugin subsystem=protocol event=retrieve_start response_id=%q public_task_id=%q", responseID, taskID)
 
-	task, exists, err := deps.getByTaskId(userID, taskID)
+	var task *model.Task
+	var exists bool
+	var err error
+	if tenantID := c.GetInt("tenant_id"); tenantID > 0 {
+		task, exists, err = model.GetByTaskIdForTenant(tenantID, userID, taskID)
+	} else {
+		task, exists, err = deps.getByTaskId(userID, taskID)
+	}
 	if err != nil {
 		logger.LogError(c, common.LogText("task protocol retrieve lookup failed"))
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=retrieve_failed reason=lookup_error public_task_id=%q", taskID)
