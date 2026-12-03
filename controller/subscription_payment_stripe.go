@@ -9,7 +9,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stripe/stripe-go/v81"
 	"github.com/stripe/stripe-go/v81/checkout/session"
@@ -19,6 +18,8 @@ import (
 type SubscriptionStripePayRequest struct {
 	PlanId int `json:"plan_id"`
 }
+
+var stripeSubscriptionLinkCreator = genStripeSubscriptionLinkForConfig
 
 func SubscriptionRequestStripePay(c *gin.Context) {
 	if !requirePaymentCompliance(c) {
@@ -31,7 +32,8 @@ func SubscriptionRequestStripePay(c *gin.Context) {
 		return
 	}
 
-	plan, err := model.GetSubscriptionPlanById(req.PlanId)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	plan, err := model.GetSubscriptionPlanById(req.PlanId, tenantID)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -44,11 +46,12 @@ func SubscriptionRequestStripePay(c *gin.Context) {
 		common.ApiErrorT(c, "StripePriceId is not configured for this plan")
 		return
 	}
-	if !strings.HasPrefix(setting.StripeApiSecret, "sk_") && !strings.HasPrefix(setting.StripeApiSecret, "rk_") {
+	stripeSettings, err := model.GetTenantStripeSettings(tenantID, isDefault)
+	if err != nil || (!strings.HasPrefix(stripeSettings.ApiSecret, "sk_") && !strings.HasPrefix(stripeSettings.ApiSecret, "rk_")) {
 		common.ApiErrorT(c, "Stripe is not configured or key is invalid")
 		return
 	}
-	if setting.StripeWebhookSecret == "" {
+	if strings.TrimSpace(stripeSettings.WebhookSecret) == "" {
 		common.ApiErrorT(c, "Stripe webhook is not configured")
 		return
 	}
@@ -65,7 +68,7 @@ func SubscriptionRequestStripePay(c *gin.Context) {
 	}
 
 	if plan.MaxPurchasePerUser > 0 {
-		count, err := model.CountUserSubscriptionsByPlan(userId, plan.Id)
+		count, err := model.CountUserSubscriptionsByPlan(userId, plan.Id, tenantID)
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -76,25 +79,49 @@ func SubscriptionRequestStripePay(c *gin.Context) {
 		}
 	}
 
+	var merchantID int
+	if tenantID > 0 {
+		cfgJSON, marshalErr := model.MarshalStripeMerchantConfig(stripeSettings.StripeMerchantConfig)
+		if marshalErr != nil {
+			common.ApiErrorT(c, "Stripe is not configured or key is invalid")
+			return
+		}
+		merchant, merchantErr := model.EnsureActiveTenantPaymentMerchant(tenantID, model.PaymentProviderStripe, model.MerchantEnvLive, cfgJSON)
+		if merchantErr != nil {
+			paymentError(c, common.NewMessage("Failed to create order"))
+			return
+		}
+		merchantID = merchant.ID
+	}
+
 	reference := fmt.Sprintf("sub-stripe-ref-%d-%d-%s", user.Id, time.Now().UnixMilli(), randstr.String(4))
 	referenceId := "sub_ref_" + common.Sha1([]byte(reference))
 
-	payLink, err := genStripeSubscriptionLink(referenceId, user.StripeCustomer, user.Email, plan.StripePriceId)
+	stripeCustomer := ""
+	if isDefault {
+		stripeCustomer = user.StripeCustomer
+	}
+	successURL := tenantPaymentReturnPath(c, "/wallet")
+	cancelURL := tenantPaymentReturnPath(c, "/wallet")
+
+	payLink, err := stripeSubscriptionLinkCreator(stripeSettings, referenceId, stripeCustomer, user.Email, plan.StripePriceId, successURL, cancelURL)
 	if err != nil {
-		logger.LogError(c.Request.Context(), common.LogText("Stripe failed to create subscription payment link trade_no=%s plan_id=%d error=%q", referenceId, plan.Id, err.Error()))
+		logger.LogError(c.Request.Context(), common.LogText("Stripe failed to create subscription payment link tenant_id=%d trade_no=%s plan_id=%d error=%q", tenantID, referenceId, plan.Id, err.Error()))
 		paymentError(c, common.NewMessage("Failed to start payment"))
 		return
 	}
 
 	order := &model.SubscriptionOrder{
-		UserId:          userId,
-		PlanId:          plan.Id,
-		Money:           plan.PriceAmount,
-		TradeNo:         referenceId,
-		PaymentMethod:   model.PaymentMethodStripe,
-		PaymentProvider: model.PaymentProviderStripe,
-		CreateTime:      time.Now().Unix(),
-		Status:          common.TopUpStatusPending,
+		TenantID:          tenantID,
+		PaymentMerchantID: merchantID,
+		UserId:            userId,
+		PlanId:            plan.Id,
+		Money:             plan.PriceAmount,
+		TradeNo:           referenceId,
+		PaymentMethod:     model.PaymentMethodStripe,
+		PaymentProvider:   model.PaymentProviderStripe,
+		CreateTime:        time.Now().Unix(),
+		Status:            common.TopUpStatusPending,
 	}
 	if err := order.Insert(); err != nil {
 		paymentError(c, common.NewMessage("Failed to create order"))
@@ -110,12 +137,29 @@ func SubscriptionRequestStripePay(c *gin.Context) {
 }
 
 func genStripeSubscriptionLink(referenceId string, customerId string, email string, priceId string) (string, error) {
-	stripe.Key = setting.StripeApiSecret
+	settings, err := model.GetTenantStripeSettings(0, true)
+	if err != nil {
+		return "", err
+	}
+	return genStripeSubscriptionLinkForConfig(settings, referenceId, customerId, email, priceId, paymentReturnPath("/wallet"), paymentReturnPath("/wallet"))
+}
+
+func genStripeSubscriptionLinkForConfig(settings *model.TenantStripeSettings, referenceId string, customerId string, email string, priceId string, successURL string, cancelURL string) (string, error) {
+	if settings == nil || strings.TrimSpace(settings.ApiSecret) == "" {
+		return "", fmt.Errorf("stripe is not configured")
+	}
+	if successURL == "" {
+		successURL = paymentReturnPath("/wallet")
+	}
+	if cancelURL == "" {
+		cancelURL = paymentReturnPath("/wallet")
+	}
+	stripe.Key = settings.ApiSecret
 
 	params := &stripe.CheckoutSessionParams{
 		ClientReferenceID: stripe.String(referenceId),
-		SuccessURL:        stripe.String(paymentReturnPath("/wallet")),
-		CancelURL:         stripe.String(paymentReturnPath("/wallet")),
+		SuccessURL:        stripe.String(successURL),
+		CancelURL:         stripe.String(cancelURL),
 		LineItems: []*stripe.CheckoutSessionLineItemParams{
 			{
 				Price:    stripe.String(priceId),

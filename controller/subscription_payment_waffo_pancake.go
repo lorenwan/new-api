@@ -10,7 +10,6 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
 	"github.com/thanhpk/randstr"
@@ -31,7 +30,8 @@ func SubscriptionRequestWaffoPancakePay(c *gin.Context) {
 		return
 	}
 
-	plan, err := model.GetSubscriptionPlanById(req.PlanId)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	plan, err := model.GetSubscriptionPlanById(req.PlanId, tenantID)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -46,8 +46,10 @@ func SubscriptionRequestWaffoPancakePay(c *gin.Context) {
 	}
 	// Plan targets its own Pancake product, so we only require credentials
 	// here — not the gateway-level WaffoPancakeProductID.
-	if strings.TrimSpace(setting.WaffoPancakeMerchantID) == "" ||
-		strings.TrimSpace(setting.WaffoPancakePrivateKey) == "" {
+	pancakeSettings, err := model.GetTenantWaffoPancakeSettings(tenantID, isDefault)
+	if err != nil ||
+		strings.TrimSpace(pancakeSettings.MerchantID) == "" ||
+		strings.TrimSpace(pancakeSettings.PrivateKey) == "" {
 		common.ApiErrorT(c, "Waffo Pancake is not configured or key is invalid")
 		return
 	}
@@ -64,7 +66,7 @@ func SubscriptionRequestWaffoPancakePay(c *gin.Context) {
 	}
 
 	if plan.MaxPurchasePerUser > 0 {
-		count, err := model.CountUserSubscriptionsByPlan(userId, plan.Id)
+		count, err := model.CountUserSubscriptionsByPlan(userId, plan.Id, tenantID)
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -75,28 +77,45 @@ func SubscriptionRequestWaffoPancakePay(c *gin.Context) {
 		}
 	}
 
+	var merchantID int
+	if tenantID > 0 {
+		cfgJSON, marshalErr := model.MarshalWaffoPancakeMerchantConfig(pancakeSettings.WaffoPancakeMerchantConfig)
+		if marshalErr != nil {
+			common.ApiErrorT(c, "Waffo Pancake is not configured or key is invalid")
+			return
+		}
+		merchant, merchantErr := model.EnsureActiveTenantPaymentMerchant(tenantID, model.PaymentProviderWaffoPancake, model.MerchantEnvLive, cfgJSON)
+		if merchantErr != nil {
+			paymentError(c, common.NewMessage("Failed to create order"))
+			return
+		}
+		merchantID = merchant.ID
+	}
+
 	// WAFFO_PANCAKE_SUB- prefix (vs. wallet's WAFFO_PANCAKE-) drives webhook
 	// dispatch in WaffoPancakeWebhook.
 	tradeNo := fmt.Sprintf("WAFFO_PANCAKE_SUB-%d-%d-%s", userId, time.Now().UnixMilli(), randstr.String(6))
 
 	order := &model.SubscriptionOrder{
-		UserId:          userId,
-		PlanId:          plan.Id,
-		Money:           plan.PriceAmount,
-		TradeNo:         tradeNo,
-		PaymentMethod:   model.PaymentMethodWaffoPancake,
-		PaymentProvider: model.PaymentProviderWaffoPancake,
-		CreateTime:      time.Now().Unix(),
-		Status:          common.TopUpStatusPending,
+		TenantID:          tenantID,
+		PaymentMerchantID: merchantID,
+		UserId:            userId,
+		PlanId:            plan.Id,
+		Money:             plan.PriceAmount,
+		TradeNo:           tradeNo,
+		PaymentMethod:     model.PaymentMethodWaffoPancake,
+		PaymentProvider:   model.PaymentProviderWaffoPancake,
+		CreateTime:        time.Now().Unix(),
+		Status:            common.TopUpStatusPending,
 	}
 	if err := order.Insert(); err != nil {
-		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake failed to create subscription order user_id=%d plan_id=%d trade_no=%s error=%q", userId, plan.Id, tradeNo, err.Error()))
+		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake failed to create subscription order tenant_id=%d user_id=%d plan_id=%d trade_no=%s error=%q", tenantID, userId, plan.Id, tradeNo, err.Error()))
 		paymentError(c, common.NewMessage("Failed to create order"))
 		return
 	}
 
 	expiresInSeconds := 45 * 60
-	session, err := service.CreateWaffoPancakeCheckoutSession(c.Request.Context(), &service.WaffoPancakeCreateSessionParams{
+	session, err := waffoPancakeSessionCreator(c.Request.Context(), pancakeSettings.WaffoPancakeMerchantConfig, &service.WaffoPancakeCreateSessionParams{
 		ProductID:     plan.WaffoPancakeProductId,
 		BuyerIdentity: service.WaffoPancakeBuyerIdentityFromUserID(user.Id),
 		PriceSnapshot: &service.WaffoPancakePriceSnapshot{
@@ -108,13 +127,13 @@ func SubscriptionRequestWaffoPancakePay(c *gin.Context) {
 		OrderMerchantExternalID: tradeNo,
 	})
 	if err != nil {
-		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake failed to create subscription checkout session user_id=%d plan_id=%d trade_no=%s error=%q", userId, plan.Id, tradeNo, err.Error()))
+		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake failed to create subscription checkout session tenant_id=%d user_id=%d plan_id=%d trade_no=%s error=%q", tenantID, userId, plan.Id, tradeNo, err.Error()))
 		order.Status = common.TopUpStatusFailed
 		_ = order.Update()
 		paymentError(c, common.NewMessage("Failed to start payment"))
 		return
 	}
-	logger.LogInfo(c.Request.Context(), common.LogText("Waffo Pancake subscription order created user_id=%d plan_id=%d trade_no=%s session_id=%s money=%.2f", userId, plan.Id, tradeNo, session.SessionID, plan.PriceAmount))
+	logger.LogInfo(c.Request.Context(), common.LogText("Waffo Pancake subscription order created tenant_id=%d merchant_id=%d user_id=%d plan_id=%d trade_no=%s session_id=%s money=%.2f", tenantID, merchantID, userId, plan.Id, tradeNo, session.SessionID, plan.PriceAmount))
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "success",

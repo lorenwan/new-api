@@ -294,7 +294,7 @@ func ListWaffoPancakeCatalog(c *gin.Context) {
 		paymentError(c, common.NewMessage("Waffo Pancake credentials are not configured"))
 		return
 	}
-	catalog, err := service.ListWaffoPancakeCatalog(c.Request.Context(), merchantID, privateKey)
+	catalog, err := waffoPancakeCatalogLister(c.Request.Context(), merchantID, privateKey)
 	if err != nil {
 		logger.LogError(c.Request.Context(), common.LogText(
 			"Waffo Pancake failed to fetch store and product catalog error=%q", err.Error(),
@@ -315,6 +315,11 @@ type createWaffoPancakeSubscriptionProductRequest struct {
 // sized to a plan's `name` + `amount`, using persisted Pancake credentials
 // + StoreID. Reads from the form, not the plan row, so newly-typed unsaved
 // plans can mint a product too.
+var (
+	waffoPancakePlanProductCreator = service.CreateWaffoPancakeProductForPlan
+	waffoPancakeCatalogLister      = service.ListWaffoPancakeCatalog
+)
+
 func CreateWaffoPancakeSubscriptionProduct(c *gin.Context) {
 	var req createWaffoPancakeSubscriptionProductRequest
 	if c.Request.ContentLength > 0 {
@@ -331,25 +336,36 @@ func CreateWaffoPancakeSubscriptionProduct(c *gin.Context) {
 		paymentError(c, common.NewMessage("Plan price cannot be empty"))
 		return
 	}
-	merchantID, privateKey := resolveWaffoPancakeAdminCreds("", "")
-	storeID := strings.TrimSpace(setting.WaffoPancakeStoreID)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	pancakeSettings, err := model.GetTenantWaffoPancakeSettings(tenantID, isDefault)
+	if err != nil {
+		paymentError(c, common.NewMessage("Waffo Pancake is not fully configured. Complete the gateway binding in payment settings first."))
+		return
+	}
+	merchantID := strings.TrimSpace(pancakeSettings.MerchantID)
+	privateKey := strings.TrimSpace(pancakeSettings.PrivateKey)
+	storeID := strings.TrimSpace(pancakeSettings.StoreID)
 	if merchantID == "" || privateKey == "" || storeID == "" {
 		paymentError(c, common.NewMessage("Waffo Pancake is not fully configured. Complete the gateway binding in payment settings first."))
 		return
 	}
-	productID, err := service.CreateWaffoPancakeProductForPlan(
+	returnURL := strings.TrimSpace(pancakeSettings.ReturnURL)
+	if returnURL == "" && !isDefault {
+		returnURL = tenantPaymentReturnPath(c, "/wallet")
+	}
+	productID, err := waffoPancakePlanProductCreator(
 		c.Request.Context(),
 		merchantID,
 		privateKey,
 		storeID,
 		req.Name,
 		req.Amount,
-		setting.WaffoPancakeReturnURL,
+		returnURL,
 	)
 	if err != nil {
 		logger.LogError(c.Request.Context(), common.LogText(
-			"Waffo Pancake failed to create plan product store_id=%q name=%q amount=%q error=%q",
-			storeID, req.Name, req.Amount, err.Error(),
+			"Waffo Pancake failed to create plan product tenant_id=%d store_id=%q name=%q amount=%q error=%q",
+			tenantID, storeID, req.Name, req.Amount, err.Error(),
 		))
 		paymentError(c, common.NewMessage("Failed to create the plan product"))
 		return
@@ -368,16 +384,23 @@ func CreateWaffoPancakeSubscriptionProduct(c *gin.Context) {
 // in the saved Pancake store, for the subscription-plan dropdown. The name
 // reflects new-api's plan concept; under the hood it's still OnetimeProducts.
 func ListWaffoPancakeSubscriptionProductOptions(c *gin.Context) {
-	merchantID, privateKey := resolveWaffoPancakeAdminCreds("", "")
-	storeID := strings.TrimSpace(setting.WaffoPancakeStoreID)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	pancakeSettings, err := model.GetTenantWaffoPancakeSettings(tenantID, isDefault)
+	if err != nil {
+		paymentError(c, common.NewMessage("Waffo Pancake is not fully configured. Complete the gateway binding in payment settings first."))
+		return
+	}
+	merchantID := strings.TrimSpace(pancakeSettings.MerchantID)
+	privateKey := strings.TrimSpace(pancakeSettings.PrivateKey)
+	storeID := strings.TrimSpace(pancakeSettings.StoreID)
 	if merchantID == "" || privateKey == "" || storeID == "" {
 		paymentError(c, common.NewMessage("Waffo Pancake is not fully configured. Complete the gateway binding in payment settings first."))
 		return
 	}
-	catalog, err := service.ListWaffoPancakeCatalog(c.Request.Context(), merchantID, privateKey)
+	catalog, err := waffoPancakeCatalogLister(c.Request.Context(), merchantID, privateKey)
 	if err != nil {
 		logger.LogError(c.Request.Context(), common.LogText(
-			"Waffo Pancake failed to fetch subscription product list store_id=%q error=%q", storeID, err.Error(),
+			"Waffo Pancake failed to fetch subscription product list tenant_id=%d store_id=%q error=%q", tenantID, storeID, err.Error(),
 		))
 		paymentError(c, common.NewMessage("Failed to fetch the product list"))
 		return
@@ -530,15 +553,28 @@ func resolveLegacyWaffoPancakeFallbackConfig(bodyBytes []byte) (model.WaffoPanca
 	if tradeNo == "" || model.DB == nil {
 		return model.WaffoPancakeMerchantConfig{}, 0, false
 	}
-	topUp := model.GetTopUpByTradeNo(tradeNo)
-	if topUp == nil || topUp.PaymentMerchantID <= 0 || topUp.PaymentProvider != model.PaymentProviderWaffoPancake {
+	var orderTenantID int
+	var orderMerchantID int
+	var orderProvider string
+	if topUp := model.GetTopUpByTradeNo(tradeNo); topUp != nil {
+		orderTenantID = topUp.TenantID
+		orderMerchantID = topUp.PaymentMerchantID
+		orderProvider = topUp.PaymentProvider
+	} else if subOrder := model.GetSubscriptionOrderByTradeNo(tradeNo); subOrder != nil {
+		orderTenantID = subOrder.TenantID
+		orderMerchantID = subOrder.PaymentMerchantID
+		orderProvider = subOrder.PaymentProvider
+	} else {
+		return model.WaffoPancakeMerchantConfig{}, 0, false
+	}
+	if orderMerchantID <= 0 || orderProvider != model.PaymentProviderWaffoPancake {
 		return model.WaffoPancakeMerchantConfig{}, 0, false
 	}
 	defaultID, _ := model.ResolveTenantFilterTarget(model.DB, 0)
-	if topUp.TenantID > 0 && topUp.TenantID != defaultID {
+	if orderTenantID > 0 && orderTenantID != defaultID {
 		return model.WaffoPancakeMerchantConfig{}, 0, false
 	}
-	merchant, err := model.GetTenantPaymentMerchantByID(topUp.PaymentMerchantID)
+	merchant, err := model.GetTenantPaymentMerchantByID(orderMerchantID)
 	if err != nil || merchant.Provider != model.PaymentProviderWaffoPancake {
 		return model.WaffoPancakeMerchantConfig{}, 0, false
 	}
@@ -650,8 +686,8 @@ func processWaffoPancakeWebhookEvent(c *gin.Context, event *service.WaffoPancake
 	rawTradeNo := strings.TrimSpace(event.Data.OrderMerchantExternalID)
 	isSubscription := strings.HasPrefix(rawTradeNo, "WAFFO_PANCAKE_SUB-")
 
-	if isSubscription && legacyCallback {
-		tradeNo, err := service.ResolveWaffoPancakeSubscriptionTradeNo(event)
+	if isSubscription {
+		tradeNo, err := service.ResolveWaffoPancakeSubscriptionTradeNoForScope(event, expectedTenantID, expectedMerchantID, legacyCallback)
 		if err != nil {
 			logger.LogError(c.Request.Context(), common.LogText(
 				"Waffo Pancake webhook failed to resolve subscription order event_id=%s order_id=%s buyer_identity=%q client_ip=%s error=%q",
@@ -662,12 +698,19 @@ func processWaffoPancakeWebhookEvent(c *gin.Context, event *service.WaffoPancake
 		}
 		LockOrder(tradeNo)
 		defer UnlockOrder(tradeNo)
-		if err := model.CompleteSubscriptionOrder(tradeNo, string(bodyBytes), model.PaymentProviderWaffoPancake, ""); err != nil {
+		if err := model.CompleteSubscriptionOrderForScope(tradeNo, string(bodyBytes), model.PaymentProviderWaffoPancake, "", expectedTenantID, expectedMerchantID, legacyCallback); err != nil {
+			if errors.Is(err, model.ErrPaymentTenantMismatch) ||
+				errors.Is(err, model.ErrPaymentMerchantMismatch) ||
+				errors.Is(err, model.ErrSubscriptionOrderStatusInvalid) {
+				logger.LogWarn(c.Request.Context(), common.LogText("Waffo Pancake subscription rejected trade_no=%s tenant_id=%d merchant_id=%d reason=%q client_ip=%s", tradeNo, expectedTenantID, expectedMerchantID, err.Error(), c.ClientIP()))
+				c.String(http.StatusOK, "OK")
+				return
+			}
 			logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake subscription completion failed trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
 			c.String(http.StatusInternalServerError, "retry")
 			return
 		}
-		logger.LogInfo(c.Request.Context(), common.LogText("Waffo Pancake subscription completed trade_no=%s event_id=%s order_id=%s client_ip=%s", tradeNo, event.ID, event.Data.OrderID, c.ClientIP()))
+		logger.LogInfo(c.Request.Context(), common.LogText("Waffo Pancake subscription completed tenant_id=%d trade_no=%s event_id=%s order_id=%s client_ip=%s", expectedTenantID, tradeNo, event.ID, event.Data.OrderID, c.ClientIP()))
 		c.String(http.StatusOK, "OK")
 		return
 	}

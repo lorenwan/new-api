@@ -106,9 +106,12 @@ func isTenantSettingsRoute(c *gin.Context) bool {
 	switch c.FullPath() {
 	case "/api/option/":
 		return c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPut
-	case "/api/option/waffo-pancake/catalog":
+	case "/api/option/waffo-pancake/catalog",
+		"/api/option/waffo-pancake/subscription-product-options":
 		return c.Request.Method == http.MethodGet
-	case "/api/option/waffo-pancake/pair", "/api/option/waffo-pancake/save":
+	case "/api/option/waffo-pancake/pair",
+		"/api/option/waffo-pancake/save",
+		"/api/option/waffo-pancake/subscription-product":
 		return c.Request.Method == http.MethodPost
 	case "/api/option/model_pricing":
 		return c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPatch
@@ -153,7 +156,9 @@ func isTenantPaymentRoute(c *gin.Context) bool {
 	case "/api/user/topup/complete", "/api/user/pay", "/api/user/amount",
 		"/api/user/stripe/pay", "/api/user/stripe/amount", "/api/user/creem/pay",
 		"/api/user/waffo/pay", "/api/user/waffo/amount",
-		"/api/user/waffo-pancake/pay", "/api/user/waffo-pancake/amount":
+		"/api/user/waffo-pancake/pay", "/api/user/waffo-pancake/amount",
+		"/api/subscription/epay/pay", "/api/subscription/stripe/pay",
+		"/api/subscription/creem/pay", "/api/subscription/waffo-pancake/pay":
 		return c.Request.Method == http.MethodPost
 	default:
 		return false

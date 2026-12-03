@@ -271,6 +271,10 @@ func ResolveWaffoPancakeTradeNoForScope(event *WaffoPancakeWebhookEvent, expecte
 // ResolveWaffoPancakeSubscriptionTradeNo is the SubscriptionOrder counterpart
 // of ResolveWaffoPancakeTradeNo.
 func ResolveWaffoPancakeSubscriptionTradeNo(event *WaffoPancakeWebhookEvent) (string, error) {
+	return ResolveWaffoPancakeSubscriptionTradeNoForScope(event, 0, 0, true)
+}
+
+func ResolveWaffoPancakeSubscriptionTradeNoForScope(event *WaffoPancakeWebhookEvent, expectedTenantID int, expectedMerchantID int, legacyCallback bool) (string, error) {
 	if event == nil {
 		return "", fmt.Errorf("missing webhook event")
 	}
@@ -281,6 +285,22 @@ func ResolveWaffoPancakeSubscriptionTradeNo(event *WaffoPancakeWebhookEvent) (st
 	order := model.GetSubscriptionOrderByTradeNo(tradeNo)
 	if order == nil || order.PaymentProvider != model.PaymentProviderWaffoPancake {
 		return "", fmt.Errorf("waffo pancake subscription order not found for tradeNo=%s", tradeNo)
+	}
+	if !legacyCallback {
+		if expectedTenantID <= 0 || order.TenantID != expectedTenantID {
+			return "", fmt.Errorf("waffo pancake subscription order tenant mismatch for tradeNo=%s", tradeNo)
+		}
+		if expectedMerchantID <= 0 || order.PaymentMerchantID != expectedMerchantID {
+			return "", fmt.Errorf("waffo pancake subscription order merchant mismatch for tradeNo=%s", tradeNo)
+		}
+	} else {
+		defaultID, _ := model.ResolveTenantFilterTarget(model.DB, 0)
+		if order.TenantID > 0 && order.TenantID != defaultID {
+			return "", fmt.Errorf("waffo pancake subscription order belongs to non-default tenant for tradeNo=%s", tradeNo)
+		}
+		if expectedMerchantID > 0 && order.PaymentMerchantID > 0 && order.PaymentMerchantID != expectedMerchantID {
+			return "", fmt.Errorf("waffo pancake subscription order merchant mismatch for tradeNo=%s", tradeNo)
+		}
 	}
 	expectedIdentity := WaffoPancakeBuyerIdentityFromUserID(order.UserId)
 	actualIdentity := strings.TrimSpace(event.Data.MerchantProvidedBuyerIdentity)

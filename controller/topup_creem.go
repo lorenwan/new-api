@@ -457,19 +457,22 @@ func handleCheckoutCompletedForScope(c *gin.Context, event *CreemWebhookEvent, e
 		return
 	}
 
-	// Try complete subscription order first on legacy callback path
+	// Try complete subscription order first.
 	LockOrder(referenceId)
 	defer UnlockOrder(referenceId)
-	if legacyCallback {
-		if err := model.CompleteSubscriptionOrder(referenceId, common.GetJsonString(event), model.PaymentProviderCreem, ""); err == nil {
-			logger.LogInfo(c.Request.Context(), common.LogText("Creem subscription order processed trade_no=%s creem_order_id=%s", referenceId, event.Object.Order.Id))
-			c.Status(http.StatusOK)
-			return
-		} else if err != nil && !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
-			logger.LogError(c.Request.Context(), common.LogText("Creem subscription order processing failed trade_no=%s creem_order_id=%s error=%q", referenceId, event.Object.Order.Id, err.Error()))
-			c.AbortWithStatus(http.StatusInternalServerError)
+	if err := model.CompleteSubscriptionOrderForScope(referenceId, common.GetJsonString(event), model.PaymentProviderCreem, "", expectedTenantID, expectedMerchantID, legacyCallback); err == nil {
+		logger.LogInfo(c.Request.Context(), common.LogText("Creem subscription order processed tenant_id=%d merchant_id=%d trade_no=%s creem_order_id=%s", expectedTenantID, expectedMerchantID, referenceId, event.Object.Order.Id))
+		c.Status(http.StatusOK)
+		return
+	} else if !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
+		if errors.Is(err, model.ErrPaymentTenantMismatch) || errors.Is(err, model.ErrPaymentMerchantMismatch) {
+			logger.LogWarn(c.Request.Context(), common.LogText("Creem subscription order rejected trade_no=%s tenant_id=%d merchant_id=%d reason=%q client_ip=%s", referenceId, expectedTenantID, expectedMerchantID, err.Error(), c.ClientIP()))
+			c.AbortWithStatus(http.StatusForbidden)
 			return
 		}
+		logger.LogError(c.Request.Context(), common.LogText("Creem subscription order processing failed trade_no=%s creem_order_id=%s error=%q", referenceId, event.Object.Order.Id, err.Error()))
+		c.AbortWithStatus(http.StatusInternalServerError)
+		return
 	}
 
 	// 验证订单类型，目前只处理一次性付款（充值）
