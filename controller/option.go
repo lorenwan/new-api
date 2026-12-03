@@ -294,6 +294,11 @@ func UpdateOption(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
+	// The request plugin API validates each instance config.
+	if option.Key == request_plugin_setting.InstancesOption {
+		common.ApiErrorT(c, "Request plugin instances cannot be changed through the general settings API")
+		return
+	}
 	value := optionStringValue(option.Value)
 	platformScope := c.Query("scope") == "platform"
 	if raw, ok := c.Get("tenant_scope"); ok {
@@ -450,11 +455,6 @@ func UpdateOption(c *gin.Context) {
 	}
 	if isPaymentComplianceOptionKey(option.Key) {
 		common.ApiErrorT(c, "Compliance confirmation fields cannot be changed through the general settings API")
-		return
-	}
-	// The request plugin API validates each instance config.
-	if option.Key == request_plugin_setting.InstancesOption {
-		common.ApiErrorT(c, "Request plugin instances cannot be changed through the general settings API")
 		return
 	}
 	if option.Key == "TaskPublicAddress" && option.Value.(string) != "" {

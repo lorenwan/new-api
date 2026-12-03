@@ -39,7 +39,11 @@ type requestPluginInstancesRequest struct {
 }
 
 func GetRequestPluginInstances(c *gin.Context) {
-	instances := request_plugin_setting.GetInstances()
+	instances, err := model.GetTenantRequestPluginInstances(c.GetInt("tenant_id"))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	if instances == nil {
 		instances = []request_plugin_setting.Instance{}
 	}
@@ -64,7 +68,12 @@ func UpdateRequestPluginInstances(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
-	instances, err := normalizeRequestPluginInstances(request.Instances)
+	saved, err := model.GetTenantRequestPluginInstances(c.GetInt("tenant_id"))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	instances, err := normalizeRequestPluginInstances(request.Instances, saved)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusBadRequest, err)
 		return
@@ -78,7 +87,13 @@ func UpdateRequestPluginInstances(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Request plugin settings must not exceed {{max}} bytes", map[string]any{"max": maxRequestPluginOptionBytes}))
 		return
 	}
-	if err = model.UpdateOption(request_plugin_setting.InstancesOption, string(encoded)); err != nil {
+	tenantID := c.GetInt("tenant_id")
+	if tenantID > 0 {
+		err = model.UpdateTenantOption(tenantID, request_plugin_setting.InstancesOption, string(encoded))
+	} else {
+		err = model.UpdateOption(request_plugin_setting.InstancesOption, string(encoded))
+	}
+	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -89,11 +104,11 @@ func UpdateRequestPluginInstances(c *gin.Context) {
 // it is saved: ids filled in, names trimmed and configs validated. An enabled
 // instance needs an available plugin; a disabled one may keep a plugin that
 // was removed or switched off, so the rest of the list can still be saved.
-func normalizeRequestPluginInstances(instances []request_plugin_setting.Instance) ([]request_plugin_setting.Instance, error) {
+func normalizeRequestPluginInstances(instances, savedInstances []request_plugin_setting.Instance) ([]request_plugin_setting.Instance, error) {
 	normalized := make([]request_plugin_setting.Instance, 0, len(instances))
 	ids := make(map[string]bool, len(instances))
 	savedScopes := map[string]*request_plugin_setting.Scope{}
-	for _, saved := range request_plugin_setting.GetInstances() {
+	for _, saved := range savedInstances {
 		if saved.PluginScope != nil {
 			savedScopes[saved.ID] = saved.PluginScope
 		}
@@ -215,7 +230,13 @@ func DryRunRequestPlugins(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("A dry run reply must not exceed {{max}} bytes", map[string]any{"max": maxRequestPluginDryRunReplyBytes}))
 		return
 	}
+	saved, err := model.GetTenantRequestPluginInstances(c.GetInt("tenant_id"))
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	input := requestplugin.DryRunInput{
+		Instances:      &saved,
 		Format:         request.Format,
 		Path:           request.Path,
 		Model:          request.Model,
@@ -231,7 +252,7 @@ func DryRunRequestPlugins(c *gin.Context) {
 		if strings.TrimSpace(instance.Name) == "" {
 			instance.Name = instance.Plugin
 		}
-		normalized, err := normalizeRequestPluginInstances([]request_plugin_setting.Instance{instance})
+		normalized, err := normalizeRequestPluginInstances([]request_plugin_setting.Instance{instance}, saved)
 		if err != nil {
 			common.ApiErrorStatus(c, http.StatusBadRequest, err)
 			return
@@ -239,7 +260,8 @@ func DryRunRequestPlugins(c *gin.Context) {
 		input.Instance = &normalized[0]
 	}
 	if request.ChannelID > 0 {
-		channel, err := model.GetChannelById(request.ChannelID, false)
+		tenantID, isDefault := resolveCatalogTenant(c)
+		channel, err := model.GetChannelByIdForTenant(tenantID, isDefault, request.ChannelID, false)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Channel does not exist"))
 			return

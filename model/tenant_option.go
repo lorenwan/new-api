@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/console_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -21,7 +22,7 @@ import (
 type TenantOption struct {
 	TenantID int    `gorm:"primaryKey"`
 	Key      string `gorm:"primaryKey;size:190"`
-	Value    string `gorm:"type:text"`
+	Value    string
 }
 
 // tenantOptionKeys lists the tenant-scoped settings whose business paths read
@@ -107,6 +108,9 @@ var tenantOptionKeys = map[string]struct{}{
 	"WaffoPancakeMinTopUp":   {},
 	"WaffoPancakeStoreID":    {},
 	"WaffoPancakeProductID":  {},
+
+	// Request processing instances
+	request_plugin_setting.InstancesOption: {},
 
 	// Module visibility
 	"HeaderNavModules":    {},

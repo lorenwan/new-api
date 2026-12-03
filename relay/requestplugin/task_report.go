@@ -76,6 +76,7 @@ func TaskReport(c *gin.Context, info *relaycommon.RelayInfo) *model.TaskRequestP
 		started = time.Now()
 	}
 	stored := &model.TaskRequestPlugins{
+		TenantID:  c.GetInt("tenant_id"),
 		Instances: ids,
 		Format:    call.Format,
 		Attempt:   call.Attempt,
@@ -129,7 +130,11 @@ func ReportTask(task *model.Task) {
 		return
 	}
 	var targets []reportTarget
-	instances := request_plugin_setting.GetInstances()
+	instances, err := model.GetTenantRequestPluginInstances(stored.TenantID)
+	if err != nil {
+		common.SysError("Failed to resolve tenant request plugins for task report: " + err.Error())
+		return
+	}
 	for _, id := range stored.Instances {
 		index := slices.IndexFunc(instances, func(instance request_plugin_setting.Instance) bool { return instance.ID == id })
 		if index < 0 || !instances[index].Enabled {
