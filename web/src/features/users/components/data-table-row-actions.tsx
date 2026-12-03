@@ -86,7 +86,9 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     verificationActive,
     scope,
   } = useUsers()
-  const tenantId = useAuthStore((state) => state.auth.user?.tenant_id)
+  const tenantMode = 'tenant' in scope
+  const currentUser = useAuthStore((state) => state.auth.user)
+  const tenantId = tenantMode && currentUser?.tenant_slug === scope.tenant ? currentUser.tenant_id : undefined
   const [resetPasskeyOpen, setResetPasskeyOpen] = useState(false)
   const [resetTwoFAOpen, setResetTwoFAOpen] = useState(false)
   const [bindingDialogOpen, setBindingDialogOpen] = useState(false)
@@ -103,14 +105,11 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   }
 
   const handleManage = async (action: AdminUserManageAction) => {
+    if (tenantMode && !tenantId) return
     try {
       const proof = await requestVerification({
         scope: 'admin.user.manage',
-        context: {
-          user_id: user.id,
-          action,
-          ...('tenant' in scope ? { tenant_id: tenantId } : {}),
-        },
+        context: { user_id: user.id, action, ...(tenantMode ? { tenant_id: tenantId } : {}) },
         title: t(MANAGE_ACTION_TITLES[action]),
         description: t(
           'Confirm your identity before changing the account {{username}}.',
@@ -145,7 +144,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         ),
       })
       if (!proof) return
-      const result = await resetUserPasskey(user.id, proof.proof_token)
+      const result = await resetUserPasskey(user.id, proof.proof_token, scope)
       if (result.success) {
         toast.success(t('Passkey reset successfully'))
         triggerRefresh()
@@ -174,7 +173,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         ),
       })
       if (!proof) return
-      const result = await resetUserTwoFA(user.id, proof.proof_token)
+      const result = await resetUserTwoFA(user.id, proof.proof_token, scope)
       if (result.success) {
         toast.success(t('Two-factor authentication reset'))
         triggerRefresh()
@@ -258,66 +257,70 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           </DropdownMenuItem>
         )}
 
-        <DropdownMenuItem
-          onSelect={(event) => {
-            event.preventDefault()
-            setBindingDialogOpen(true)
-          }}
-        >
-          {t('Manage Bindings')}
-          <DropdownMenuShortcut>
-            <Link2 size={16} />
-          </DropdownMenuShortcut>
-        </DropdownMenuItem>
+        {!tenantMode && (
+          <>
+            <DropdownMenuItem
+              onSelect={(event) => {
+                event.preventDefault()
+                setBindingDialogOpen(true)
+              }}
+            >
+              {t('Manage Bindings')}
+              <DropdownMenuShortcut>
+                <Link2 size={16} />
+              </DropdownMenuShortcut>
+            </DropdownMenuItem>
 
-        <DropdownMenuItem
-          onSelect={(event) => {
-            event.preventDefault()
-            setSubscriptionsDialogOpen(true)
-          }}
-        >
-          {t('Manage Subscriptions')}
-          <DropdownMenuShortcut>
-            <CreditCard size={16} />
-          </DropdownMenuShortcut>
-        </DropdownMenuItem>
+            <DropdownMenuItem
+              onSelect={(event) => {
+                event.preventDefault()
+                setSubscriptionsDialogOpen(true)
+              }}
+            >
+              {t('Manage Subscriptions')}
+              <DropdownMenuShortcut>
+                <CreditCard size={16} />
+              </DropdownMenuShortcut>
+            </DropdownMenuItem>
 
-        <DropdownMenuSeparator />
+            <DropdownMenuSeparator />
 
-        <DropdownMenuItem
-          onSelect={(event) => {
-            event.preventDefault()
-            setResetPasskeyOpen(true)
-          }}
-          disabled={isRoot}
-        >
-          {t('Reset Passkey')}
-          <DropdownMenuShortcut>
-            <KeyRound size={16} />
-          </DropdownMenuShortcut>
-        </DropdownMenuItem>
+            <DropdownMenuItem
+              onSelect={(event) => {
+                event.preventDefault()
+                setResetPasskeyOpen(true)
+              }}
+              disabled={isRoot}
+            >
+              {t('Reset Passkey')}
+              <DropdownMenuShortcut>
+                <KeyRound size={16} />
+              </DropdownMenuShortcut>
+            </DropdownMenuItem>
 
-        <DropdownMenuItem
-          onSelect={(event) => {
-            event.preventDefault()
-            setResetTwoFAOpen(true)
-          }}
-          disabled={isRoot}
-        >
-          {t('Reset 2FA')}
-          <DropdownMenuShortcut>
-            <ShieldAlert size={16} />
-          </DropdownMenuShortcut>
-        </DropdownMenuItem>
+            <DropdownMenuItem
+              onSelect={(event) => {
+                event.preventDefault()
+                setResetTwoFAOpen(true)
+              }}
+              disabled={isRoot}
+            >
+              {t('Reset 2FA')}
+              <DropdownMenuShortcut>
+                <ShieldAlert size={16} />
+              </DropdownMenuShortcut>
+            </DropdownMenuItem>
 
-        <DropdownMenuSeparator />
+            <DropdownMenuSeparator />
+          </>
+        )}
 
         <DropdownMenuItem
           onClick={handleDelete}
           className='text-destructive focus:text-destructive'
           disabled={isRoot}
         >
-          {t('Delete')}
+          {tenantMode ? t('Remove user from tenant') : t('Delete')}
           <DropdownMenuShortcut>
             <Trash2 size={16} />
           </DropdownMenuShortcut>

@@ -23,6 +23,7 @@ import { toast } from 'sonner'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { handleServerError } from '@/lib/handle-server-error'
 import { AuthOperationError } from '@/lib/secure-verification'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { deleteUser } from '../api'
 import { ERROR_MESSAGES } from '../constants'
@@ -38,27 +39,52 @@ export function UsersDeleteDialog() {
     triggerRefresh,
     requestVerification,
     verificationActive,
+    scope,
   } = useUsers()
+  const tenantMode = 'tenant' in scope
+  const currentUser = useAuthStore((state) => state.auth.user)
+  const tenantId =
+    tenantMode && currentUser?.tenant_slug === scope.tenant
+      ? currentUser.tenant_id
+      : undefined
   const [isDeleting, setIsDeleting] = useState(false)
 
   const handleDelete = async () => {
     if (!currentRow) return
+    if (tenantMode && !tenantId) return
 
     setIsDeleting(true)
     try {
       const proof = await requestVerification({
         scope: 'admin.user.delete',
-        context: { user_id: currentRow.id },
-        title: t('Verify to delete user'),
-        description: t(
-          'Confirm your identity before permanently deleting the account {{username}}.',
-          { username: currentRow.username }
-        ),
+        context:
+          tenantMode && tenantId
+            ? { user_id: currentRow.id, tenant_id: tenantId }
+            : { user_id: currentRow.id },
+        title: tenantMode
+          ? t('Remove user from tenant')
+          : t('Verify to delete user'),
+        description: tenantMode
+          ? t(
+              'Confirm your identity before accessing this sensitive action.'
+            )
+          : t(
+              'Confirm your identity before permanently deleting the account {{username}}.',
+              { username: currentRow.username }
+            ),
       })
       if (!proof) return
-      const result = await deleteUser(currentRow.id, proof.proof_token)
+      const result = await deleteUser(
+        currentRow.id,
+        proof.proof_token,
+        tenantMode ? scope : undefined
+      )
       if (result.success) {
-        toast.success(t(getUserActionMessage('delete')))
+        toast.success(
+          tenantMode
+            ? t('User removed from tenant')
+            : t(getUserActionMessage('delete'))
+        )
         setOpen(null)
         triggerRefresh()
       } else {
@@ -74,19 +100,31 @@ export function UsersDeleteDialog() {
     }
   }
 
+  const busyText = tenantMode ? t('Removing...') : t('Deleting...')
+  const idleText = tenantMode ? t('Remove user from tenant') : t('Delete')
+
   return (
     <ConfirmDialog
       open={open === 'delete' && !verificationActive}
       onOpenChange={(open) => !open && setOpen(null)}
-      title={t('Are you sure?')}
+      title={tenantMode ? t('Remove user from tenant') : t('Are you sure?')}
       desc={
-        <>
-          {t('This will permanently delete user')}{' '}
-          <span className='font-semibold'>{currentRow?.username}</span>
-          {t('. This action cannot be undone.')}
-        </>
+        tenantMode ? (
+          <>
+            {t(
+              'This will remove {{username}} from the current tenant. The account and history are preserved, and their API keys in this tenant will be revoked.',
+              { username: currentRow?.username }
+            )}
+          </>
+        ) : (
+          <>
+            {t('This will permanently delete user')}{' '}
+            <span className='font-semibold'>{currentRow?.username}</span>
+            {t('. This action cannot be undone.')}
+          </>
+        )
       }
-      confirmText={isDeleting ? t('Deleting...') : t('Delete')}
+      confirmText={isDeleting ? busyText : idleText}
       destructive
       isLoading={isDeleting}
       handleConfirm={handleDelete}

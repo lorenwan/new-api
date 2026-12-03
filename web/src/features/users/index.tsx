@@ -16,45 +16,61 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { getRouteApi } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 
 import { SectionPageLayout } from '@/components/layout'
 import { Button } from '@/components/ui/button'
 import { useAuthStore } from '@/stores/auth-store'
 
+import { UsersDeleteDialog } from './components/users-delete-dialog'
+import { UsersMutateDrawer } from './components/users-mutate-drawer'
+import { UsersPrimaryButtons } from './components/users-primary-buttons'
 import { UsersProvider, useUsers } from './components/users-provider'
 import { UsersTable } from './components/users-table'
 
 function UsersContent() {
   const { t } = useTranslation()
-  const { scope } = useUsers()
+  const { scope, open, setOpen, currentRow } = useUsers()
   const platformRoot = useAuthStore((state) => state.auth.user?.platform_root)
   const platform = 'scope' in scope
 
   return (
-    <SectionPageLayout fixedContent>
-      <SectionPageLayout.Title>{t('Users')}</SectionPageLayout.Title>
-      <SectionPageLayout.Actions>
-        {platformRoot && !platform && (
-          <Button
-            variant='outline'
-            size='sm'
-            onClick={() => window.location.assign('/users?scope=platform')}
-          >
-            {t('Platform')} · {t('Users')}
-          </Button>
-        )}
-      </SectionPageLayout.Actions>
-      <SectionPageLayout.Content>
-        <UsersTable />
-      </SectionPageLayout.Content>
-    </SectionPageLayout>
+    <>
+      <SectionPageLayout fixedContent>
+        <SectionPageLayout.Title>{t('Users')}</SectionPageLayout.Title>
+        <SectionPageLayout.Actions>
+          <UsersPrimaryButtons />
+          {platformRoot && !platform && (
+            <Button
+              variant='outline'
+              size='sm'
+              onClick={() => window.location.assign('/users?scope=platform')}
+            >
+              {t('Platform')} · {t('Users')}
+            </Button>
+          )}
+        </SectionPageLayout.Actions>
+        <SectionPageLayout.Content>
+          <UsersTable />
+        </SectionPageLayout.Content>
+      </SectionPageLayout>
+      {(
+        <UsersMutateDrawer
+          open={open === 'create' || open === 'update'}
+          onOpenChange={(isOpen) => !isOpen && setOpen(null)}
+          currentRow={open === 'update' ? currentRow || undefined : undefined}
+        />
+      )}
+      <UsersDeleteDialog />
+    </>
   )
 }
 
 export function Users() {
+  const { selectedTenant } = getRouteApi('/_authenticated').useRouteContext()
   return (
-    <UsersProvider>
+    <UsersProvider scope={selectedTenant ? { tenant: selectedTenant } : { scope: 'platform' }}>
       <UsersContent />
     </UsersProvider>
   )

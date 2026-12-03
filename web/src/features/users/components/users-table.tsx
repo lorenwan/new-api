@@ -103,9 +103,11 @@ export function UsersTable() {
 
   const { data: groupsData } = useQuery({
     queryKey: ['groups', scope],
-    queryFn: async () => requireServerSuccess(await getGroups(scope)),
+    // Platform view keeps the legacy unscoped group source; tenant views read
+    // the selected tenant's groups.
+    queryFn: async () =>
+      requireServerSuccess(await getGroups('tenant' in scope ? scope : undefined)),
     staleTime: 5 * 60 * 1000,
-    enabled: 'tenant' in scope,
   })
 
   const sortParams = useMemo(() => {

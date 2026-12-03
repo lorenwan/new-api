@@ -135,7 +135,7 @@ export async function createUser(
  * matrix requires an `admin.user.update` proof.
  */
 export async function updateUser(
-  data: UserFormData & { id: number },
+  data: Partial<UserFormData> & { id: number },
   proofToken?: string,
   scope?: UserScope
 ): Promise<ApiResponse<Partial<User>>> {
@@ -195,11 +195,12 @@ export async function adjustUserQuota(
  */
 export async function resetUserPasskey(
   id: number,
-  proofToken: string
+  proofToken: string,
+  scope?: UserScope
 ): Promise<ApiResponse> {
   const res = await api.delete(
     `/api/user/${id}/reset_passkey`,
-    securityProofConfig(proofToken)
+    { ...securityProofConfig(proofToken), params: scope }
   )
   return res.data
 }
@@ -210,11 +211,12 @@ export async function resetUserPasskey(
  */
 export async function resetUserTwoFA(
   id: number,
-  proofToken: string
+  proofToken: string,
+  scope?: UserScope
 ): Promise<ApiResponse> {
   const res = await api.delete(
     `/api/user/${id}/2fa`,
-    securityProofConfig(proofToken)
+    { ...securityProofConfig(proofToken), params: scope }
   )
   return res.data
 }
