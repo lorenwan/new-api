@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -556,4 +557,62 @@ func TestTenantPublicPricingIsolation(t *testing.T) {
 	require.Equal(t, http.StatusOK, recBeta.Code, recBeta.Body.String())
 	assert.Contains(t, recBeta.Body.String(), "beta-only-model")
 	assert.NotContains(t, recBeta.Body.String(), "alpha-only-model")
+}
+
+func TestTenantAsyncTaskPlaygroundAndRatioConfigRoutes(t *testing.T) {
+	engine, tenants, alphaUser, _, _ := setupTenantCatalogRouterTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Task{}, &model.Midjourney{}))
+	alphaAuth := authBearerForUser(t, alphaUser.Id)
+
+	// 1. Tenant admin (common user globally) can access /api/task?tenant=alpha without privilege downgrade.
+	taskRec := doJSONRequest(t, engine, http.MethodGet, "/api/task?tenant=alpha", alphaAuth, "")
+	require.Equal(t, http.StatusOK, taskRec.Code, taskRec.Body.String())
+
+	// 2. Non-default tenant API key accessing /v1/videos/* is not blocked by TENANT_SCOPE_UNAVAILABLE.
+	alphaKey := &model.Token{
+		TenantID:       tenants[1].ID,
+		UserId:         alphaUser.Id,
+		Key:            "alpha-video-key-0123456789abcdef",
+		Name:           "alpha-video-key",
+		Status:         common.TokenStatusEnabled,
+		UnlimitedQuota: true,
+	}
+	require.NoError(t, alphaKey.Insert())
+	videoRec := doJSONRequest(t, engine, http.MethodGet, "/v1/videos/missing-id", "Bearer sk-"+alphaKey.Key, "")
+	assert.NotContains(t, videoRec.Body.String(), "TENANT_SCOPE_UNAVAILABLE")
+
+	// 3. Non-default tenant /pg/chat/completions?tenant=alpha is allowed past tenant middleware.
+	pgRec := doJSONRequest(t, engine, http.MethodPost, "/pg/chat/completions?tenant=alpha", alphaAuth, `{}`)
+	assert.NotEqual(t, http.StatusForbidden, pgRec.Code, pgRec.Body.String())
+	assert.NotContains(t, pgRec.Body.String(), "TENANT_SCOPE_UNAVAILABLE")
+
+	// 4. /api/ratio_config isolates tenant pricing options from global ratio_setting.
+	prevExpose := ratio_setting.IsExposeRatioEnabled()
+	prevGlobalRatio := ratio_setting.GetModelRatioCopy()
+	ratio_setting.SetExposeRatioEnabled(true)
+	ratio_setting.InvalidateExposedDataCache()
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"default-global-model":1.5}`))
+	ratio_setting.InvalidateExposedDataCache()
+	t.Cleanup(func() {
+		ratio_setting.SetExposeRatioEnabled(prevExpose)
+		if raw, err := common.Marshal(prevGlobalRatio); err == nil {
+			_ = ratio_setting.UpdateModelRatioByJSONString(string(raw))
+		}
+		ratio_setting.InvalidateExposedDataCache()
+	})
+	require.NoError(t, model.DB.Create(&model.TenantOption{
+		TenantID: tenants[1].ID,
+		Key:      "ModelRatio",
+		Value:    `{"alpha-ratio-model":2.5}`,
+	}).Error)
+
+	defaultRatioRec := doJSONRequest(t, engine, http.MethodGet, "/api/ratio_config", "", "")
+	require.Equal(t, http.StatusOK, defaultRatioRec.Code, defaultRatioRec.Body.String())
+	assert.Contains(t, defaultRatioRec.Body.String(), "default-global-model")
+	assert.NotContains(t, defaultRatioRec.Body.String(), "alpha-ratio-model")
+
+	alphaRatioRec := doJSONRequest(t, engine, http.MethodGet, "/api/ratio_config?tenant=alpha", "", "")
+	require.Equal(t, http.StatusOK, alphaRatioRec.Code, alphaRatioRec.Body.String())
+	assert.Contains(t, alphaRatioRec.Body.String(), "alpha-ratio-model")
+	assert.NotContains(t, alphaRatioRec.Body.String(), "default-global-model")
 }

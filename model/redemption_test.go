@@ -337,3 +337,32 @@ func TestTenantRewardsDatabaseMatrix(t *testing.T) {
 		}
 	}
 }
+
+func TestTransferAffQuotaToQuotaSyncsDefaultTenantAccount(t *testing.T) {
+	previousDB, previousLogDB := DB, LOG_DB
+	db := openIsolatedCatalogTestDB(t, "sqlite")
+	DB, LOG_DB = db, db
+	t.Cleanup(func() {
+		DB, LOG_DB = previousDB, previousLogDB
+	})
+	require.NoError(t, db.AutoMigrate(&Tenant{}, &TenantMembership{}, &TenantUserAccount{}, &User{}))
+	def := Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&def).Error)
+
+	transferAmount := int(common.QuotaPerUnit) * 2
+	user := User{Id: 201, Username: "aff-owner", AffCode: "aff201", Quota: 100, AffQuota: transferAmount + 50}
+	require.NoError(t, db.Create(&user).Error)
+	require.NoError(t, db.Create(&TenantUserAccount{TenantID: def.ID, UserID: user.Id, Quota: 100, AffQuota: transferAmount + 50}).Error)
+
+	require.NoError(t, user.TransferAffQuotaToQuota(transferAmount))
+
+	var refreshedUser User
+	require.NoError(t, db.First(&refreshedUser, user.Id).Error)
+	assert.Equal(t, 100+transferAmount, refreshedUser.Quota)
+	assert.Equal(t, 50, refreshedUser.AffQuota)
+
+	account, err := GetTenantUserAccount(def.ID, user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 100+transferAmount, account.Quota)
+	assert.Equal(t, 50, account.AffQuota)
+}

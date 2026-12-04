@@ -14,7 +14,7 @@ import (
 func RejectUnmigratedTenantRoutes() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		tenant, hasTenant := c.GetQuery("tenant")
-		if hasTenant && (isGlobalUserSecurityRoute(c) || c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && !isTenantWalletRoute(c) && !isTenantCatalogRoute(c) && !isTenantRequestPluginRoute(c) && !isTenantDeploymentRoute(c) && !isTenantTokenRoute(c) && !isTenantRewardRoute(c) && !isTenantPaymentRoute(c) && !isTenantReportingRoute(c) && !isTenantTaskRoute(c) && c.FullPath() != "/api/notice" && c.FullPath() != "/api/status" && tenant != "default")) {
+		if hasTenant && (isGlobalUserSecurityRoute(c) || c.Query("scope") == "platform" || (!isGlobalAccountRoute(c) && !isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && !isTenantWalletRoute(c) && !isTenantCatalogRoute(c) && !isTenantRequestPluginRoute(c) && !isTenantDeploymentRoute(c) && !isTenantTokenRoute(c) && !isTenantRewardRoute(c) && !isTenantPaymentRoute(c) && !isTenantReportingRoute(c) && !isTenantTaskRoute(c) && !isTenantPlaygroundRoute(c) && c.FullPath() != "/api/notice" && c.FullPath() != "/api/status" && tenant != "default")) {
 			abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
 			return
 		}
@@ -55,7 +55,7 @@ func isGlobalAccountRoute(c *gin.Context) bool {
 
 // Legacy tenant-owned routes bind to the default tenant until migrated.
 func requiresTenantScope(c *gin.Context) bool {
-	if isTenantUserManagementRoute(c) || isTenantRequestPluginRoute(c) || (strings.HasPrefix(c.FullPath(), "/api/audit") && c.Query("tenant") != "") {
+	if isTenantUserManagementRoute(c) || isTenantRequestPluginRoute(c) || isTenantTaskRoute(c) || (strings.HasPrefix(c.FullPath(), "/api/audit") && c.Query("tenant") != "") {
 		return true
 	}
 	path := c.FullPath()
@@ -85,6 +85,7 @@ func isTenantCatalogRoute(c *gin.Context) bool {
 	switch path {
 	case "/api/models",
 		"/api/pricing",
+		"/api/ratio_config",
 		"/api/user/groups",
 		"/api/user/self/groups",
 		"/api/user/models",
@@ -96,6 +97,10 @@ func isTenantCatalogRoute(c *gin.Context) bool {
 	default:
 		return false
 	}
+}
+
+func isTenantPlaygroundRoute(c *gin.Context) bool {
+	return strings.HasPrefix(c.FullPath(), "/pg/")
 }
 
 func isTenantSelfRoute(c *gin.Context) bool {

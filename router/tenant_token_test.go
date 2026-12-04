@@ -223,8 +223,8 @@ func TestTenantAPIKeyRemovalVsDisableLifecycle(t *testing.T) {
 	assert.Equal(t, http.StatusOK, callUsage(alphaKey.Key))
 	assert.Equal(t, http.StatusOK, callModelList(betaKey.Key))
 	asyncTask := doJSONRequest(t, engine, http.MethodPost, "/mj/submit/imagine", "Bearer sk-"+alphaKey.Key, `{"prompt":"hello"}`)
-	assert.Equal(t, http.StatusForbidden, asyncTask.Code)
-	assert.Contains(t, asyncTask.Body.String(), "TENANT_SCOPE_UNAVAILABLE")
+	assert.NotEqual(t, http.StatusForbidden, asyncTask.Code)
+	assert.NotContains(t, asyncTask.Body.String(), "TENANT_SCOPE_UNAVAILABLE")
 	completion := doJSONRequest(t, engine, http.MethodPost, "/v1/chat/completions", "Bearer sk-"+alphaKey.Key, `{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}`)
 	assert.NotContains(t, completion.Body.String(), "TENANT_SCOPE_UNAVAILABLE")
 

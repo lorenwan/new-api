@@ -63,7 +63,7 @@ func authHelper(c *gin.Context, minRole int) {
 	}
 	slug, explicit := c.GetQuery("tenant")
 	tenantRoute := requiresTenantScope(c) || (explicit && isTenantSettingsRoute(c))
-	if explicit && tenantRoute && slug != "default" && (!isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && !isTenantWalletRoute(c) && !isTenantCatalogRoute(c) && !isTenantRequestPluginRoute(c) && !isTenantDeploymentRoute(c) && !isTenantTokenRoute(c) && !isTenantRewardRoute(c) && !isTenantPaymentRoute(c) && !isTenantReportingRoute(c)) {
+	if explicit && tenantRoute && slug != "default" && (!isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && !isTenantWalletRoute(c) && !isTenantCatalogRoute(c) && !isTenantRequestPluginRoute(c) && !isTenantDeploymentRoute(c) && !isTenantTokenRoute(c) && !isTenantRewardRoute(c) && !isTenantPaymentRoute(c) && !isTenantReportingRoute(c) && !isTenantTaskRoute(c) && !isTenantPlaygroundRoute(c)) {
 		abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
 		return
 	}
@@ -84,6 +84,12 @@ func authHelper(c *gin.Context, minRole int) {
 		c.Set("tenant_scope", scope)
 		c.Set("tenant_id", scope.Tenant.ID)
 		c.Set("tenant_slug", scope.Tenant.Slug)
+		if isTenantPlaygroundRoute(c) && scope.Group != "" {
+			c.Set("group", scope.Group)
+			c.Set("user_group", scope.Group)
+			common.SetContextKey(c, constant.ContextKeyUserGroup, scope.Group)
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, scope.Group)
+		}
 	}
 	if c.Query("scope") == "platform" && user.Role != common.RoleRootUser {
 		abortWithWebMessage(c, http.StatusForbidden, "TENANT_ACCESS_DENIED", common.NewMessage("Tenant access denied"))
@@ -103,7 +109,7 @@ func authHelper(c *gin.Context, minRole int) {
 	}
 	effectiveRole := user.Role
 	if scope, ok := c.Get("tenant_scope"); ok {
-		if isTenantUserManagementRoute(c) || isTenantSettingsRoute(c) || isTenantCatalogRoute(c) || isTenantRequestPluginRoute(c) || isTenantDeploymentRoute(c) || isTenantTokenRoute(c) || isTenantRewardRoute(c) || isTenantPaymentRoute(c) || isTenantWalletRoute(c) || isTenantReportingRoute(c) {
+		if isTenantUserManagementRoute(c) || isTenantSettingsRoute(c) || isTenantCatalogRoute(c) || isTenantRequestPluginRoute(c) || isTenantDeploymentRoute(c) || isTenantTokenRoute(c) || isTenantRewardRoute(c) || isTenantPaymentRoute(c) || isTenantWalletRoute(c) || isTenantReportingRoute(c) || isTenantTaskRoute(c) {
 			effectiveRole = scope.(TenantScope).Role
 		} else {
 			effectiveRole = min(effectiveRole, scope.(TenantScope).Role)
@@ -811,11 +817,6 @@ func TokenAuth() func(c *gin.Context) {
 			return
 		} else if active {
 			tenantID, isDefault = scope.Tenant.ID, scope.Tenant.Slug == "default"
-			if !isDefault && isAsyncTaskRelayRoute(c) {
-				// Async task/video/Midjourney routes remain on default tenant until ticket 16.
-				abortWithOpenAiMessage(c, http.StatusForbidden, common.TranslateMessage(c, i18n.MsgRelayRequestRejected), "TENANT_SCOPE_UNAVAILABLE")
-				return
-			}
 			c.Set("tenant_id", scope.Tenant.ID)
 			c.Set("tenant_slug", scope.Tenant.Slug)
 			c.Set("tenant_scope", scope)
@@ -928,24 +929,4 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 		}
 	}
 	return nil
-}
-
-func isAsyncTaskRelayRoute(c *gin.Context) bool {
-	if c == nil {
-		return false
-	}
-	fullPath := c.FullPath()
-	urlPath := ""
-	if c.Request != nil && c.Request.URL != nil {
-		urlPath = c.Request.URL.Path
-	}
-	if strings.HasPrefix(fullPath, "/mj/") || strings.HasPrefix(fullPath, "/:mode/mj/") ||
-		strings.HasPrefix(fullPath, "/v1/tasks/") ||
-		strings.HasPrefix(fullPath, "/v1/video/") || strings.HasPrefix(fullPath, "/v1/videos") {
-		return true
-	}
-	if strings.HasPrefix(fullPath, "/v1beta/models") && strings.HasSuffix(urlPath, ":predictLongRunning") {
-		return true
-	}
-	return false
 }

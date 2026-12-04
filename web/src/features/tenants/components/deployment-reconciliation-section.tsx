@@ -16,11 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { EmptyState } from '@/components/empty-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -32,11 +33,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { handleServerError } from '@/lib/handle-server-error'
 import { api } from '@/lib/http-client'
-import {
-  getServerErrorMessage,
-  requireServerSuccess,
-} from '@/lib/server-error-message'
+import { requireServerSuccess } from '@/lib/server-error-message'
 import type { Tenant } from '@/lib/tenant'
 
 type Result<T> = { success: boolean; data: T; message?: string }
@@ -84,11 +83,31 @@ export function DeploymentReconciliationSection(
   const queryClient = useQueryClient()
   const [statusFilter, setStatusFilter] = useState<string>('bind_failed')
   const [page, setPage] = useState(1)
-  const [submitting, setSubmitting] = useState(false)
   const [reconcileId, setReconcileId] = useState('')
   const [targetTenantId, setTargetTenantId] = useState('')
   const [externalId, setExternalId] = useState('')
   const [resourceName, setResourceName] = useState('')
+
+  function getStatusLabel(status: string) {
+    switch (status) {
+      case 'all':
+        return t('All')
+      case 'bind_failed':
+        return t('Bind Failed')
+      case 'pending':
+        return t('Pending')
+      case 'external_failed':
+        return t('External Failed')
+      case 'bound':
+        return t('Bound')
+      case 'reconciled':
+        return t('Reconciled')
+      case 'dismissed':
+        return t('Dismissed')
+      default:
+        return status
+    }
+  }
 
   const reconciliations = useQuery({
     queryKey: ['platform', 'deployment-reconciliations', statusFilter, page],
@@ -117,62 +136,50 @@ export function DeploymentReconciliationSection(
     })
   }
 
-  async function handleBindSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    setSubmitting(true)
-    try {
-      const parsedReconcileId = reconcileId.trim()
-        ? Number(reconcileId.trim())
-        : 0
-      const parsedTenantId = targetTenantId.trim()
-        ? Number(targetTenantId.trim())
-        : 0
+  const bindMutation = useMutation({
+    mutationFn: async (payload: {
+      reconcile_id: number
+      tenant_id: number
+      external_deployment_id: string
+      resource_name: string
+    }) => {
       const { data } = await api.post<Result<unknown>>(
         '/api/tenants/deployments/reconcile',
-        {
-          reconcile_id: parsedReconcileId,
-          tenant_id: parsedTenantId,
-          external_deployment_id: externalId.trim(),
-          resource_name: resourceName.trim(),
-        }
+        payload
       )
-      requireServerSuccess(data)
+      return requireServerSuccess(data)
+    },
+    onSuccess: async () => {
       toast.success(t('Deployment ownership reconciled successfully'))
       setReconcileId('')
       setExternalId('')
       setResourceName('')
       await refreshReconciliations()
-    } catch (error) {
-      toast.error(getServerErrorMessage(error))
-    } finally {
-      setSubmitting(false)
-    }
-  }
+    },
+    onError: (error) => handleServerError(error),
+  })
 
-  async function handleAutoReconcile() {
-    setSubmitting(true)
-    try {
+  const autoReconcileMutation = useMutation({
+    mutationFn: async () => {
       const { data } = await api.post<Result<AutoReconcileResponse>>(
         '/api/tenants/deployments/reconcile/auto',
         {}
       )
-      const result = requireServerSuccess(data).data
+      return requireServerSuccess(data).data
+    },
+    onSuccess: async (result) => {
       toast.success(
         t('Auto reconcile completed: {{count}} bound', {
           count: result.reconciled_count,
         })
       )
       await refreshReconciliations()
-    } catch (error) {
-      toast.error(getServerErrorMessage(error))
-    } finally {
-      setSubmitting(false)
-    }
-  }
+    },
+    onError: (error) => handleServerError(error),
+  })
 
-  async function handleDismiss(id: number) {
-    setSubmitting(true)
-    try {
+  const dismissMutation = useMutation({
+    mutationFn: async (id: number) => {
       const { data } = await api.post<Result<unknown>>(
         '/api/tenants/deployments/reconcile',
         {
@@ -180,14 +187,40 @@ export function DeploymentReconciliationSection(
           action: 'dismiss',
         }
       )
-      requireServerSuccess(data)
+      return requireServerSuccess(data)
+    },
+    onSuccess: async () => {
       toast.success(t('Saved successfully'))
       await refreshReconciliations()
-    } catch (error) {
-      toast.error(getServerErrorMessage(error))
-    } finally {
-      setSubmitting(false)
-    }
+    },
+    onError: (error) => handleServerError(error),
+  })
+
+  const submitting =
+    bindMutation.isPending ||
+    autoReconcileMutation.isPending ||
+    dismissMutation.isPending
+
+  function handleBindSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const parsedReconcileId = reconcileId.trim() ? Number(reconcileId.trim()) : 0
+    const parsedTenantId = targetTenantId.trim()
+      ? Number(targetTenantId.trim())
+      : 0
+    bindMutation.mutate({
+      reconcile_id: parsedReconcileId,
+      tenant_id: parsedTenantId,
+      external_deployment_id: externalId.trim(),
+      resource_name: resourceName.trim(),
+    })
+  }
+
+  function handleAutoReconcile() {
+    autoReconcileMutation.mutate()
+  }
+
+  function handleDismiss(id: number) {
+    dismissMutation.mutate(id)
   }
 
   function selectRecordForReconcile(record: DeploymentReconciliationRecord) {
@@ -304,7 +337,7 @@ export function DeploymentReconciliationSection(
             <SelectContent>
               {STATUS_OPTIONS.map((status) => (
                 <SelectItem key={status} value={status}>
-                  {status}
+                  {getStatusLabel(status)}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -320,7 +353,9 @@ export function DeploymentReconciliationSection(
               <div className='space-y-1'>
                 <div className='flex flex-wrap items-center gap-2'>
                   <span className='font-medium'>#{record.id}</span>
-                  <Badge variant='outline'>{record.status}</Badge>
+                  <Badge variant='outline'>
+                    {getStatusLabel(record.status)}
+                  </Badge>
                   <span>
                     {t('Tenant ID')}: {record.tenant_id}
                   </span>
@@ -363,9 +398,10 @@ export function DeploymentReconciliationSection(
             </div>
           ))}
           {items.length === 0 && (
-            <p className='text-muted-foreground text-sm'>
-              {t('No reconciliation records found.')}
-            </p>
+            <EmptyState
+              title={t('No reconciliation records found.')}
+              className='min-h-[160px]'
+            />
           )}
         </div>
 

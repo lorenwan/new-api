@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
@@ -46,11 +47,20 @@ func Playground(c *gin.Context) {
 		return
 	}
 	userCache.WriteContext(c)
+	if raw, ok := c.Get("tenant_scope"); ok {
+		scope := raw.(middleware.TenantScope)
+		if scope.Tenant.Slug != "default" && scope.Group != "" {
+			c.Set("group", scope.Group)
+			c.Set("user_group", scope.Group)
+			common.SetContextKey(c, constant.ContextKeyUserGroup, scope.Group)
+		}
+	}
 
 	tempToken := &model.Token{
-		UserId: userId,
-		Name:   fmt.Sprintf("playground-%s", relayInfo.UsingGroup),
-		Group:  relayInfo.UsingGroup,
+		TenantID: c.GetInt("tenant_id"),
+		UserId:   userId,
+		Name:     fmt.Sprintf("playground-%s", relayInfo.UsingGroup),
+		Group:    relayInfo.UsingGroup,
 	}
 	_ = middleware.SetupContextForToken(c, tempToken)
 
