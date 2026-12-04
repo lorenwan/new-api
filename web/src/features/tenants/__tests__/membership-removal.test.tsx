@@ -23,6 +23,24 @@ it('verifies the tenant and user before removal and refreshes membership', async
           },
         },
       }}
+    if (url === '/api/deployments/settings')
+      {return {
+        data: {
+          success: true,
+          data: { enabled: false },
+        },
+      }}
+    if (url === '/api/user/')
+      {return {
+        data: {
+          success: true,
+          data: {
+            items: [
+              { id: 7, username: 'alice', display_name: 'Alice' },
+            ],
+          },
+        },
+      }}
     if (url === '/api/user/7/tenants')
       {return {
         data: {
@@ -77,6 +95,9 @@ it('verifies the tenant and user before removal and refreshes membership', async
   )
 
   await user.click(await screen.findByRole('button', { name: 'Acme' }))
+  expect(
+    screen.queryByRole('tab', { name: 'External deployment reconciliation' })
+  ).not.toBeInTheDocument()
   await user.type(screen.getByLabelText('User ID'), '7')
   await user.click(screen.getByRole('button', { name: 'Search' }))
   await user.click(await screen.findByRole('button', { name: 'Remove' }))
