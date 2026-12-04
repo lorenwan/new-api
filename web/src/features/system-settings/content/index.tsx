@@ -16,7 +16,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useParams, useSearch } from '@tanstack/react-router'
+
 import { SettingsPage } from '../components/settings-page'
+import { isTenantSettingsSectionPath } from '../option-scope'
 import type { ContentSettings, SystemOption } from '../types'
 import {
   CONTENT_DEFAULT_SECTION,
@@ -83,6 +86,10 @@ function resolveContentSettings(
 }
 
 export function ContentSettings() {
+  const { section } = useParams({
+    from: '/_authenticated/system-settings/content/$section',
+  })
+  const { tenant } = useSearch({ strict: false })
   return (
     <SettingsPage
       routePath='/_authenticated/system-settings/content/$section'
@@ -92,6 +99,11 @@ export function ContentSettings() {
       getSectionMeta={getContentSectionMeta}
       loadingMessage='Loading content settings...'
       resolveSettings={resolveContentSettings}
+      tenant={
+        isTenantSettingsSectionPath(`/system-settings/content/${section}`)
+          ? tenant
+          : undefined
+      }
     />
   )
 }

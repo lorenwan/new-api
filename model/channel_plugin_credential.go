@@ -53,6 +53,14 @@ func sqliteChannelKeyLock(channelID int) *sync.Mutex {
 // stored channel afterwards is returned, a new key is published to this
 // node's channel cache, and a new status to the channel's abilities.
 func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*Channel, error) {
+	return updateChannelLockedScoped(0, false, false, channelID, update)
+}
+
+func UpdateChannelLockedForTenant(tenantID int, isDefault bool, channelID int, update func(channel *Channel) error) (*Channel, error) {
+	return updateChannelLockedScoped(tenantID, isDefault, true, channelID, update)
+}
+
+func updateChannelLockedScoped(tenantID int, isDefault, scoped bool, channelID int, update func(channel *Channel) error) (*Channel, error) {
 	var channel Channel
 	var keyChanged, statusChanged, written bool
 	// changes runs update on channel and returns the columns it changed.
@@ -87,7 +95,11 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 		lock := sqliteChannelKeyLock(channelID)
 		lock.Lock()
 		defer lock.Unlock()
-		if err := DB.Where("id = ?", channelID).First(&channel).Error; err != nil {
+		query := DB.Where("id = ?", channelID)
+		if scoped {
+			query = applyTenantFilter(query, "", tenantID, isDefault)
+		}
+		if err := query.First(&channel).Error; err != nil {
 			return nil, err
 		}
 		stored := channel.Key
@@ -96,7 +108,11 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 			return nil, err
 		}
 		if len(updates) > 0 {
-			result := DB.Model(&Channel{}).Where("id = ?", channelID).Where(map[string]any{"key": stored}).Updates(updates)
+			updQuery := DB.Model(&Channel{}).Where("id = ?", channelID).Where(map[string]any{"key": stored})
+			if scoped {
+				updQuery = applyTenantFilter(updQuery, "", tenantID, isDefault)
+			}
+			result := updQuery.Updates(updates)
 			if result.Error != nil {
 				return nil, result.Error
 			}
@@ -107,7 +123,11 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 		}
 	} else {
 		err := DB.Transaction(func(tx *gorm.DB) error {
-			if err := lockForUpdate(tx).Where("id = ?", channelID).First(&channel).Error; err != nil {
+			query := lockForUpdate(tx).Where("id = ?", channelID)
+			if scoped {
+				query = applyTenantFilter(query, "", tenantID, isDefault)
+			}
+			if err := query.First(&channel).Error; err != nil {
 				return err
 			}
 			updates, err := changes()
@@ -115,7 +135,11 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 				return err
 			}
 			written = true
-			return tx.Model(&Channel{}).Where("id = ?", channelID).Updates(updates).Error
+			updQuery := tx.Model(&Channel{}).Where("id = ?", channelID)
+			if scoped {
+				updQuery = applyTenantFilter(updQuery, "", tenantID, isDefault)
+			}
+			return updQuery.Updates(updates).Error
 		})
 		if err != nil {
 			return nil, err
@@ -141,6 +165,14 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 // write. update may change Key, Status, OtherInfo and ChannelInfo and must not
 // wait on the network. The caller reloads the channel cache.
 func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, others []*Channel) error) error {
+	return updateTaskPluginChannelLockedScoped(0, false, false, channelID, update)
+}
+
+func UpdateTaskPluginChannelLockedForTenant(tenantID int, isDefault bool, channelID int, update func(channel *Channel, others []*Channel) error) error {
+	return updateTaskPluginChannelLockedScoped(tenantID, isDefault, true, channelID, update)
+}
+
+func updateTaskPluginChannelLockedScoped(tenantID int, isDefault, scoped bool, channelID int, update func(channel *Channel, others []*Channel) error) error {
 	// Key status and the polling cursor share channel_info; see UpdateChannelStatus.
 	pollingLock := GetChannelPollingLock(channelID)
 	pollingLock.Lock()
@@ -160,16 +192,27 @@ func UpdateTaskPluginChannelLocked(channelID int, update func(channel *Channel, 
 			return err
 		}
 		var target *Channel
-		others := make([]*Channel, 0, len(channels))
 		for _, channel := range channels {
 			if channel.Id == channelID {
 				target = channel
-				continue
+				break
 			}
-			others = append(others, channel)
 		}
 		if target == nil {
 			return gorm.ErrRecordNotFound
+		}
+		if scoped && !matchesTenantID(target.TenantID, tenantID, isDefault) {
+			return gorm.ErrRecordNotFound
+		}
+		targetTenantID, targetIsDefault := resolveTenantFilterTarget(tx, target.TenantID)
+		others := make([]*Channel, 0, len(channels))
+		for _, channel := range channels {
+			if channel.Id == channelID {
+				continue
+			}
+			if matchesTenantID(channel.TenantID, targetTenantID, targetIsDefault) {
+				others = append(others, channel)
+			}
 		}
 		status := target.Status
 		if err := update(target, others); err != nil {
@@ -317,15 +360,24 @@ func UpdateScheduledChannelLocked(ctx context.Context, channelID int, update fun
 			// this scheduled result to selection immediately when it enables one.
 			channelSyncLock.Lock()
 			if cached, ok := channelsIDM[channelID]; ok {
-				if group2model2channels == nil {
-					group2model2channels = make(map[string]map[string][]int)
+				effectiveTID := resolveEffectiveTenantID(DB, cached.TenantID)
+				defTID := resolveEffectiveTenantID(DB, 0)
+				if tenantGroup2model2channels == nil {
+					tenantGroup2model2channels = make(map[int]map[string]map[string][]int)
+				}
+				if tenantGroup2model2channels[effectiveTID] == nil {
+					tenantGroup2model2channels[effectiveTID] = make(map[string]map[string][]int)
+				}
+				restoreGroupMap := tenantGroup2model2channels[effectiveTID]
+				if effectiveTID == defTID {
+					group2model2channels = restoreGroupMap
 				}
 				for group := range strings.SplitSeq(cached.Group, ",") {
-					if group2model2channels[group] == nil {
-						group2model2channels[group] = make(map[string][]int)
+					if restoreGroupMap[group] == nil {
+						restoreGroupMap[group] = make(map[string][]int)
 					}
 					for _, model := range cached.GetModels() {
-						ids := group2model2channels[group][model]
+						ids := restoreGroupMap[group][model]
 						if slices.Contains(ids, channelID) {
 							continue
 						}
@@ -333,7 +385,7 @@ func UpdateScheduledChannelLocked(ctx context.Context, channelID int, update fun
 						sort.Slice(ids, func(i, j int) bool {
 							return channelsIDM[ids[i]].GetPriority() > channelsIDM[ids[j]].GetPriority()
 						})
-						group2model2channels[group][model] = ids
+						restoreGroupMap[group][model] = ids
 					}
 				}
 			}

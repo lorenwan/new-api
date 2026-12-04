@@ -29,7 +29,7 @@ import { formatQuota, parseQuotaFromDollars } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { cn } from '@/lib/utils'
 
-import { adjustUserQuota } from '../api'
+import { adjustUserQuota, type UserScope } from '../api'
 import type { QuotaAdjustMode } from '../types'
 
 interface UserQuotaDialogProps {
@@ -37,6 +37,7 @@ interface UserQuotaDialogProps {
   onOpenChange: (open: boolean) => void
   userId: number
   currentQuota: number
+  scope?: UserScope
   onSuccess: () => void
 }
 
@@ -78,12 +79,15 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
     try {
       const value =
         mode === 'override' ? parseQuotaFromDollars(amountValue) : quotaValue
-      const result = await adjustUserQuota({
-        id: props.userId,
-        action: 'add_quota',
-        mode,
-        value: mode === 'override' ? value : Math.abs(value),
-      })
+      const result = await adjustUserQuota(
+        {
+          id: props.userId,
+          action: 'add_quota',
+          mode,
+          value: mode === 'override' ? value : Math.abs(value),
+        },
+        props.scope
+      )
       if (result.success) {
         toast.success(t('Quota adjusted successfully'))
         setAmount('')

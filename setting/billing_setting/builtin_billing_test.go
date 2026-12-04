@@ -14,8 +14,10 @@ import (
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestGPT6AstraBuiltinBilling(t *testing.T) {
@@ -66,6 +68,15 @@ func TestGPT6AstraBuiltinBilling(t *testing.T) {
 	}
 
 	t.Run("admin options expose defaults without persisting them", func(t *testing.T) {
+		// The unscoped options entry merges platform settings with the default
+		// tenant's values, so the read needs the tenant tables.
+		database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+		require.NoError(t, err)
+		require.NoError(t, database.AutoMigrate(&model.Tenant{}, &model.TenantOption{}))
+		require.NoError(t, database.Create(&model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}).Error)
+		previousDB := model.DB
+		model.DB = database
+		t.Cleanup(func() { model.DB = previousDB })
 		recorder := httptest.NewRecorder()
 		ctx, _ := gin.CreateTestContext(recorder)
 		controller.GetOptions(ctx)

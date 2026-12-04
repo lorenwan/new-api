@@ -10,7 +10,8 @@ import (
 )
 
 func GetModelPricingConfig(c *gin.Context) {
-	snapshot, err := model.GetModelPricingSnapshot(c.QueryArray("model"))
+	tenantID, isDefault := resolveCatalogTenant(c)
+	snapshot, err := model.GetModelPricingSnapshotForTenant(tenantID, isDefault, c.QueryArray("model"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -19,7 +20,8 @@ func GetModelPricingConfig(c *gin.Context) {
 }
 
 func GetModelPricingIssues(c *gin.Context) {
-	issues, err := model.GetModelPricingIssues("")
+	tenantID, isDefault := resolveCatalogTenant(c)
+	issues, err := model.GetModelPricingIssuesForTenant(tenantID, isDefault, "")
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -36,7 +38,8 @@ func PreviewModelPricingConversion(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
 		return
 	}
-	preview, err := model.PreviewModelPricingConversion(request.ModelName, request.Pricing)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	preview, err := model.PreviewModelPricingConversionForTenant(tenantID, isDefault, request.ModelName, request.Pricing)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -53,7 +56,8 @@ func PreviewModelPricing(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
 		return
 	}
-	preview, err := model.PreviewModelPricing(request.ModelName, request.Pricing)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	preview, err := model.PreviewModelPricingForTenant(tenantID, isDefault, request.ModelName, request.Pricing)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -73,7 +77,8 @@ func UpdateModelPricingConfig(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
 		return
 	}
-	if err := model.UpdateModelPricing(request.Changes); err != nil {
+	tenantID, isDefault := resolveCatalogTenant(c)
+	if err := model.UpdateModelPricingForTenant(tenantID, isDefault, request.Changes); err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, model.ErrModelPricingConflict) {
 			status = http.StatusConflict

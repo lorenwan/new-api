@@ -33,7 +33,8 @@ func setupDashboardAuthMiddlewareTest(t *testing.T) {
 	previousSecret := common.SessionSecret
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.AuditLog{}, &model.UserAccessToken{}, &model.Option{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.AuditLog{}, &model.UserAccessToken{}, &model.Option{}, &model.Tenant{}, &model.TenantMembership{}))
+	require.NoError(t, db.Create(&model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}).Error)
 	model.DB = db
 	model.LOG_DB = db
 	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
@@ -88,6 +89,9 @@ func createMiddlewarePATUser(t *testing.T, username, token string) *model.User {
 		AffCode: "middleware-aff-" + username,
 	}
 	require.NoError(t, model.DB.Create(user).Error)
+	var tenant model.Tenant
+	require.NoError(t, model.DB.Where("slug = ?", "default").First(&tenant).Error)
+	require.NoError(t, model.DB.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: user.Id, Role: user.Role, Group: user.Group, Status: common.UserStatusEnabled}).Error)
 	return user
 }
 
@@ -165,6 +169,9 @@ func TestDashboardAuthRejectsRedisRoleTampering(t *testing.T) {
 			legacy := "cache-integrity-legacy"
 			user := createMiddlewarePATUser(t, "cache-integrity", legacy)
 			require.NoError(t, model.DB.Model(user).Update("role", role).Error)
+			// Tenant business authorizes by the membership role, so a role
+			// change must land on the default-tenant membership too.
+			require.NoError(t, model.DB.Model(&model.TenantMembership{}).Where("user_id = ?", user.Id).Update("role", role).Error)
 			bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "cache-integrity-test")
 			require.NoError(t, err)
 			pat, _ := createMiddlewareScopedToken(t, user.Id, 0, "profile:read", "user:read")
@@ -449,6 +456,7 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 	legacy := "middleware-legacy-token"
 	admin := createMiddlewarePATUser(t, "route-rule-admin", legacy)
 	require.NoError(t, model.DB.Model(admin).Update("role", common.RoleAdminUser).Error)
+	require.NoError(t, model.DB.Model(&model.TenantMembership{}).Where("user_id = ?", admin.Id).Update("role", common.RoleAdminUser).Error)
 	profile, _ := createMiddlewareScopedToken(t, admin.Id, 0, "profile:read")
 	channel, _ := createMiddlewareScopedToken(t, admin.Id, time.Now().Unix()+3600, "channel:read")
 	expired, _ := createMiddlewareScopedToken(t, admin.Id, time.Now().Unix()-1, "profile:read")
@@ -578,9 +586,9 @@ func TestAccessTokenIdentityAndSingleLookup(t *testing.T) {
 			if test.stepUp {
 				assert.Equal(t, service.AuthIdentity{UserID: user.Id, SessionID: model.AccessTokenSessionID(token.Id), UserAuthVersion: user.AuthVersion, SessionVersion: model.AccessTokenSessionVersion}, body.Identity)
 			}
-			// The access audit and authentication share one lookup: the
-			// credential query plus the owner's user row.
-			assert.Len(t, queries, 2)
+			// The access audit and authentication share one credential lookup
+			// and one owner lookup. Tenant membership is checked separately.
+			assert.Equal(t, 2, countQueries("users", "")+countQueries("user_access_tokens", ""))
 			assert.Equal(t, test.tokenTable, countQueries("user_access_tokens", "token_hash"))
 			assert.Equal(t, test.legacyQuery, countQueries("users", "access_token = "))
 		})
@@ -664,4 +672,130 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
+}
+
+func TestTenantSettingsRequireTenantRoot(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	gin.SetMode(gin.TestMode)
+	user := createMiddlewarePATUser(t, "tenant-settings", "tenant-settings-legacy")
+	tenantA := model.Tenant{Slug: "settings-a", Name: "A", Status: common.UserStatusEnabled}
+	tenantB := model.Tenant{Slug: "settings-b", Name: "B", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&tenantA).Error)
+	require.NoError(t, model.DB.Create(&tenantB).Error)
+	require.NoError(t, model.DB.Create(&model.TenantMembership{TenantID: tenantA.ID, UserID: user.Id, Role: common.RoleRootUser, Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, model.DB.Create(&model.TenantMembership{TenantID: tenantB.ID, UserID: user.Id, Role: common.RoleCommonUser, Status: common.UserStatusEnabled}).Error)
+	bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "tenant-settings-test")
+	require.NoError(t, err)
+	router := gin.New()
+	router.Use(RejectUnmigratedTenantRoutes())
+	router.GET("/api/option/", RootAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.PUT("/api/option/", RootAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.GET("/api/option/model_pricing", RootAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.PATCH("/api/option/model_pricing", RootAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.GET("/api/option/request_policy", RootAuth(), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/api/option/?tenant=settings-a", http.StatusNoContent},
+		{"/api/option/?tenant=settings-b", http.StatusForbidden},
+		{"/api/option/?tenant=unknown", http.StatusForbidden},
+		{"/api/option/?scope=platform", http.StatusForbidden},
+		{"/api/option/?tenant=settings-a&scope=platform", http.StatusForbidden},
+		{"/api/option/model_pricing?tenant=settings-a", http.StatusNoContent},
+		{"/api/option/model_pricing?tenant=settings-b", http.StatusForbidden},
+		{"/api/option/request_policy?tenant=settings-a", http.StatusForbidden},
+	} {
+		response := middlewareBearerRequest(router, tc.path, bundle.AccessToken)
+		assert.Equal(t, tc.status, response.Code, "%s: %s", tc.path, response.Body.String())
+	}
+	request := httptest.NewRequest(http.MethodPut, "/api/option/?tenant=settings-a", nil)
+	request.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	require.Equal(t, http.StatusNoContent, response.Code)
+	var audit model.AuditLog
+	require.NoError(t, model.LOG_DB.Order("id desc").First(&audit).Error)
+	require.NotNil(t, audit.Other.AuditInfo)
+	assert.Equal(t, fmt.Sprint(tenantA.ID), audit.Other.AuditInfo.Params["tenant_id"])
+	assert.Equal(t, user.Id, audit.UserId)
+}
+
+// RequirePermission must enforce the tenant permission matrix of the request's
+// resolved tenant: explicit tenant overrides (grant and deny) apply to console
+// routes, overrides written for other tenants stay invisible, and a request
+// without a tenant scope keeps reading the global policy.
+func TestRequirePermissionAppliesTenantOverrides(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	gin.SetMode(gin.TestMode)
+	wasMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	t.Cleanup(func() { common.IsMasterNode = wasMaster })
+	require.NoError(t, model.DB.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, authz.Init(model.DB))
+
+	operator := model.User{Username: "channel-operator", Password: "password", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1}
+	require.NoError(t, model.DB.Create(&operator).Error)
+	var defaultTenant model.Tenant
+	require.NoError(t, model.DB.Where("slug = ?", "default").First(&defaultTenant).Error)
+	tenantB := model.Tenant{Slug: "override-b", Name: "B", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&tenantB).Error)
+	tenants := []model.Tenant{defaultTenant, tenantB}
+	for _, tenant := range tenants {
+		require.NoError(t, model.DB.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: operator.Id, Role: common.RoleAdminUser, Group: "default", Status: common.UserStatusEnabled}).Error)
+	}
+	bundle, err := service.CreateLoginSession(operator.Id, "password", "127.0.0.1", "tenant-permission-test")
+	require.NoError(t, err)
+
+	ok := func(c *gin.Context) { c.Status(http.StatusNoContent) }
+	router := gin.New()
+	router.GET("/api/channel/", AdminAuth(), RequirePermission(authz.ChannelRead), ok)
+	router.POST("/api/channel/", AdminAuth(), RequirePermission(authz.ChannelSensitiveWrite), ok)
+	request := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Authorization", "Bearer "+bundle.AccessToken)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		return response
+	}
+
+	// Baseline: the admin role reads channels but cannot run sensitive writes.
+	assert.Equal(t, http.StatusNoContent, request(http.MethodGet, "/api/channel/").Code)
+	assert.Equal(t, http.StatusForbidden, request(http.MethodPost, "/api/channel/").Code)
+
+	// A grant written for the resolved tenant applies immediately, without a
+	// policy reload.
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		return authz.SetTenantUserPermissionsInTx(tx, tenants[0].ID, operator.Id, authz.PermissionsMap{
+			authz.ResourceChannel: {authz.ActionSensitiveWrite: true},
+		})
+	}))
+	assert.Equal(t, http.StatusNoContent, request(http.MethodPost, "/api/channel/").Code)
+
+	// A deny written for the resolved tenant wins over the role baseline.
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		return authz.SetTenantUserPermissionsInTx(tx, tenants[0].ID, operator.Id, authz.PermissionsMap{
+			authz.ResourceChannel: {authz.ActionRead: false, authz.ActionSensitiveWrite: true},
+		})
+	}))
+	assert.Equal(t, http.StatusForbidden, request(http.MethodGet, "/api/channel/").Code)
+	assert.Equal(t, http.StatusNoContent, request(http.MethodPost, "/api/channel/").Code)
+
+	// Overrides recorded for another tenant never leak into this request.
+	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
+		return authz.SetTenantUserPermissionsInTx(tx, tenants[1].ID, operator.Id, authz.PermissionsMap{
+			authz.ResourceChannel: {authz.ActionRead: true},
+		})
+	}))
+	assert.Equal(t, http.StatusForbidden, request(http.MethodGet, "/api/channel/").Code)
+
+	// A request without a tenant scope keeps the global policy: the default
+	// tenant's deny does not apply.
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/channel/", nil)
+	c.Set("id", operator.Id)
+	c.Set("role", common.RoleAdminUser)
+	RequirePermission(authz.ChannelRead)(c)
+	assert.False(t, c.IsAborted())
 }

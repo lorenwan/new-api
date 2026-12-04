@@ -25,6 +25,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { api } from '@/lib/api'
 import { formatNumber } from '@/lib/format'
 import { createServerError } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 /** A task model price one plugin provider cannot charge, as the gateway reports it. */
 export type ModelPricingIssue = {
@@ -64,7 +65,7 @@ export async function getModelPricingIssues(): Promise<ModelPricingIssue[]> {
 export function useModelPricingIssues() {
   const canEdit = useCanEditModelPricing()
   return useQuery({
-    queryKey: MODEL_PRICING_ISSUES_QUERY_KEY,
+    queryKey: [...MODEL_PRICING_ISSUES_QUERY_KEY, getCurrentTenantKey()],
     queryFn: getModelPricingIssues,
     enabled: canEdit,
     meta: { errorToast: false },

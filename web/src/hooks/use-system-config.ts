@@ -22,6 +22,7 @@ import { useEffect, useCallback } from 'react'
 import { DEFAULT_LOGO } from '@/lib/constants'
 import { applyFaviconToDom } from '@/lib/dom-utils'
 import { ensureStatus } from '@/lib/status-query'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 interface UseSystemConfigOptions {
@@ -63,20 +64,22 @@ export function useSystemConfig(options: UseSystemConfigOptions = {}) {
   const { config, loading, loadedLogoUrl, setLoadedLogoUrl, setLoading } =
     useSystemConfigStore()
 
+  const tenantKey = getCurrentTenantKey()
+
   // Load config from backend via the shared `/api/status` cache.
   // `ensureStatus` writes the mapped config into this store itself, so there is
   // no second request and no second mapping path here.
   const loadConfig = useCallback(async () => {
     try {
       setLoading(true)
-      await ensureStatus(queryClient)
+      await ensureStatus(queryClient, tenantKey)
     } catch (error) {
       // eslint-disable-next-line no-console
       console.error('Failed to load system config:', error)
     } finally {
       setLoading(false)
     }
-  }, [queryClient, setLoading])
+  }, [queryClient, setLoading, tenantKey])
 
   useEffect(() => {
     if (autoLoad) loadConfig()

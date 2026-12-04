@@ -10,11 +10,17 @@ import (
 
 // The default descriptions are English source keys that the web console
 // translates; descriptions an administrator saves are shown as written.
-var userUsableGroups = map[string]string{
+var defaultUserUsableGroups = map[string]string{
 	"default": "Default group",
 	"vip":     "VIP group",
 }
+
+var userUsableGroups = maps.Clone(defaultUserUsableGroups)
 var userUsableGroupsMutex sync.RWMutex
+
+func DefaultUserUsableGroupsCopy() map[string]string {
+	return maps.Clone(defaultUserUsableGroups)
+}
 
 func GetUserUsableGroupsCopy() map[string]string {
 	userUsableGroupsMutex.RLock()

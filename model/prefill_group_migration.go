@@ -7,7 +7,10 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const prefillGroupNameIndex = "uk_prefill_name"
+const (
+	legacyPrefillGroupNameIndex = "uk_prefill_name"
+	prefillGroupNameIndex       = "uk_tenant_prefill_name"
+)
 
 type conflictingPrefillGroupUniqueness struct {
 	constraints []string
@@ -53,7 +56,10 @@ JOIN pg_catalog.pg_attribute AS attribute_meta
 WHERE index_meta.indrelid = to_regclass(?)
   AND index_meta.indisunique
   AND NOT index_meta.indisprimary
-  AND index_meta.indpred IS NULL
+  AND (
+      index_meta.indpred IS NULL
+      OR pg_get_expr(index_meta.indpred, index_meta.indrelid) = '(deleted_at IS NULL)'
+  )
   AND index_meta.indexprs IS NULL
   AND index_meta.indnatts = 1
   AND attribute_meta.attname = ?
@@ -82,18 +88,22 @@ SELECT count(*) > 0 AS index_exists,
            AND index_meta.indisready
            AND NOT index_meta.indisprimary
            AND index_meta.indexprs IS NULL
-           AND index_meta.indnatts = 1
-           AND attribute_meta.attname = ?
+           AND index_meta.indnatts = 2
+           AND tenant_attr.attname = ?
+           AND name_attr.attname = ?
            AND pg_get_expr(index_meta.indpred, index_meta.indrelid) = '(deleted_at IS NULL)'
        ), false) AS index_valid
 FROM pg_catalog.pg_index AS index_meta
 JOIN pg_catalog.pg_class AS index_class
   ON index_class.oid = index_meta.indexrelid
-LEFT JOIN pg_catalog.pg_attribute AS attribute_meta
-  ON attribute_meta.attrelid = index_meta.indrelid
- AND attribute_meta.attnum = index_meta.indkey[0]
+LEFT JOIN pg_catalog.pg_attribute AS tenant_attr
+  ON tenant_attr.attrelid = index_meta.indrelid
+ AND tenant_attr.attnum = index_meta.indkey[0]
+LEFT JOIN pg_catalog.pg_attribute AS name_attr
+  ON name_attr.attrelid = index_meta.indrelid
+ AND name_attr.attnum = index_meta.indkey[1]
 WHERE index_meta.indrelid = to_regclass(?)
-  AND index_class.relname = ?`, "name", tableName, prefillGroupNameIndex).Scan(&state).Error; err != nil {
+  AND index_class.relname = ?`, "tenant_id", "name", tableName, prefillGroupNameIndex).Scan(&state).Error; err != nil {
 		return prefillGroupNameIndexState{}, fmt.Errorf("inspect prefill group partial unique index: %w", err)
 	}
 	return prefillGroupNameIndexState{exists: state.Exists, valid: state.Valid}, nil
@@ -108,6 +118,11 @@ func migratePrefillGroupUniqueness(db *gorm.DB) error {
 		return fmt.Errorf("migrate prefill group uniqueness: database is nil")
 	}
 	if db.Dialector.Name() != "postgres" {
+		if db.Migrator().HasTable(&PrefillGroup{}) && db.Migrator().HasIndex(&PrefillGroup{}, legacyPrefillGroupNameIndex) {
+			if err := db.Migrator().DropIndex(&PrefillGroup{}, legacyPrefillGroupNameIndex); err != nil {
+				return fmt.Errorf("drop legacy prefill group index %q: %w", legacyPrefillGroupNameIndex, err)
+			}
+		}
 		return nil
 	}
 
@@ -142,6 +157,11 @@ func migratePrefillGroupUniqueness(db *gorm.DB) error {
 		}
 		if conflicts.empty() {
 			return nil
+		}
+		if !migrator.HasColumn(&PrefillGroup{}, "TenantID") {
+			if err := migrator.AddColumn(&PrefillGroup{}, "TenantID"); err != nil {
+				return fmt.Errorf("add prefill groups tenant_id column: %w", err)
+			}
 		}
 		if !migrator.HasColumn(&PrefillGroup{}, "DeletedAt") {
 			if err := migrator.AddColumn(&PrefillGroup{}, "DeletedAt"); err != nil {

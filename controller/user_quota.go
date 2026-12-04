@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -16,6 +17,15 @@ func manageUserQuota(c *gin.Context, req ManageRequest) {
 		"target_user_id":  req.Id,
 		"mode":            req.Mode,
 		"requested_quota": req.Value,
+	}
+	// A tenant scope adjusts the target's wallet inside one tenant; the audit
+	// names it so the record shows which tenant's balance was touched.
+	var tenantScope *middleware.TenantScope
+	if raw, ok := c.Get("tenant_scope"); ok {
+		scope := raw.(middleware.TenantScope)
+		tenantScope = &scope
+		params["target_tenant_id"] = scope.Tenant.ID
+		params["target_tenant_slug"] = scope.Tenant.Slug
 	}
 	switch req.Mode {
 	case "add":
@@ -43,7 +53,15 @@ func manageUserQuota(c *gin.Context, req ManageRequest) {
 		markAuditLogged(c)
 	}()
 
-	adjustment, err := model.AdjustUserQuota(req.Id, c.GetInt("role"), req.Mode, req.Value)
+	// A tenant scope adjusts the legacy wallet through the target's membership
+	// in that tenant; the unscoped platform path keeps the global role gates.
+	var adjustment *model.UserQuotaAdjustment
+	var err error
+	if tenantScope != nil {
+		adjustment, err = model.AdjustTenantUserQuota(tenantScope.Tenant.ID, req.Id, c.GetInt("role"), req.Mode, req.Value)
+	} else {
+		adjustment, err = model.AdjustUserQuota(req.Id, c.GetInt("role"), req.Mode, req.Value)
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, model.ErrInvalidUserQuotaAdjustment):
@@ -56,7 +74,9 @@ func manageUserQuota(c *gin.Context, req ManageRequest) {
 		case errors.Is(err, model.ErrUserQuotaPermission):
 			params["failure_reason"] = "permission_denied"
 			common.ApiErrorT(c, "No permission to update users of same or higher permission level")
-		case errors.Is(err, gorm.ErrRecordNotFound):
+		case errors.Is(err, model.ErrTargetNotInTenant), errors.Is(err, gorm.ErrRecordNotFound):
+			// The tenant scope answers like the scoped user list: a user the
+			// tenant cannot see does not exist, without leaking global accounts.
 			params["failure_reason"] = "target_not_found"
 			common.ApiErrorT(c, "User does not exist")
 		case errors.Is(err, model.ErrWalletQuotaLimitExceeded):

@@ -36,22 +36,23 @@ func listModelsMeta(c *gin.Context, keyword, vendor string) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid pagination"})
 		return
 	}
+	tenantID, isDefault := resolveCatalogTenant(c)
 	offset, limit := pageInfo.GetStartIdx(), pageInfo.GetPageSize()
 	if squareState != "" {
 		// Visibility depends on live channels and metadata rules. Filter the
 		// enriched candidate set before counting and paginating the results.
 		offset, limit = 0, -1
 	}
-	search := model.SearchModels
+	search := model.SearchModelsForTenant
 	if c.Query("include_channel_models") == "true" {
-		search = model.SearchModelsWithChannels
+		search = model.SearchModelsWithChannelsForTenant
 	}
-	modelsMeta, total, err := search(keyword, vendor, c.Query("status"), c.Query("sync_official"), offset, limit)
+	modelsMeta, total, err := search(tenantID, isDefault, keyword, vendor, c.Query("status"), c.Query("sync_official"), offset, limit)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if err := enrichModels(modelsMeta); err != nil {
+	if err := enrichModelsForTenant(tenantID, isDefault, modelsMeta); err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -71,7 +72,7 @@ func listModelsMeta(c *gin.Context, keyword, vendor string) {
 		modelsMeta = filtered[start:end]
 	}
 
-	vendorCounts, _ := model.GetVendorModelCounts()
+	vendorCounts, _ := model.GetVendorModelCountsForTenant(tenantID, isDefault)
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(modelsMeta)
 	common.ApiSuccess(c, gin.H{
@@ -85,26 +86,28 @@ func listModelsMeta(c *gin.Context, keyword, vendor string) {
 
 // GetModelMeta 根据 ID 获取单条模型信息
 func GetModelMeta(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	idStr := c.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	var m model.Model
-	if err := model.DB.First(&m, id).Error; err != nil {
+	m, err := model.GetModelByIDForTenant(tenantID, isDefault, id)
+	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if err := enrichModels([]*model.Model{&m}); err != nil {
+	if err := enrichModelsForTenant(tenantID, isDefault, []*model.Model{m}); err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, &m)
+	common.ApiSuccess(c, m)
 }
 
 // CreateModelMeta 新建模型
 func CreateModelMeta(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	var m model.Model
 	if err := c.ShouldBindJSON(&m); err != nil {
 		common.ApiError(c, err)
@@ -119,7 +122,7 @@ func CreateModelMeta(c *gin.Context) {
 		return
 	}
 	// 名称冲突检查
-	if dup, err := model.IsModelNameDuplicated(0, m.ModelName); err != nil {
+	if dup, err := model.IsModelNameDuplicatedForTenant(tenantID, isDefault, 0, m.ModelName); err != nil {
 		common.ApiError(c, err)
 		return
 	} else if dup {
@@ -127,17 +130,21 @@ func CreateModelMeta(c *gin.Context) {
 		return
 	}
 
+	m.TenantID = tenantID
 	if err := m.Insert(); err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	model.RefreshPricing()
+	if isDefault {
+		model.RefreshPricing()
+	}
 	m.HasMetadata = m.Id > 0
 	common.ApiSuccess(c, &m)
 }
 
 // UpdateModelMeta 更新模型
 func UpdateModelMeta(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	statusOnly := c.Query("status_only") == "true"
 
 	var m model.Model
@@ -149,6 +156,12 @@ func UpdateModelMeta(c *gin.Context) {
 		common.ApiErrorT(c, "Missing model ID")
 		return
 	}
+	saved, err := model.GetModelByIDForTenant(tenantID, isDefault, m.Id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	m.TenantID = saved.TenantID
 
 	if statusOnly {
 		if m.Status != 0 && m.Status != 1 {
@@ -171,7 +184,7 @@ func UpdateModelMeta(c *gin.Context) {
 			return
 		}
 		// 名称冲突检查
-		if dup, err := model.IsModelNameDuplicated(m.Id, m.ModelName); err != nil {
+		if dup, err := model.IsModelNameDuplicatedForTenant(tenantID, isDefault, m.Id, m.ModelName); err != nil {
 			common.ApiError(c, err)
 			return
 		} else if dup {
@@ -184,13 +197,16 @@ func UpdateModelMeta(c *gin.Context) {
 			return
 		}
 	}
-	model.RefreshPricing()
+	if isDefault {
+		model.RefreshPricing()
+	}
 	m.HasMetadata = m.Id > 0
 	common.ApiSuccess(c, &m)
 }
 
 // DeleteModelMeta 删除模型
 func DeleteModelMeta(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	idStr := c.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
@@ -207,11 +223,11 @@ func DeleteModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if removePricing && c.GetInt("role") != common.RoleRootUser {
+	if removePricing && (!isDefault || c.GetInt("role") != common.RoleRootUser) {
 		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
 		return
 	}
-	result, err := model.DeleteModelMetadata([]int{id}, removeFromChannels, removePricing)
+	result, err := model.DeleteModelMetadataForTenant(tenantID, isDefault, []int{id}, removeFromChannels, removePricing)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -221,6 +237,7 @@ func DeleteModelMeta(c *gin.Context) {
 }
 
 func BatchDeleteModelMeta(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	var request struct {
 		ModelIDs           []int `json:"model_ids"`
 		RemoveFromChannels bool  `json:"remove_from_channels"`
@@ -230,11 +247,11 @@ func BatchDeleteModelMeta(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if request.RemovePricing && c.GetInt("role") != common.RoleRootUser {
+	if request.RemovePricing && (!isDefault || c.GetInt("role") != common.RoleRootUser) {
 		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "Model pricing is managed by a super administrator."})
 		return
 	}
-	result, err := model.DeleteModelMetadata(request.ModelIDs, request.RemoveFromChannels, request.RemovePricing)
+	result, err := model.DeleteModelMetadataForTenant(tenantID, isDefault, request.ModelIDs, request.RemoveFromChannels, request.RemovePricing)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -243,13 +260,16 @@ func BatchDeleteModelMeta(c *gin.Context) {
 	common.ApiSuccess(c, result)
 }
 
-// enrichModels keeps configured endpoints intact and derives connections from
-// enabled routes, including hidden or unpriced models absent from the catalog.
 func enrichModels(models []*model.Model) error {
+	tenantID, isDefault := model.ResolveTenantFilterTarget(model.DB, 0)
+	return enrichModelsForTenant(tenantID, isDefault, models)
+}
+
+func enrichModelsForTenant(tenantID int, isDefault bool, models []*model.Model) error {
 	if len(models) == 0 {
 		return nil
 	}
-	configured, err := model.GetConfiguredModelChannels()
+	configured, err := model.GetConfiguredModelChannelsForTenant(tenantID, isDefault)
 	if err != nil {
 		return err
 	}
@@ -268,7 +288,7 @@ func enrichModels(models []*model.Model) error {
 		}
 		metadata.ConfiguredChannelCount = len(channelIDs)
 	}
-	connections, err := model.GetModelConnections()
+	connections, err := model.GetModelConnectionsForTenant(tenantID, isDefault)
 	if err != nil {
 		return err
 	}

@@ -150,6 +150,7 @@ func NormalizeAccessTokenScopeList(scopes []string) ([]string, bool) {
 // VerificationBinding contains no original operation parameters. It can safely
 // travel through a signed proof or a server-owned interactive verification flow.
 type VerificationBinding struct {
+	TenantID    int    `json:"tenant_id,omitempty"`
 	Scope       string `json:"scope"`
 	ContextHash string `json:"context_hash"`
 }
@@ -160,6 +161,13 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 		if common.GetJsonType(operation.Context) != "object" || common.Unmarshal(operation.Context, &fields) != nil {
 			return VerificationBinding{}, ErrVerificationContextInvalid
 		}
+	}
+	tenantID := 0
+	if rawTenantID, ok := fields["tenant_id"]; ok {
+		if !tenantVerificationScope(operation.Scope) || common.Unmarshal(rawTenantID, &tenantID) != nil || tenantID <= 0 {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		delete(fields, "tenant_id")
 	}
 	var normalized any
 	switch operation.Scope {
@@ -270,19 +278,22 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 		return VerificationBinding{}, ErrProofScope
 	}
 	payload, err := common.Marshal(struct {
-		Scope   string `json:"scope"`
-		Context any    `json:"context"`
-	}{Scope: operation.Scope, Context: normalized})
+		Scope    string `json:"scope"`
+		TenantID int    `json:"tenant_id,omitempty"`
+		Context  any    `json:"context"`
+	}{Scope: operation.Scope, TenantID: tenantID, Context: normalized})
 	if err != nil {
 		return VerificationBinding{}, err
 	}
 	return VerificationBinding{
+		TenantID:    tenantID,
 		Scope:       operation.Scope,
 		ContextHash: common.GenerateHMACWithKey(authSigningKey("verification-context"), string(payload)),
 	}, nil
 }
 
 type SecurityProof struct {
+	TenantID   int    `json:"-"`
 	ProofToken string `json:"proof_token"`
 	ExpiresAt  int64  `json:"expires_at"`
 	Method     string `json:"method"`
@@ -364,9 +375,23 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 	return options, nil
 }
 
-func GetVerificationRequirements(identity AuthIdentity, scope string) (*VerificationRequirements, error) {
+func tenantVerificationScope(scope string) bool {
+	switch scope {
+	case VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate,
+		VerificationScopeAdminUserManage, VerificationScopeAdminUserDelete,
+		VerificationScopeChannelKeyRead, VerificationScopeAccessTokenGenerate:
+		return true
+	default:
+		return false
+	}
+}
+
+func GetVerificationRequirements(identity AuthIdentity, scope string, tenantIDs ...int) (*VerificationRequirements, error) {
 	if scope == VerificationScopeLogin {
 		return nil, ErrProofScope
+	}
+	if len(tenantIDs) > 1 {
+		return nil, ErrVerificationContextInvalid
 	}
 	state, err := model.GetUserVerificationState(identity.UserID)
 	if err != nil {
@@ -375,13 +400,39 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 	if state.Status != common.UserStatusEnabled || state.AuthVersion != identity.UserAuthVersion {
 		return nil, ErrAuthTokenInvalid
 	}
-	if scope == VerificationScopeChannelKeyRead && state.Role != common.RoleRootUser {
+	role := state.Role
+	if len(tenantIDs) == 1 && tenantIDs[0] != 0 {
+		tenantID := tenantIDs[0]
+		if !tenantVerificationScope(scope) || tenantID < 0 {
+			return nil, ErrVerificationContextInvalid
+		}
+		var tenant model.Tenant
+		err := model.DB.Where("id = ? AND status = ?", tenantID, common.UserStatusEnabled).First(&tenant).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrVerificationForbidden
+		}
+		if err != nil {
+			return nil, err
+		}
+		if role != common.RoleRootUser {
+			var membership model.TenantMembership
+			err = model.DB.Where("tenant_id = ? AND user_id = ? AND status = ?", tenantID, identity.UserID, common.UserStatusEnabled).First(&membership).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil, ErrVerificationForbidden
+			}
+			if err != nil {
+				return nil, err
+			}
+			role = membership.Role
+		}
+	}
+	if scope == VerificationScopeChannelKeyRead && role != common.RoleRootUser {
 		return nil, ErrVerificationForbidden
 	}
-	if strings.HasPrefix(scope, verificationScopeAdminUserPrefix) && state.Role < common.RoleAdminUser {
+	if strings.HasPrefix(scope, verificationScopeAdminUserPrefix) && role < common.RoleAdminUser {
 		return nil, ErrVerificationForbidden
 	}
-	if err := requireAccessTokenVerificationScope(identity, scope); err != nil {
+	if err := requireAccessTokenVerificationScope(identity, scope, tenantIDs...); err != nil {
 		return nil, err
 	}
 	methods, err := securityVerificationPolicy(scope, *state)
@@ -469,8 +520,8 @@ func verificationOAuthProviders(user *model.User) ([]VerificationOAuthProvider, 
 	return providers, nil
 }
 
-func RequireVerificationMethod(identity AuthIdentity, scope, method string) (*VerificationRequirements, error) {
-	requirements, err := GetVerificationRequirements(identity, scope)
+func RequireVerificationMethod(identity AuthIdentity, scope, method string, tenantIDs ...int) (*VerificationRequirements, error) {
+	requirements, err := GetVerificationRequirements(identity, scope, tenantIDs...)
 	if err != nil {
 		return nil, err
 	}
@@ -492,14 +543,14 @@ func CompleteSecurityVerification(identity AuthIdentity, binding VerificationBin
 	if err := ValidateStepUpIdentity(identity); err != nil {
 		return nil, err
 	}
-	if _, err := RequireVerificationMethod(identity, binding.Scope, method); err != nil {
+	if _, err := RequireVerificationMethod(identity, binding.Scope, method, binding.TenantID); err != nil {
 		return nil, err
 	}
 	token, expiresAt, err := IssueSecurityProof(identity, method, binding)
 	if err != nil {
 		return nil, err
 	}
-	return &SecurityProof{ProofToken: token, ExpiresAt: expiresAt, Method: method, Scope: binding.Scope}, nil
+	return &SecurityProof{ProofToken: token, ExpiresAt: expiresAt, Method: method, Scope: binding.Scope, TenantID: binding.TenantID}, nil
 }
 
 // ConsumeOperationProof accepts a proof at most once. The consumption commits
@@ -516,7 +567,7 @@ func ConsumeOperationProof(raw string, identity AuthIdentity, operation Verifica
 	if err := ValidateStepUpIdentity(identity); err != nil {
 		return nil, err
 	}
-	if _, err := RequireVerificationMethod(identity, binding.Scope, claims.Method); err != nil {
+	if _, err := RequireVerificationMethod(identity, binding.Scope, claims.Method, binding.TenantID); err != nil {
 		return nil, err
 	}
 	flow, err := model.ConsumeAuthFlowWithAction(claims.ID, model.AuthFlowMatch{
@@ -556,7 +607,7 @@ func ValidateFlowAuthorization(identity AuthIdentity, operation VerificationOper
 	if err := ValidateStepUpIdentity(identity); err != nil {
 		return err
 	}
-	_, err = RequireVerificationMethod(identity, binding.Scope, authorization.Method)
+	_, err = RequireVerificationMethod(identity, binding.Scope, authorization.Method, binding.TenantID)
 	return err
 }
 
@@ -575,7 +626,7 @@ func VerifySecurityInput(identity AuthIdentity, input VerificationInput) (*Secur
 	if err != nil {
 		return nil, err
 	}
-	if _, err := RequireVerificationMethod(identity, input.Scope, input.Method); err != nil {
+	if _, err := RequireVerificationMethod(identity, input.Scope, input.Method, binding.TenantID); err != nil {
 		return nil, err
 	}
 	switch input.Method {
@@ -644,8 +695,8 @@ func VerifyTwoFactorCode(twoFA *model.TwoFA, code string) error {
 	return nil
 }
 
-func GetOAuthVerificationBinding(identity AuthIdentity, scope, provider string) (string, error) {
-	requirements, err := RequireVerificationMethod(identity, scope, VerificationMethodOAuth)
+func GetOAuthVerificationBinding(identity AuthIdentity, scope, provider string, tenantIDs ...int) (string, error) {
+	requirements, err := RequireVerificationMethod(identity, scope, VerificationMethodOAuth, tenantIDs...)
 	if err != nil {
 		return "", err
 	}

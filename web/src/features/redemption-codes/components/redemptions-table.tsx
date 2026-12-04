@@ -30,6 +30,7 @@ import {
 import { useMediaQuery } from '@/hooks'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
 import { createServerError } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 import { getRedemptions, searchRedemptions } from '../api'
 import {
@@ -84,6 +85,7 @@ export function RedemptionsTable() {
   const { data, isLoading, isFetching } = useQuery({
     queryKey: [
       'redemptions',
+      getCurrentTenantKey(),
       pagination.pageIndex + 1,
       pagination.pageSize,
       globalFilter,

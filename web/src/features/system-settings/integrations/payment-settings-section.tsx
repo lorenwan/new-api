@@ -58,6 +58,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { getPaymentErrorTranslation } from '@/features/wallet/lib/payment'
 import { handleServerError } from '@/lib/handle-server-error'
 import { cn } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { confirmPaymentCompliance } from '../api'
 import {
@@ -68,6 +69,7 @@ import {
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useUpdateOption } from '../hooks/use-update-option'
+import { isTenantOptionKey } from '../option-scope'
 import { safeNumberFieldProps } from '../utils/numeric-field'
 import { AmountDiscountVisualEditor } from './amount-discount-visual-editor'
 import { AmountOptionsVisualEditor } from './amount-options-visual-editor'
@@ -215,6 +217,8 @@ type PaymentSettingsSectionProps = {
   waffoPancakeDefaultValues: WaffoPancakeSettingsValues
   waffoPancakeProvisionedStoreID?: string
   waffoPancakeProvisionedProductID?: string
+  waffoPancakeWebhookTestURL?: string
+  waffoPancakeWebhookProdURL?: string
   complianceDefaults: PaymentComplianceDefaults
 }
 
@@ -234,10 +238,15 @@ export function PaymentSettingsSection({
   waffoPancakeProvisionedStoreID,
   waffoPancakeProvisionedProductID,
   complianceDefaults,
+  waffoPancakeWebhookTestURL,
+  waffoPancakeWebhookProdURL,
 }: PaymentSettingsSectionProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const updateOption = useUpdateOption()
+  const isPlatformRoot = useAuthStore(
+    (s) => s.auth.user?.platform_root !== false
+  )
   const initialFormValues = React.useMemo<PaymentFormValues>(
     () => ({
       ...defaultValues,
@@ -753,16 +762,21 @@ export function PaymentSettingsSection({
       waffoPancakeSelection.storeID !== waffoPancakeSavedBinding.storeID ||
       waffoPancakeSelection.productID !== waffoPancakeSavedBinding.productID
 
-    if (updates.length === 0 && !hasWaffoPancakeChanges) {
+    const filteredUpdates = isPlatformRoot
+      ? updates
+      : updates.filter((item) => isTenantOptionKey(item.key))
+    const canSaveWaffoPancake = hasWaffoPancakeChanges
+
+    if (filteredUpdates.length === 0 && !canSaveWaffoPancake) {
       toast.info(t('No changes to save'))
       return
     }
 
-    for (const update of updates) {
+    for (const update of filteredUpdates) {
       await updateOption.mutateAsync(update)
     }
 
-    if (!hasWaffoPancakeChanges) {
+    if (!canSaveWaffoPancake) {
       return
     }
 
@@ -864,16 +878,18 @@ export function PaymentSettingsSection({
               </ol>
             </div>
           </AlertDescription>
-          <AlertAction>
-            <Button
-              type='button'
-              size='sm'
-              variant='destructive'
-              onClick={() => setShowComplianceDialog(true)}
-            >
-              {t('Confirm compliance')}
-            </Button>
-          </AlertAction>
+          {isPlatformRoot && (
+            <AlertAction>
+              <Button
+                type='button'
+                size='sm'
+                variant='destructive'
+                onClick={() => setShowComplianceDialog(true)}
+              >
+                {t('Confirm compliance')}
+              </Button>
+            </AlertAction>
+          )}
         </Alert>
       ) : (
         <Alert className='mb-6'>
@@ -1744,6 +1760,8 @@ export function PaymentSettingsSection({
               className={paymentTabContentClassName}
             >
               <WaffoPancakeSettingsSection
+                webhookTestURL={waffoPancakeWebhookTestURL}
+                webhookProdURL={waffoPancakeWebhookProdURL}
                 defaultValues={waffoPancakeDefaultValues}
                 values={waffoPancakeValues}
                 onValueChange={setWaffoPancakeValue}

@@ -19,6 +19,7 @@ type flowPayload struct {
 }
 
 type FlowSecurity struct {
+	TenantID int `json:"tenant_id,omitempty"`
 	model.AuthSessionIdentity
 	Scope          string                       `json:"scope"`
 	ContextHash    string                       `json:"context_hash"`

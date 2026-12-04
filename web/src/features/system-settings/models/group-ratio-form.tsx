@@ -80,12 +80,14 @@ type GroupRatioFormProps = {
   form: UseFormReturn<GroupFormValues>
   onSave: (values: GroupFormValues) => Promise<void>
   isSaving: boolean
+  showTopupRatio?: boolean
 }
 
 export const GroupRatioForm = memo(function GroupRatioForm({
   form,
   onSave,
   isSaving,
+  showTopupRatio = true,
 }: GroupRatioFormProps) {
   const { t } = useTranslation()
   const values = useWatch({ control: form.control })
@@ -228,6 +230,7 @@ export const GroupRatioForm = memo(function GroupRatioForm({
             onChange={(field, value) =>
               handleFieldChange(field as keyof GroupFormValues, value)
             }
+            showTopupRatio={showTopupRatio}
           />
         ) : (
           <SettingsForm onSubmit={form.handleSubmit(onSave)}>
@@ -256,32 +259,34 @@ export const GroupRatioForm = memo(function GroupRatioForm({
               )}
             />
 
-            <FormField
-              control={form.control}
-              name='TopupGroupRatio'
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>{t('Top-up group ratios')}</FormLabel>
-                  <FormControl>
-                    <JsonCodeEditor
-                      value={field.value}
-                      onChange={field.onChange}
-                      name={field.name}
-                      onBlur={field.onBlur}
-                      textareaRef={field.ref}
-                      heightClassName='h-40 min-h-40 max-h-40'
-                    />
-                  </FormControl>
-                  <FormDescription>
-                    {t(
-                      'Optional multiplier per user group used when calculating recharge pricing. Provide a JSON object such as'
-                    )}
-                    {` { "default": 1, "vip": 1.2 }`}.
-                  </FormDescription>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
+            {showTopupRatio && (
+              <FormField
+                control={form.control}
+                name='TopupGroupRatio'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Top-up group ratios')}</FormLabel>
+                    <FormControl>
+                      <JsonCodeEditor
+                        value={field.value}
+                        onChange={field.onChange}
+                        name={field.name}
+                        onBlur={field.onBlur}
+                        textareaRef={field.ref}
+                        heightClassName='h-40 min-h-40 max-h-40'
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      {t(
+                        'Optional multiplier per user group used when calculating recharge pricing. Provide a JSON object such as'
+                      )}
+                      {` { "default": 1, "vip": 1.2 }`}.
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            )}
 
             <FormField
               control={form.control}

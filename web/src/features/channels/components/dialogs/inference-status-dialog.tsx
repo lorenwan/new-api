@@ -34,6 +34,7 @@ import {
   hasPermission,
 } from '@/lib/admin-permissions'
 import { getServerErrorMessage } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getInferenceStatus } from '../../api'
@@ -85,7 +86,13 @@ export function InferenceStatusDialog(props: InferenceStatusDialogProps) {
       ADMIN_PERMISSION_ACTIONS.WRITE
     )
   const query = useQuery({
-    queryKey: ['channels', props.channelId, props.provider, 'inference-status'],
+    queryKey: [
+      'channels',
+      getCurrentTenantKey(),
+      props.channelId,
+      props.provider,
+      'inference-status',
+    ],
     queryFn: async ({ signal }) => {
       const snapshot = await getInferenceStatus(
         props.channelId,

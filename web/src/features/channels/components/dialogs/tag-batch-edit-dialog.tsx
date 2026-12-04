@@ -32,6 +32,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 import {
   getTagModels,
@@ -67,7 +68,7 @@ export function TagBatchEditDialog({
 
   // Fetch available groups
   const { data: groupsData, isLoading: isLoadingGroups } = useQuery({
-    queryKey: ['groups'],
+    queryKey: ['groups', getCurrentTenantKey()],
     queryFn: async () => requireServerSuccess(await getGroups()),
   })
 

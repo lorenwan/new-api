@@ -2,12 +2,17 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
 	pancake "github.com/waffo-com/waffo-pancake-sdk-go"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // WaffoPancakePriceSnapshot is the per-session price override sent with checkout.
@@ -97,6 +102,16 @@ func newWaffoPancakeClientFromCreds(merchantID, privateKey string) (*pancake.Cli
 // session: the order is bound to BuyerIdentity (stable per user) so it stays
 // attributable even if the buyer edits the email on Waffo's checkout form.
 func CreateWaffoPancakeCheckoutSession(ctx context.Context, params *WaffoPancakeCreateSessionParams) (*WaffoPancakeCheckoutSession, error) {
+	return CreateWaffoPancakeCheckoutSessionForConfig(ctx, model.WaffoPancakeMerchantConfig{
+		MerchantID: setting.WaffoPancakeMerchantID,
+		PrivateKey: setting.WaffoPancakePrivateKey,
+		StoreID:    setting.WaffoPancakeStoreID,
+		ProductID:  setting.WaffoPancakeProductID,
+		ReturnURL:  setting.WaffoPancakeReturnURL,
+	}, params)
+}
+
+func CreateWaffoPancakeCheckoutSessionForConfig(ctx context.Context, cfg model.WaffoPancakeMerchantConfig, params *WaffoPancakeCreateSessionParams) (*WaffoPancakeCheckoutSession, error) {
 	if params == nil {
 		return nil, fmt.Errorf("missing checkout params")
 	}
@@ -106,10 +121,10 @@ func CreateWaffoPancakeCheckoutSession(ctx context.Context, params *WaffoPancake
 	if strings.TrimSpace(params.OrderMerchantExternalID) == "" {
 		return nil, fmt.Errorf("missing order merchant external id")
 	}
-	if strings.TrimSpace(setting.WaffoPancakeStoreID) == "" {
+	if strings.TrimSpace(cfg.StoreID) == "" {
 		return nil, fmt.Errorf("missing Waffo Pancake store id")
 	}
-	client, err := newWaffoPancakeClient()
+	client, err := newWaffoPancakeClientFromCreds(cfg.MerchantID, cfg.PrivateKey)
 	if err != nil {
 		return nil, fmt.Errorf("build Waffo Pancake client: %w", err)
 	}
@@ -165,12 +180,18 @@ func WaffoPancakeBuyerIdentityFromUserID(userID int) string {
 // VerifyConfiguredWaffoPancakeWebhook verifies the signature header. The SDK
 // picks the matching test / prod public key from the payload's `mode` field.
 func VerifyConfiguredWaffoPancakeWebhook(payload string, signatureHeader string) (*WaffoPancakeWebhookEvent, error) {
+	return VerifyWaffoPancakeWebhookForStore(payload, signatureHeader, setting.WaffoPancakeStoreID)
+}
+
+var ErrWaffoPancakeStoreMismatch = errors.New("Waffo Pancake webhook store mismatch")
+
+func VerifyWaffoPancakeWebhookForStore(payload string, signatureHeader string, expectedStoreID string) (*WaffoPancakeWebhookEvent, error) {
 	evt, err := pancake.VerifyWebhookTyped[pancake.WebhookEventData](payload, signatureHeader, nil)
 	if err != nil {
 		return nil, err
 	}
-	if storeID := strings.TrimSpace(setting.WaffoPancakeStoreID); storeID == "" || evt.StoreID != storeID {
-		return nil, fmt.Errorf("Waffo Pancake webhook store mismatch")
+	if storeID := strings.TrimSpace(expectedStoreID); storeID == "" || evt.StoreID != storeID {
+		return nil, ErrWaffoPancakeStoreMismatch
 	}
 	identity := ""
 	if evt.Data.MerchantProvidedBuyerIdentity != nil {
@@ -203,6 +224,10 @@ func VerifyConfiguredWaffoPancakeWebhook(payload string, signatureHeader string)
 // ResolveWaffoPancakeTradeNo maps a verified webhook event to a local TopUp
 // trade_no via OrderMerchantExternalID, and rejects buyer-identity mismatches.
 func ResolveWaffoPancakeTradeNo(event *WaffoPancakeWebhookEvent) (string, error) {
+	return ResolveWaffoPancakeTradeNoForScope(event, 0, 0, true)
+}
+
+func ResolveWaffoPancakeTradeNoForScope(event *WaffoPancakeWebhookEvent, expectedTenantID int, expectedMerchantID int, legacyCallback bool) (string, error) {
 	if event == nil {
 		return "", fmt.Errorf("missing webhook event")
 	}
@@ -213,6 +238,22 @@ func ResolveWaffoPancakeTradeNo(event *WaffoPancakeWebhookEvent) (string, error)
 	topUp := model.GetTopUpByTradeNo(tradeNo)
 	if topUp == nil || topUp.PaymentProvider != model.PaymentProviderWaffoPancake {
 		return "", fmt.Errorf("waffo pancake order not found for tradeNo=%s", tradeNo)
+	}
+	if !legacyCallback {
+		if expectedTenantID <= 0 || topUp.TenantID != expectedTenantID {
+			return "", fmt.Errorf("waffo pancake order tenant mismatch for tradeNo=%s", tradeNo)
+		}
+		if expectedMerchantID <= 0 || topUp.PaymentMerchantID != expectedMerchantID {
+			return "", fmt.Errorf("waffo pancake order merchant mismatch for tradeNo=%s", tradeNo)
+		}
+	} else {
+		defaultID, _ := model.ResolveTenantFilterTarget(model.DB, 0)
+		if topUp.TenantID > 0 && topUp.TenantID != defaultID {
+			return "", fmt.Errorf("waffo pancake order belongs to non-default tenant for tradeNo=%s", tradeNo)
+		}
+		if expectedMerchantID > 0 && topUp.PaymentMerchantID > 0 && topUp.PaymentMerchantID != expectedMerchantID {
+			return "", fmt.Errorf("waffo pancake order merchant mismatch for tradeNo=%s", tradeNo)
+		}
 	}
 	expectedIdentity := WaffoPancakeBuyerIdentityFromUserID(topUp.UserId)
 	actualIdentity := strings.TrimSpace(event.Data.MerchantProvidedBuyerIdentity)
@@ -230,6 +271,10 @@ func ResolveWaffoPancakeTradeNo(event *WaffoPancakeWebhookEvent) (string, error)
 // ResolveWaffoPancakeSubscriptionTradeNo is the SubscriptionOrder counterpart
 // of ResolveWaffoPancakeTradeNo.
 func ResolveWaffoPancakeSubscriptionTradeNo(event *WaffoPancakeWebhookEvent) (string, error) {
+	return ResolveWaffoPancakeSubscriptionTradeNoForScope(event, 0, 0, true)
+}
+
+func ResolveWaffoPancakeSubscriptionTradeNoForScope(event *WaffoPancakeWebhookEvent, expectedTenantID int, expectedMerchantID int, legacyCallback bool) (string, error) {
 	if event == nil {
 		return "", fmt.Errorf("missing webhook event")
 	}
@@ -240,6 +285,22 @@ func ResolveWaffoPancakeSubscriptionTradeNo(event *WaffoPancakeWebhookEvent) (st
 	order := model.GetSubscriptionOrderByTradeNo(tradeNo)
 	if order == nil || order.PaymentProvider != model.PaymentProviderWaffoPancake {
 		return "", fmt.Errorf("waffo pancake subscription order not found for tradeNo=%s", tradeNo)
+	}
+	if !legacyCallback {
+		if expectedTenantID <= 0 || order.TenantID != expectedTenantID {
+			return "", fmt.Errorf("waffo pancake subscription order tenant mismatch for tradeNo=%s", tradeNo)
+		}
+		if expectedMerchantID <= 0 || order.PaymentMerchantID != expectedMerchantID {
+			return "", fmt.Errorf("waffo pancake subscription order merchant mismatch for tradeNo=%s", tradeNo)
+		}
+	} else {
+		defaultID, _ := model.ResolveTenantFilterTarget(model.DB, 0)
+		if order.TenantID > 0 && order.TenantID != defaultID {
+			return "", fmt.Errorf("waffo pancake subscription order belongs to non-default tenant for tradeNo=%s", tradeNo)
+		}
+		if expectedMerchantID > 0 && order.PaymentMerchantID > 0 && order.PaymentMerchantID != expectedMerchantID {
+			return "", fmt.Errorf("waffo pancake subscription order merchant mismatch for tradeNo=%s", tradeNo)
+		}
 	}
 	expectedIdentity := WaffoPancakeBuyerIdentityFromUserID(order.UserId)
 	actualIdentity := strings.TrimSpace(event.Data.MerchantProvidedBuyerIdentity)
@@ -395,6 +456,10 @@ func CreateWaffoPancakePrimaryPair(ctx context.Context, merchantID, privateKey, 
 // DB transaction). A blank privateKey is treated as "keep current"
 // (Stripe-style API-secret UX) and is omitted from the bulk payload.
 func SaveWaffoPancakeConfig(ctx context.Context, merchantID, privateKey, returnURL, storeID, productID string) error {
+	return SaveWaffoPancakeConfigForTenant(ctx, 0, true, merchantID, privateKey, returnURL, storeID, productID)
+}
+
+func SaveWaffoPancakeConfigForTenant(ctx context.Context, tenantID int, isDefault bool, merchantID, privateKey, returnURL, storeID, productID string) error {
 	merchantID = strings.TrimSpace(merchantID)
 	storeID = strings.TrimSpace(storeID)
 	productID = strings.TrimSpace(productID)
@@ -410,10 +475,26 @@ func SaveWaffoPancakeConfig(ctx context.Context, merchantID, privateKey, returnU
 	if pk := strings.TrimSpace(privateKey); pk != "" {
 		values["WaffoPancakePrivateKey"] = pk
 	}
-	if err := model.UpdateOptionsBulk(values); err != nil {
-		return fmt.Errorf("persist Waffo Pancake config: %w", err)
+	if isDefault || tenantID <= 0 {
+		if err := model.UpdateOptionsBulk(values); err != nil {
+			return fmt.Errorf("persist Waffo Pancake config: %w", err)
+		}
+		return nil
 	}
-	return nil
+	return model.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var tenant model.Tenant
+		if err := tx.First(&tenant, tenantID).Error; err != nil {
+			return err
+		}
+		rows := make([]model.TenantOption, 0, len(values))
+		for _, key := range slices.Sorted(maps.Keys(values)) {
+			rows = append(rows, model.TenantOption{TenantID: tenantID, Key: key, Value: values[key]})
+		}
+		return tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "tenant_id"}, {Name: "key"}},
+			DoUpdates: clause.AssignmentColumns([]string{"value"}),
+		}).Create(&rows).Error
+	})
 }
 
 type WaffoPancakeCatalogProduct struct {

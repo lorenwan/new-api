@@ -134,7 +134,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	// events instead.
 	var ingressSteps []relaycommon.RequestPluginStep
 	if relayFormat == types.RelayFormatOpenAIRealtime {
-		requestplugin.StartRealtime(c)
+		newAPIError = requestplugin.StartRealtime(c)
+		if newAPIError != nil {
+			return
+		}
 	} else if ingressSteps, ingressRecord, newAPIError = requestplugin.Ingress(c, relayFormat); newAPIError != nil {
 		// The request reached no channel; its error log shows what the
 		// plugins did.

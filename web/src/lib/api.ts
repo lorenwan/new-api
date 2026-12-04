@@ -70,12 +70,14 @@ export async function getUserGroups(): Promise<{
 // System APIs
 // ============================================================================
 
-export async function getStatus() {
-  const res = await api.get('/api/status')
+export async function getStatus(tenant?: string) {
+  const res = tenant
+    ? await api.get('/api/status', { params: { tenant } })
+    : await api.get('/api/status')
   return requireServerSuccess(res.data)?.data as Record<string, unknown>
 }
 
-export async function getNotice(): Promise<{
+export async function getNotice(tenant?: string): Promise<{
   success: boolean
   message?: string
   data?: string
@@ -86,6 +88,7 @@ export async function getNotice(): Promise<{
   // server could never answer 304. The server sends `no-cache`, so the browser
   // still revalidates on every request and an admin edit shows up immediately.
   const res = await api.get('/api/notice', {
+    params: tenant ? { tenant } : undefined,
     headers: { 'Cache-Control': null },
   })
   return res.data

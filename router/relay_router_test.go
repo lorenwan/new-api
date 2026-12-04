@@ -27,7 +27,7 @@ func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
 		Group:    "default",
 		Quota:    100,
 	}
-	require.NoError(t, model.DB.Create(&user).Error)
+	createRelayTestUser(t, &user)
 	require.NoError(t, model.DB.Create(&model.Token{
 		UserId:         user.Id,
 		Key:            "modelstestkey",
@@ -96,7 +96,7 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, i18n.Init())
 	user := model.User{Username: "veo-user", Status: common.UserStatusEnabled, Group: "default", Quota: 100}
-	require.NoError(t, model.DB.Create(&user).Error)
+	createRelayTestUser(t, &user)
 	require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: "veotestkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
 
 	engine := gin.New()
@@ -146,7 +146,7 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 	}
 }
 
-func setupRelayRouterTestDB(t *testing.T) {
+func setupRelayRouterTestDB(t *testing.T, databaseDSN ...string) {
 	t.Helper()
 
 	gin.SetMode(gin.TestMode)
@@ -161,7 +161,11 @@ func setupRelayRouterTestDB(t *testing.T) {
 	common.RedisEnabled = false
 	common.SQLitePath = fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
-	require.NoError(t, os.Setenv("SQL_DSN", "local"))
+	dsn := "local"
+	if len(databaseDSN) > 0 && databaseDSN[0] != "" {
+		dsn = databaseDSN[0]
+	}
+	require.NoError(t, os.Setenv("SQL_DSN", dsn))
 	require.NoError(t, model.InitDB())
 	model.LOG_DB = model.DB
 	require.NoError(t, model.DB.AutoMigrate(&model.User{}, &model.Token{}, &model.Ability{}))
@@ -180,4 +184,13 @@ func setupRelayRouterTestDB(t *testing.T) {
 			require.NoError(t, os.Unsetenv("SQL_DSN"))
 		}
 	})
+}
+
+// createRelayTestUser records the membership used by legacy API keys.
+func createRelayTestUser(t *testing.T, user *model.User) {
+	t.Helper()
+	require.NoError(t, model.DB.AutoMigrate(&model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}))
+	tenant := model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Where("slug = ?", tenant.Slug).FirstOrCreate(&tenant).Error)
+	require.NoError(t, model.CreateUserInDefaultTenant(user))
 }

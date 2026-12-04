@@ -43,6 +43,7 @@ import {
   requireServerSuccess,
   createServerError,
 } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { fetchUpstreamRatios, getUpstreamChannels } from '../api'
@@ -139,7 +140,7 @@ export function UpstreamRatioSync() {
   const [preview, setPreview] = useState<SyncPreview | null>(null)
   const [loadingBaseline, setLoadingBaseline] = useState(false)
   const { data: channelsData } = useQuery({
-    queryKey: ['upstream-channels'],
+    queryKey: ['upstream-channels', getCurrentTenantKey()],
     queryFn: async () => requireServerSuccess(await getUpstreamChannels()),
     enabled: channelDialogOpen,
   })

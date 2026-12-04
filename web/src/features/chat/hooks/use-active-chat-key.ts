@@ -25,6 +25,7 @@ import {
   requireServerSuccess,
   createServerError,
 } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { useAuthStore } from '@/stores/auth-store'
 
 export async function fetchActiveChatKey() {
@@ -54,7 +55,7 @@ export function useActiveChatKey(enabled: boolean) {
   const userId = useAuthStore((state) => state.auth.user?.id)
 
   return useQuery({
-    queryKey: ['chat-active-key', userId],
+    queryKey: ['chat-active-key', userId, getCurrentTenantKey()],
     queryFn: async () => requireServerSuccess(await fetchActiveChatKey()),
     enabled: enabled && Boolean(userId),
     staleTime: 5 * 60 * 1000,

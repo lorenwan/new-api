@@ -1,7 +1,6 @@
 package model
 
 import (
-	"errors"
 	"sort"
 	"strings"
 	"sync"
@@ -16,8 +15,9 @@ import (
 )
 
 type Ability struct {
-	Group     string  `json:"group" gorm:"type:varchar(64);primaryKey;autoIncrement:false"`
-	Model     string  `json:"model" gorm:"type:varchar(255);primaryKey;autoIncrement:false"`
+	TenantID  int     `json:"tenant_id" gorm:"primaryKey;autoIncrement:false;not null;default:0;index:idx_ability_tenant_group_model,priority:1"`
+	Group     string  `json:"group" gorm:"type:varchar(64);primaryKey;autoIncrement:false;index:idx_ability_tenant_group_model,priority:2"`
+	Model     string  `json:"model" gorm:"type:varchar(255);primaryKey;autoIncrement:false;index:idx_ability_tenant_group_model,priority:3"`
 	ChannelId int     `json:"channel_id" gorm:"primaryKey;autoIncrement:false;index"`
 	Enabled   bool    `json:"enabled"`
 	Priority  *int64  `json:"priority" gorm:"bigint;default:0;index"`
@@ -40,81 +40,74 @@ func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 	return abilities, err
 }
 
+func GetTenantEnableAbilityWithChannels(tenantID int, isDefault bool) ([]AbilityWithChannel, error) {
+	var abilities []AbilityWithChannel
+	err := applyTenantFilter(DB.Table("abilities"), "abilities", tenantID, isDefault).
+		Select("abilities.*, channels.type as channel_type").
+		Joins("left join channels on abilities.channel_id = channels.id").
+		Where("abilities.enabled = ?", true).
+		Scan(&abilities).Error
+	return abilities, err
+}
+
 func GetGroupEnabledModels(group string) []string {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetTenantGroupEnabledModels(tenantID, isDefault, group)
+}
+
+func GetTenantGroupEnabledModels(tenantID int, isDefault bool, group string) []string {
 	var models []string
-	// Find distinct models
-	DB.Table("abilities").Where(commonGroupCol+" = ? and enabled = ?", group, true).Distinct("model").Pluck("model", &models)
+	applyTenantFilter(DB.Table("abilities"), "", tenantID, isDefault).
+		Where(commonGroupCol+" = ? and enabled = ?", group, true).
+		Distinct("model").
+		Pluck("model", &models)
 	return models
 }
 
 // IsModelConfiguredForGroups checks enabled and disabled channel abilities for
 // the requested model and its routing name.
 func IsModelConfiguredForGroups(groups []string, modelName string) (bool, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return IsModelConfiguredForTenantGroups(tenantID, isDefault, groups, modelName)
+}
+
+func IsModelConfiguredForTenantGroups(tenantID int, isDefault bool, groups []string, modelName string) (bool, error) {
 	names := []string{modelName}
 	if normalized := ratio_setting.RoutingMatchModelName(modelName); normalized != "" && normalized != modelName {
 		names = append(names, normalized)
 	}
 	var ability Ability
-	result := DB.Select("channel_id").Where(map[string]any{"group": groups, "model": names}).Limit(1).Find(&ability)
+	result := applyTenantFilter(DB, "", tenantID, isDefault).
+		Select("channel_id").
+		Where(map[string]any{"group": groups, "model": names}).
+		Limit(1).
+		Find(&ability)
 	return result.RowsAffected > 0, result.Error
 }
 
 func GetEnabledModels() []string {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetTenantEnabledModels(tenantID, isDefault)
+}
+
+func GetTenantEnabledModels(tenantID int, isDefault bool) []string {
 	var models []string
-	// Find distinct models
-	DB.Table("abilities").Where("enabled = ?", true).Distinct("model").Pluck("model", &models)
+	applyTenantFilter(DB.Table("abilities"), "", tenantID, isDefault).
+		Where("enabled = ?", true).
+		Distinct("model").
+		Pluck("model", &models)
 	return models
 }
 
 func GetAllEnableAbilities() []Ability {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetTenantEnableAbilities(tenantID, isDefault)
+}
+
+func GetTenantEnableAbilities(tenantID int, isDefault bool) []Ability {
 	var abilities []Ability
-	DB.Find(&abilities, "enabled = ?", true)
+	applyTenantFilter(DB, "", tenantID, isDefault).Find(&abilities, "enabled = ?", true)
 	return abilities
-}
-
-func getPriority(group string, model string, retry int) (int, error) {
-
-	var priorities []int
-	err := DB.Model(&Ability{}).
-		Select("DISTINCT(priority)").
-		Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).
-		Order("priority DESC").              // 按优先级降序排序
-		Pluck("priority", &priorities).Error // Pluck用于将查询的结果直接扫描到一个切片中
-
-	if err != nil {
-		// 处理错误
-		return 0, err
-	}
-
-	if len(priorities) == 0 {
-		// 如果没有查询到优先级，则返回错误
-		return 0, errors.New("database consistency is broken")
-	}
-
-	// 确定要使用的优先级
-	var priorityToUse int
-	if retry >= len(priorities) {
-		// 如果重试次数大于优先级数，则使用最小的优先级
-		priorityToUse = priorities[len(priorities)-1]
-	} else {
-		priorityToUse = priorities[retry]
-	}
-	return priorityToUse, nil
-}
-
-func getChannelQuery(group string, model string, retry int) (*gorm.DB, error) {
-	maxPrioritySubQuery := DB.Model(&Ability{}).Select("MAX(priority)").Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true)
-	channelQuery := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ? and priority = (?)", group, model, true, maxPrioritySubQuery)
-	if retry != 0 {
-		priority, err := getPriority(group, model, retry)
-		if err != nil {
-			return nil, err
-		} else {
-			channelQuery = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ? and priority = ?", group, model, true, priority)
-		}
-	}
-
-	return channelQuery, nil
 }
 
 func GetChannel(
@@ -123,16 +116,35 @@ func GetChannel(
 	retry int,
 	filters []dto.ChannelFilter,
 ) (*Channel, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetTenantChannel(tenantID, isDefault, group, model, retry, filters)
+}
+
+func GetTenantChannel(
+	tenantID int,
+	isDefault bool,
+	group string,
+	model string,
+	retry int,
+	filters []dto.ChannelFilter,
+) (*Channel, error) {
+	if retry < 0 {
+		retry = 0
+	}
 	var abilities []Ability
-	err := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).Order("priority DESC, weight DESC").Find(&abilities).Error
+	err := applyTenantFilter(DB, "", tenantID, isDefault).
+		Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).
+		Order("priority DESC, weight DESC").
+		Find(&abilities).Error
 	if err != nil {
 		return nil, err
 	}
 	abilities = filterAbilitiesByConstraints(abilities, model, filters)
-	// Like the memory cache, retry with the routing name (for example without
-	// @ modifiers) when no channel serves the exact name.
 	if normalized := ratio_setting.RoutingMatchModelName(model); len(abilities) == 0 && normalized != "" && normalized != model {
-		err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, normalized, true).Order("priority DESC, weight DESC").Find(&abilities).Error
+		err = applyTenantFilter(DB, "", tenantID, isDefault).
+			Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, normalized, true).
+			Order("priority DESC, weight DESC").
+			Find(&abilities).Error
 		if err != nil {
 			return nil, err
 		}
@@ -162,16 +174,13 @@ func GetChannel(
 	}
 	channel := Channel{}
 	if len(abilities) > 0 {
-		// Randomly choose one
 		weightSum := uint(0)
 		for _, ability_ := range abilities {
 			weightSum += ability_.Weight + 10
 		}
-		// Randomly choose one
 		weight := common.GetRandomInt(int(weightSum))
 		for _, ability_ := range abilities {
 			weight -= int(ability_.Weight) + 10
-			//log.Printf("weight: %d, ability weight: %d", weight, *ability_.Weight)
 			if weight <= 0 {
 				channel.Id = ability_.ChannelId
 				break
@@ -180,7 +189,7 @@ func GetChannel(
 	} else {
 		return nil, nil
 	}
-	err = DB.First(&channel, "id = ?", channel.Id).Error
+	err = applyTenantFilter(DB, "", tenantID, isDefault).First(&channel, "id = ?", channel.Id).Error
 	return &channel, err
 }
 
@@ -237,6 +246,11 @@ func identityFilterRequiresKey(filters []dto.ChannelFilter) bool {
 func (channel *Channel) AddAbilities(tx *gorm.DB) error {
 	models_ := strings.Split(channel.Models, ",")
 	groups_ := strings.Split(channel.Group, ",")
+	useDB := DB
+	if tx != nil {
+		useDB = tx
+	}
+	effectiveTenantID := resolveEffectiveTenantID(useDB, channel.TenantID)
 	abilitySet := make(map[string]struct{})
 	abilities := make([]Ability, 0, len(models_))
 	for _, model := range models_ {
@@ -247,6 +261,7 @@ func (channel *Channel) AddAbilities(tx *gorm.DB) error {
 			}
 			abilitySet[key] = struct{}{}
 			ability := Ability{
+				TenantID:  effectiveTenantID,
 				Group:     group,
 				Model:     model,
 				ChannelId: channel.Id,
@@ -260,11 +275,6 @@ func (channel *Channel) AddAbilities(tx *gorm.DB) error {
 	}
 	if len(abilities) == 0 {
 		return nil
-	}
-	// choose DB or provided tx
-	useDB := DB
-	if tx != nil {
-		useDB = tx
 	}
 	for _, chunk := range lo.Chunk(abilities, 50) {
 		err := useDB.Clauses(clause.OnConflict{DoNothing: true}).Create(&chunk).Error
@@ -307,6 +317,7 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 	}
 
 	// Then add new abilities
+	effectiveTenantID := resolveEffectiveTenantID(tx, channel.TenantID)
 	models_ := channel.GetModels()
 	groups_ := strings.Split(channel.Group, ",")
 	abilitySet := make(map[string]struct{})
@@ -319,6 +330,7 @@ func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
 			}
 			abilitySet[key] = struct{}{}
 			ability := Ability{
+				TenantID:  effectiveTenantID,
 				Group:     group,
 				Model:     model,
 				ChannelId: channel.Id,
@@ -356,10 +368,23 @@ func UpdateAbilityStatus(channelId int, status bool) error {
 }
 
 func UpdateAbilityStatusByTag(tag string, status bool) error {
-	return DB.Model(&Ability{}).Where("tag = ?", tag).Select("enabled").Update("enabled", status).Error
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return UpdateAbilityStatusByTagForTenant(tenantID, isDefault, tag, status)
+}
+
+func UpdateAbilityStatusByTagForTenant(tenantID int, isDefault bool, tag string, status bool) error {
+	return applyTenantFilter(DB.Model(&Ability{}), "", tenantID, isDefault).
+		Where("tag = ?", tag).
+		Select("enabled").
+		Update("enabled", status).Error
 }
 
 func UpdateAbilityByTag(tag string, newTag *string, priority *int64, weight *uint) error {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return UpdateAbilityByTagForTenant(tenantID, isDefault, tag, newTag, priority, weight)
+}
+
+func UpdateAbilityByTagForTenant(tenantID int, isDefault bool, tag string, newTag *string, priority *int64, weight *uint) error {
 	ability := Ability{}
 	if newTag != nil {
 		ability.Tag = newTag
@@ -370,7 +395,9 @@ func UpdateAbilityByTag(tag string, newTag *string, priority *int64, weight *uin
 	if weight != nil {
 		ability.Weight = *weight
 	}
-	return DB.Model(&Ability{}).Where("tag = ?", tag).Updates(ability).Error
+	return applyTenantFilter(DB.Model(&Ability{}), "", tenantID, isDefault).
+		Where("tag = ?", tag).
+		Updates(ability).Error
 }
 
 var fixLock = sync.Mutex{}
@@ -382,41 +409,56 @@ func FixAbility() (int, int, error) {
 	}
 	defer fixLock.Unlock()
 
-	// truncate abilities table
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-		err := DB.Exec("DELETE FROM abilities").Error
-		if err != nil {
-			common.SysLog(common.LogText("Delete abilities failed: %s", err.Error()))
-			return 0, 0, err
-		}
-	} else {
-		err := DB.Exec("TRUNCATE TABLE abilities").Error
-		if err != nil {
-			common.SysLog(common.LogText("Truncate abilities failed: %s", err.Error()))
-			return 0, 0, err
-		}
+	if err := DB.Where("1 = 1").Delete(&Ability{}).Error; err != nil {
+		common.SysLog(common.LogText("Delete abilities failed: %s", err.Error()))
+		return 0, 0, err
 	}
 	var channels []*Channel
-	// Find all channels
 	err := DB.Model(&Channel{}).Find(&channels).Error
 	if err != nil {
 		return 0, 0, err
 	}
+	successCount, failCount := rebuildChannelAbilities(channels)
+	InitChannelCache()
+	BumpSyncTopic(SyncTopicChannels)
+	return successCount, failCount, nil
+}
+
+func FixTenantAbility(tenantID int, isDefault bool) (int, int, error) {
+	lock := fixLock.TryLock()
+	if !lock {
+		return 0, 0, common.NewMessage("A repair task is already running. Please try again later")
+	}
+	defer fixLock.Unlock()
+
+	if err := applyTenantFilter(DB, "", tenantID, isDefault).Delete(&Ability{}).Error; err != nil {
+		common.SysLog(common.LogText("Delete abilities failed: %s", err.Error()))
+		return 0, 0, err
+	}
+	var channels []*Channel
+	if err := applyTenantFilter(DB.Model(&Channel{}), "", tenantID, isDefault).Find(&channels).Error; err != nil {
+		return 0, 0, err
+	}
+	successCount, failCount := rebuildChannelAbilities(channels)
+	InitChannelCache()
+	BumpSyncTopic(SyncTopicChannels)
+	return successCount, failCount, nil
+}
+
+func rebuildChannelAbilities(channels []*Channel) (int, int) {
 	if len(channels) == 0 {
-		return 0, 0, nil
+		return 0, 0
 	}
 	successCount := 0
 	failCount := 0
 	for _, chunk := range lo.Chunk(channels, 50) {
 		ids := lo.Map(chunk, func(c *Channel, _ int) int { return c.Id })
-		// Delete all abilities of this channel
-		err = DB.Where("channel_id IN ?", ids).Delete(&Ability{}).Error
+		err := DB.Where("channel_id IN ?", ids).Delete(&Ability{}).Error
 		if err != nil {
 			common.SysLog(common.LogText("Delete abilities failed: %s", err.Error()))
 			failCount += len(chunk)
 			continue
 		}
-		// Then add new abilities
 		for _, channel := range chunk {
 			err = channel.AddAbilities(nil)
 			if err != nil {
@@ -427,7 +469,5 @@ func FixAbility() (int, int, error) {
 			}
 		}
 	}
-	InitChannelCache()
-	BumpSyncTopic(SyncTopicChannels)
-	return successCount, failCount, nil
+	return successCount, failCount
 }

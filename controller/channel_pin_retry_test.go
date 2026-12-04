@@ -332,3 +332,68 @@ func TestRequestPolicyRoutingDatabaseMatrix(t *testing.T) {
 		})
 	}
 }
+
+func TestChannelSelectionKeepsTenantScopeOnRetryAndPin(t *testing.T) {
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			dsn := os.Getenv(dialect.env)
+			if dialect.env != "" && dsn == "" {
+				t.Skipf("%s not configured", dialect.env)
+			}
+			db := modelManagementDB(t, dialect.kind, dsn)
+			require.NoError(t, db.AutoMigrate(&model.Tenant{}))
+			defaultTenant := model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+			require.NoError(t, db.Where("slug = ?", "default").FirstOrCreate(&defaultTenant).Error)
+			tenant := model.Tenant{Slug: "alpha", Name: "Alpha", Status: common.UserStatusEnabled}
+			require.NoError(t, db.Create(&tenant).Error)
+			t.Cleanup(func() {
+				require.NoError(t, db.Delete(&tenant).Error)
+			})
+			const modelName = "shared-name"
+			for _, spec := range []struct {
+				id, tenantID int
+				priority     int64
+			}{{91, 0, 10}, {92, tenant.ID, 4}, {93, tenant.ID, 3}} {
+				ch := model.Channel{Id: spec.id, TenantID: spec.tenantID, Name: fmt.Sprint(spec.id),
+					Type: constant.ChannelTypeOpenAI, Key: "test-only", Status: common.ChannelStatusEnabled,
+					Models: modelName, Group: "default", Priority: common.GetPointer(spec.priority)}
+				require.NoError(t, db.Create(&ch).Error)
+				require.NoError(t, ch.AddAbilities(db))
+			}
+			affinity := operation_setting.GetChannelAffinitySetting()
+			affinityEnabled := affinity.Enabled
+			affinity.Enabled = false
+			defer func() { affinity.Enabled = affinityEnabled }()
+
+			for _, cached := range []bool{false, true} {
+				common.MemoryCacheEnabled = cached
+				model.InitChannelCache()
+				ctx := newPinRetryContext()
+				ctx.Set("tenant_id", tenant.ID)
+				ctx.Set("tenant_slug", tenant.Slug)
+				retry := &service.RetryParam{Ctx: ctx, TokenGroup: "default", ModelName: modelName}
+				selected, _, selectErr := service.SelectChannelForRequest(ctx, modelName, retry)
+				require.Nil(t, selectErr)
+				require.NotNil(t, selected)
+				assert.Equal(t, 92, selected.Id)
+				retry.SetRetry(1)
+				selected, _, selectErr = service.SelectChannelForRequest(ctx, modelName, retry)
+				require.Nil(t, selectErr)
+				require.NotNil(t, selected)
+				assert.Equal(t, 93, selected.Id)
+
+				service.GetChannelConstraints(ctx).AddPin(dto.ChannelPin{ChannelId: 91, Source: dto.PinSourceToken, Rank: dto.PinRankToken})
+				selected, _, selectErr = service.SelectChannelForRequest(ctx, modelName, retry)
+				assert.Nil(t, selected)
+				require.NotNil(t, selectErr)
+				assert.Equal(t, i18n.MsgDistributorInvalidChannelId, selectErr.MessageID)
+
+				legacy := newPinRetryContext()
+				service.GetChannelConstraints(legacy).AddPin(dto.ChannelPin{ChannelId: 92, Source: dto.PinSourceToken, Rank: dto.PinRankToken})
+				selected, _, selectErr = service.SelectChannelForRequest(legacy, modelName, &service.RetryParam{Ctx: legacy, TokenGroup: "default", ModelName: modelName})
+				assert.Nil(t, selected)
+				require.NotNil(t, selectErr)
+			}
+		})
+	}
+}

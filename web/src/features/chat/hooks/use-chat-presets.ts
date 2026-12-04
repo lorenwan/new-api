@@ -20,6 +20,7 @@ import { useMemo } from 'react'
 
 import type { SystemStatus } from '@/features/auth/types'
 import { useStatus } from '@/hooks/use-status'
+import { readCachedStatus } from '@/lib/status-query'
 
 import {
   type ChatPreset,
@@ -28,15 +29,8 @@ import {
 } from '../lib/chat-links'
 
 function getStoredStatusChats(): RawChatConfig {
-  if (typeof window === 'undefined') return undefined
-  try {
-    const raw = window.localStorage.getItem('status')
-    if (!raw) return undefined
-    const parsed = JSON.parse(raw)
-    return parsed?.chats ?? parsed?.Chats
-  } catch {
-    return undefined
-  }
+  const cached = readCachedStatus()
+  return (cached?.chats ?? cached?.Chats) as RawChatConfig
 }
 
 function extractServerAddress(status: SystemStatus | null) {

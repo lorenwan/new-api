@@ -2,6 +2,7 @@ package model
 
 import (
 	"math/rand"
+	"strconv"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -12,8 +13,9 @@ import (
 // Checkin 签到记录
 type Checkin struct {
 	Id           int    `json:"id" gorm:"primaryKey;autoIncrement"`
-	UserId       int    `json:"user_id" gorm:"not null;uniqueIndex:idx_user_checkin_date"`
-	CheckinDate  string `json:"checkin_date" gorm:"type:varchar(10);not null;uniqueIndex:idx_user_checkin_date"` // 格式: YYYY-MM-DD
+	TenantID     int    `json:"-" gorm:"not null;default:0;uniqueIndex:idx_tenant_user_checkin_date,priority:1"`
+	UserId       int    `json:"user_id" gorm:"not null;uniqueIndex:idx_tenant_user_checkin_date,priority:2"`
+	CheckinDate  string `json:"checkin_date" gorm:"type:varchar(10);not null;uniqueIndex:idx_tenant_user_checkin_date,priority:3"` // 格式: YYYY-MM-DD
 	QuotaAwarded int    `json:"quota_awarded" gorm:"not null"`
 	CreatedAt    int64  `json:"created_at" gorm:"bigint"`
 }
@@ -28,151 +30,106 @@ func (Checkin) TableName() string {
 	return "checkins"
 }
 
-// GetUserCheckinRecords 获取用户在指定日期范围内的签到记录
-func GetUserCheckinRecords(userId int, startDate, endDate string) ([]Checkin, error) {
-	var records []Checkin
-	err := DB.Where("user_id = ? AND checkin_date >= ? AND checkin_date <= ?",
-		userId, startDate, endDate).
-		Order("checkin_date DESC").
-		Find(&records).Error
-	return records, err
+// TenantCheckinSetting reads check-in settings from the effective tenant options.
+func TenantCheckinSetting(values map[string]string) operation_setting.CheckinSetting {
+	setting := operation_setting.CheckinSetting{MinQuota: 1000, MaxQuota: 10000}
+	setting.Enabled, _ = strconv.ParseBool(values["checkin_setting.enabled"])
+	if minQuota, err := strconv.Atoi(values["checkin_setting.min_quota"]); err == nil {
+		setting.MinQuota = minQuota
+	}
+	if maxQuota, err := strconv.Atoi(values["checkin_setting.max_quota"]); err == nil {
+		setting.MaxQuota = maxQuota
+	}
+	return setting
 }
 
-// HasCheckedInToday 检查用户今天是否已签到
-func HasCheckedInToday(userId int) (bool, error) {
-	today := time.Now().Format("2006-01-02")
-	var count int64
-	err := DB.Model(&Checkin{}).
-		Where("user_id = ? AND checkin_date = ?", userId, today).
-		Count(&count).Error
-	return count > 0, err
+func GetTenantCheckinSetting(tenantID int, isDefault bool) (operation_setting.CheckinSetting, error) {
+	if isDefault {
+		return *operation_setting.GetCheckinSetting(), nil
+	}
+	values, err := TenantOptions(tenantID)
+	if err != nil {
+		return operation_setting.CheckinSetting{}, err
+	}
+	return TenantCheckinSetting(values), nil
 }
 
-// UserCheckin 执行用户签到
-// MySQL 和 PostgreSQL 使用事务保证原子性
-// SQLite 不支持嵌套事务，使用顺序操作 + 手动回滚
-func UserCheckin(userId int) (*Checkin, error) {
-	setting := operation_setting.GetCheckinSetting()
+func UserCheckin(tenantID int, isDefault bool, userID int, setting operation_setting.CheckinSetting) (*Checkin, error) {
 	if !setting.Enabled {
 		return nil, common.NewMessage("Check-in feature is not enabled")
 	}
-
-	// 检查今天是否已签到
-	hasChecked, err := HasCheckedInToday(userId)
-	if err != nil {
+	if err := common.ValidateWalletQuota(setting.MinQuota); err != nil {
 		return nil, err
 	}
-	if hasChecked {
-		return nil, common.NewMessage("Already checked in today")
+	if err := common.ValidateWalletQuota(setting.MaxQuota); err != nil {
+		return nil, err
 	}
-
-	// 计算随机额度奖励
 	quotaAwarded := setting.MinQuota
 	if setting.MaxQuota > setting.MinQuota {
-		quotaAwarded = setting.MinQuota + rand.Intn(setting.MaxQuota-setting.MinQuota+1)
+		quotaAwarded += rand.Intn(setting.MaxQuota - setting.MinQuota + 1)
 	}
 
-	today := time.Now().Format("2006-01-02")
+	now := time.Now()
 	checkin := &Checkin{
-		UserId:       userId,
-		CheckinDate:  today,
+		TenantID:     tenantID,
+		UserId:       userID,
+		CheckinDate:  now.Format("2006-01-02"),
 		QuotaAwarded: quotaAwarded,
-		CreatedAt:    time.Now().Unix(),
+		CreatedAt:    now.Unix(),
 	}
-
-	// 根据数据库类型选择不同的策略
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-		// SQLite 不支持嵌套事务，使用顺序操作 + 手动回滚
-		return userCheckinWithoutTransaction(checkin, userId, quotaAwarded)
-	}
-
-	// MySQL 和 PostgreSQL 支持事务，使用事务保证原子性
-	return userCheckinWithTransaction(checkin, userId, quotaAwarded)
-}
-
-// userCheckinWithTransaction 使用事务执行签到（适用于 MySQL 和 PostgreSQL）
-func userCheckinWithTransaction(checkin *Checkin, userId int, quotaAwarded int) (*Checkin, error) {
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		// 步骤1: 创建签到记录
-		// 数据库有唯一约束 (user_id, checkin_date)，可以防止并发重复签到
+		var count int64
+		if err := applyTenantFilter(tx.Model(&Checkin{}), "", tenantID, isDefault).
+			Where("user_id = ? AND checkin_date = ?", userID, checkin.CheckinDate).Count(&count).Error; err != nil {
+			return err
+		}
+		if count != 0 {
+			return common.NewMessage("Already checked in today")
+		}
 		if err := tx.Create(checkin).Error; err != nil {
 			return common.NewMessage("Check-in failed, please try again later")
 		}
-
-		// 步骤2: 在事务中增加用户额度
-		if err := tx.Model(&User{}).Where("id = ?", userId).
-			Update("quota", gorm.Expr("quota + ?", quotaAwarded)).Error; err != nil {
-			return common.NewMessage("Check-in failed: quota update error")
+		if quotaAwarded != 0 {
+			if err := creditTenantWallet(tx, tenantID, userID, quotaAwarded, isDefault); err != nil {
+				return common.NewMessage("Check-in failed: quota update error")
+			}
 		}
-
 		return nil
 	})
-
 	if err != nil {
 		return nil, err
 	}
-
-	// 事务成功后，异步更新缓存
-	go func() {
-		_ = cacheIncrUserQuota(userId, int64(quotaAwarded))
-	}()
-
+	if isDefault && quotaAwarded != 0 {
+		syncCreditUserQuotaCache(userID, quotaAwarded, "check-in")
+	}
 	return checkin, nil
 }
 
-// userCheckinWithoutTransaction 不使用事务执行签到（适用于 SQLite）
-func userCheckinWithoutTransaction(checkin *Checkin, userId int, quotaAwarded int) (*Checkin, error) {
-	// 步骤1: 创建签到记录
-	// 数据库有唯一约束 (user_id, checkin_date)，可以防止并发重复签到
-	if err := DB.Create(checkin).Error; err != nil {
-		return nil, common.NewMessage("Check-in failed, please try again later")
-	}
-
-	// 步骤2: 增加用户额度
-	// 使用 db=true 强制直接写入数据库，不使用批量更新
-	if err := IncreaseUserQuota(userId, quotaAwarded, true); err != nil {
-		// 如果增加额度失败，需要回滚签到记录
-		DB.Delete(checkin)
-		return nil, common.NewMessage("Check-in failed: quota update error")
-	}
-
-	return checkin, nil
-}
-
-// GetUserCheckinStats 获取用户签到统计信息
-func GetUserCheckinStats(userId int, month string) (map[string]any, error) {
-	// 获取指定月份的所有签到记录
-	startDate := month + "-01"
-	endDate := month + "-31"
-
-	records, err := GetUserCheckinRecords(userId, startDate, endDate)
-	if err != nil {
+func GetUserCheckinStats(tenantID int, isDefault bool, userID int, month string) (map[string]any, error) {
+	query := applyTenantFilter(DB.Model(&Checkin{}), "", tenantID, isDefault).Where("user_id = ?", userID)
+	var records []CheckinRecord
+	if err := query.Session(&gorm.Session{}).
+		Where("checkin_date >= ? AND checkin_date <= ?", month+"-01", month+"-31").
+		Select("checkin_date", "quota_awarded").Order("checkin_date DESC").Find(&records).Error; err != nil {
 		return nil, err
 	}
-
-	// 转换为不包含敏感字段的记录
-	checkinRecords := make([]CheckinRecord, len(records))
-	for i, r := range records {
-		checkinRecords[i] = CheckinRecord{
-			CheckinDate:  r.CheckinDate,
-			QuotaAwarded: r.QuotaAwarded,
-		}
+	var todayCount int64
+	if err := query.Session(&gorm.Session{}).
+		Where("checkin_date = ?", time.Now().Format("2006-01-02")).Count(&todayCount).Error; err != nil {
+		return nil, err
 	}
-
-	// 检查今天是否已签到
-	hasCheckedToday, _ := HasCheckedInToday(userId)
-
-	// 获取用户所有时间的签到统计
-	var totalCheckins int64
-	var totalQuota int64
-	DB.Model(&Checkin{}).Where("user_id = ?", userId).Count(&totalCheckins)
-	DB.Model(&Checkin{}).Where("user_id = ?", userId).Select("COALESCE(SUM(quota_awarded), 0)").Scan(&totalQuota)
-
+	var totals struct {
+		Count int64
+		Quota int64
+	}
+	if err := query.Select("COUNT(*) AS count, COALESCE(SUM(quota_awarded), 0) AS quota").Scan(&totals).Error; err != nil {
+		return nil, err
+	}
 	return map[string]any{
-		"total_quota":      totalQuota,      // 所有时间累计获得的额度
-		"total_checkins":   totalCheckins,   // 所有时间累计签到次数
-		"checkin_count":    len(records),    // 本月签到次数
-		"checked_in_today": hasCheckedToday, // 今天是否已签到
-		"records":          checkinRecords,  // 本月签到记录详情（不含id和user_id）
+		"total_quota":      totals.Quota,
+		"total_checkins":   totals.Count,
+		"checkin_count":    len(records),
+		"checked_in_today": todayCount != 0,
+		"records":          records,
 	}, nil
 }

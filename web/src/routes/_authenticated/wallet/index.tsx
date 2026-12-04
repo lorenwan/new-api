@@ -31,6 +31,6 @@ export const Route = createFileRoute('/_authenticated/wallet/')({
 })
 
 function RouteComponent() {
-  const { show_history } = Route.useSearch()
-  return <Wallet initialShowHistory={show_history} />
+  const { show_history, tenant } = Route.useSearch()
+  return <Wallet key={tenant} initialShowHistory={show_history} />
 }

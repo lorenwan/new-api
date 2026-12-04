@@ -71,6 +71,7 @@ import {
   requireServerSuccess,
   translateServerText,
 } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { cn } from '@/lib/utils'
 
 import {
@@ -117,10 +118,11 @@ export function ApiKeysMutateDrawer({
     null
   )
   const defaultUseAutoGroup = status?.default_use_auto_group === true
+  const tenantKey = getCurrentTenantKey()
 
   // Fetch models
   const { data: modelsData } = useQuery({
-    queryKey: ['user-models'],
+    queryKey: ['user-models', tenantKey],
     queryFn: async () => requireServerSuccess(await getUserModels()),
     enabled: open,
     staleTime: 0,
@@ -132,7 +134,7 @@ export function ApiKeysMutateDrawer({
     isFetched: groupsFetched,
     isFetching: groupsFetching,
   } = useQuery({
-    queryKey: ['user-groups'],
+    queryKey: ['user-groups', tenantKey],
     queryFn: async () => requireServerSuccess(await getUserGroups()),
     enabled: open,
     staleTime: 0,
@@ -143,7 +145,7 @@ export function ApiKeysMutateDrawer({
     isFetched: apiKeyFetched,
     isFetching: apiKeyFetching,
   } = useQuery({
-    queryKey: ['api-key', currentRowId],
+    queryKey: ['api-key', tenantKey, currentRowId],
     queryFn: async () =>
       requireServerSuccess(await getApiKey(currentRowId ?? 0)),
     enabled: open && isUpdate && currentRowId !== undefined,
@@ -155,7 +157,7 @@ export function ApiKeysMutateDrawer({
     isFetched: autoGroupsFetched,
     isFetching: autoGroupsFetching,
   } = useQuery({
-    queryKey: ['token-auto-groups'],
+    queryKey: ['token-auto-groups', tenantKey],
     queryFn: async () => requireServerSuccess(await getTokenAutoGroups()),
     enabled: open,
     staleTime: 0,

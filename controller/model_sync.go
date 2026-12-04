@@ -315,17 +315,18 @@ func fetchMetadataCatalog(c *gin.Context, locale string) (metadataSyncSource, ma
 }
 
 func SyncUpstreamPreview(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	source, upstream, upstreamVendors, err := fetchMetadataCatalog(c, c.Query("locale"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	locals, vendors, err := model.GetMetadataSyncState(model.DB)
+	locals, vendors, err := model.GetMetadataSyncStateForTenant(model.DB, tenantID, isDefault)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	missing, err := model.GetMissingModels()
+	missing, err := model.GetMissingModelsForTenant(tenantID, isDefault)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -438,7 +439,8 @@ func SyncUpstreamModels(c *gin.Context) {
 		}
 		updates = append(updates, model.MetadataSyncUpdate{MetadataSyncSelection: selection, Values: values})
 	}
-	result, err := model.ApplyMetadataSync(updates, vendors)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	result, err := model.ApplyMetadataSyncForTenant(tenantID, isDefault, updates, vendors)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, model.ErrMetadataSyncConflict) {

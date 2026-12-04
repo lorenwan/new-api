@@ -6,7 +6,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/QuantumNous/new-api/common"
@@ -15,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/setting"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -26,6 +26,19 @@ const CreemSignatureHeader = "creem-signature"
 
 var creemAdaptor = &CreemAdaptor{}
 
+type creemCheckoutCreatorFunc func(ctx context.Context, cfg *model.TenantCreemSettings, referenceId string, product *CreemProduct, email string, username string) (string, error)
+
+var creemCheckoutCreator creemCheckoutCreatorFunc = defaultCreemCheckoutCreator
+
+// SetCreemCheckoutCreatorForTest swaps creemCheckoutCreator during tests and returns a cleanup callback.
+func SetCreemCheckoutCreatorForTest(fn func(ctx context.Context, cfg *model.TenantCreemSettings, referenceId string, product *CreemProduct, email string, username string) (string, error)) func() {
+	prev := creemCheckoutCreator
+	creemCheckoutCreator = fn
+	return func() {
+		creemCheckoutCreator = prev
+	}
+}
+
 // 生成HMAC-SHA256签名
 func generateCreemSignature(payload string, secret string) string {
 	h := hmac.New(sha256.New, []byte(secret))
@@ -33,11 +46,10 @@ func generateCreemSignature(payload string, secret string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// 验证Creem webhook签名
-func verifyCreemSignature(payload string, signature string, secret string) bool {
+func verifyCreemSignatureForMode(payload string, signature string, secret string, testMode bool) bool {
 	if secret == "" {
-		logger.LogWarn(context.Background(), common.LogText("Creem webhook secret is not configured test_mode=%t signature=%q body=%q", setting.CreemTestMode, signature, payload))
-		if setting.CreemTestMode {
+		logger.LogWarn(context.Background(), common.LogText("Creem webhook secret is not configured test_mode=%t signature=%q body=%q", testMode, signature, payload))
+		if testMode {
 			logger.LogInfo(context.Background(), common.LogText("Creem webhook signature check skipped reason=test_mode signature=%q body=%q", signature, payload))
 			return true
 		}
@@ -46,6 +58,11 @@ func verifyCreemSignature(payload string, signature string, secret string) bool 
 
 	expectedSignature := generateCreemSignature(payload, secret)
 	return hmac.Equal([]byte(signature), []byte(expectedSignature))
+}
+
+// 验证Creem webhook签名
+func verifyCreemSignature(payload string, signature string, secret string) bool {
+	return verifyCreemSignatureForMode(payload, signature, secret, setting.CreemTestMode)
 }
 
 type CreemPayRequest struct {
@@ -75,11 +92,19 @@ func (*CreemAdaptor) RequestPay(c *gin.Context, req *CreemPayRequest) {
 		return
 	}
 
+	tenantID, isDefault := resolveCatalogTenant(c)
+	creemSettings, err := model.GetTenantCreemSettings(tenantID, isDefault)
+	if err != nil {
+		logger.LogError(c.Request.Context(), common.LogText("Creem failed to load tenant settings tenant_id=%d user_id=%d error=%q", tenantID, c.GetInt("id"), err.Error()))
+		paymentError(c, common.NewMessage("Product configuration error"))
+		return
+	}
+
 	// 解析产品列表
 	var products []CreemProduct
-	err := json.Unmarshal([]byte(setting.CreemProducts), &products)
+	err = common.UnmarshalJsonStr(creemSettings.Products, &products)
 	if err != nil {
-		logger.LogError(c.Request.Context(), common.LogText("Creem failed to parse product config user_id=%d error=%q", c.GetInt("id"), err.Error()))
+		logger.LogError(c.Request.Context(), common.LogText("Creem failed to parse product config tenant_id=%d user_id=%d error=%q", tenantID, c.GetInt("id"), err.Error()))
 		paymentError(c, common.NewMessage("Product configuration error"))
 		return
 	}
@@ -99,7 +124,13 @@ func (*CreemAdaptor) RequestPay(c *gin.Context, req *CreemPayRequest) {
 	}
 
 	id := c.GetInt("id")
-	if rejectInvalidCreditedQuota(c, id, decimal.NewFromInt(selectedProduct.Quota)) {
+	if rejectInvalidCreditedQuotaForTenant(c, tenantID, isDefault, id, decimal.NewFromInt(selectedProduct.Quota)) {
+		return
+	}
+
+	if strings.TrimSpace(creemSettings.ApiKey) == "" {
+		logger.LogError(c.Request.Context(), common.LogText("Creem API key is not configured tenant_id=%d user_id=%d", tenantID, id))
+		paymentError(c, common.NewMessage("Failed to start payment"))
 		return
 	}
 
@@ -109,37 +140,58 @@ func (*CreemAdaptor) RequestPay(c *gin.Context, req *CreemPayRequest) {
 		return
 	}
 
+	var merchantID int
+	if tenantID > 0 {
+		env := model.MerchantEnvLive
+		if creemSettings.TestMode {
+			env = model.MerchantEnvSandbox
+		}
+		cfgJSON, marshalErr := model.MarshalCreemMerchantConfig(creemSettings.CreemMerchantConfig)
+		if marshalErr != nil {
+			paymentError(c, common.NewMessage("Product configuration error"))
+			return
+		}
+		merchant, merchantErr := model.EnsureActiveTenantPaymentMerchant(tenantID, model.PaymentProviderCreem, env, cfgJSON)
+		if merchantErr != nil {
+			paymentError(c, common.NewMessage("Failed to create order"))
+			return
+		}
+		merchantID = merchant.ID
+	}
+
 	// 生成唯一的订单引用ID
 	reference := fmt.Sprintf("creem-api-ref-%d-%d-%s", user.Id, time.Now().UnixMilli(), randstr.String(4))
 	referenceId := "ref_" + common.Sha1([]byte(reference))
 
 	// 先创建订单记录，使用产品配置的金额和充值额度
 	topUp := &model.TopUp{
-		UserId:          id,
-		Amount:          selectedProduct.Quota, // 充值额度
-		Money:           selectedProduct.Price, // 支付金额
-		TradeNo:         referenceId,
-		PaymentMethod:   model.PaymentMethodCreem,
-		PaymentProvider: model.PaymentProviderCreem,
-		CreateTime:      time.Now().Unix(),
-		Status:          common.TopUpStatusPending,
+		TenantID:          tenantID,
+		PaymentMerchantID: merchantID,
+		UserId:            id,
+		Amount:            selectedProduct.Quota, // 充值额度
+		Money:             selectedProduct.Price, // 支付金额
+		TradeNo:           referenceId,
+		PaymentMethod:     model.PaymentMethodCreem,
+		PaymentProvider:   model.PaymentProviderCreem,
+		CreateTime:        time.Now().Unix(),
+		Status:            common.TopUpStatusPending,
 	}
 	err = topUp.Insert()
 	if err != nil {
-		logger.LogError(c.Request.Context(), common.LogText("Creem failed to create top-up order user_id=%d trade_no=%s product_id=%s error=%q", id, referenceId, selectedProduct.ProductId, err.Error()))
+		logger.LogError(c.Request.Context(), common.LogText("Creem failed to create top-up order tenant_id=%d user_id=%d trade_no=%s product_id=%s error=%q", tenantID, id, referenceId, selectedProduct.ProductId, err.Error()))
 		paymentError(c, common.NewMessage("Failed to create order"))
 		return
 	}
 
 	// 创建支付链接，传入用户邮箱
-	checkoutUrl, err := genCreemLink(c.Request.Context(), referenceId, selectedProduct, user.Email, user.Username)
+	checkoutUrl, err := genCreemLinkForConfig(c.Request.Context(), creemSettings, referenceId, selectedProduct, user.Email, user.Username)
 	if err != nil {
-		logger.LogError(c.Request.Context(), common.LogText("Creem failed to create payment link user_id=%d trade_no=%s product_id=%s error=%q", id, referenceId, selectedProduct.ProductId, err.Error()))
+		logger.LogError(c.Request.Context(), common.LogText("Creem failed to create payment link tenant_id=%d user_id=%d trade_no=%s product_id=%s error=%q", tenantID, id, referenceId, selectedProduct.ProductId, err.Error()))
 		paymentError(c, common.NewMessage("Failed to start payment"))
 		return
 	}
 
-	logger.LogInfo(c.Request.Context(), common.LogText("Creem top-up order created user_id=%d trade_no=%s product_id=%s product_name=%q quota=%d money=%.2f", id, referenceId, selectedProduct.ProductId, selectedProduct.Name, selectedProduct.Quota, selectedProduct.Price))
+	logger.LogInfo(c.Request.Context(), common.LogText("Creem top-up order created tenant_id=%d merchant_id=%d user_id=%d trade_no=%s product_id=%s product_name=%q quota=%d money=%.2f", tenantID, merchantID, id, referenceId, selectedProduct.ProductId, selectedProduct.Name, selectedProduct.Quota, selectedProduct.Price))
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "success",
@@ -235,6 +287,93 @@ type CreemWebhookEvent struct {
 	} `json:"object"`
 }
 
+func resolveLegacyCreemFallbackConfig(payload []byte) (model.CreemMerchantConfig, int, bool) {
+	var event CreemWebhookEvent
+	if err := common.Unmarshal(payload, &event); err != nil {
+		return model.CreemMerchantConfig{}, 0, false
+	}
+	refID := strings.TrimSpace(event.Object.RequestId)
+	if refID == "" || model.DB == nil {
+		return model.CreemMerchantConfig{}, 0, false
+	}
+	topUp := model.GetTopUpByTradeNo(refID)
+	if topUp == nil || topUp.PaymentMerchantID <= 0 || topUp.PaymentProvider != model.PaymentProviderCreem {
+		return model.CreemMerchantConfig{}, 0, false
+	}
+	defaultID, isDefault := model.ResolveTenantFilterTarget(model.DB, topUp.TenantID)
+	if !isDefault && !(topUp.TenantID == 0 || (defaultID > 0 && topUp.TenantID == defaultID)) {
+		return model.CreemMerchantConfig{}, 0, false
+	}
+	if topUp.TenantID > 0 && defaultID > 0 && topUp.TenantID != defaultID {
+		return model.CreemMerchantConfig{}, 0, false
+	}
+	merchant, err := model.GetTenantPaymentMerchantByID(topUp.PaymentMerchantID)
+	if err != nil || merchant.Provider != model.PaymentProviderCreem {
+		return model.CreemMerchantConfig{}, 0, false
+	}
+	if merchant.Status != model.MerchantStatusActive && merchant.Status != model.MerchantStatusRotated {
+		return model.CreemMerchantConfig{}, 0, false
+	}
+	cfg, err := model.ParseCreemMerchantConfig(merchant.Config)
+	if err != nil {
+		return model.CreemMerchantConfig{}, 0, false
+	}
+	if !cfg.TestMode && strings.TrimSpace(cfg.WebhookSecret) == "" {
+		return model.CreemMerchantConfig{}, 0, false
+	}
+	return cfg, merchant.ID, true
+}
+
+func handleTenantCreemWebhook(c *gin.Context, merchant *model.TenantPaymentMerchant) {
+	ctx := c.Request.Context()
+	cfg, err := model.ParseCreemMerchantConfig(merchant.Config)
+	if err != nil {
+		logger.LogWarn(ctx, common.LogText("Tenant Creem webhook invalid merchant config merchant_id=%d tenant_id=%d", merchant.ID, merchant.TenantID))
+		c.AbortWithStatus(http.StatusForbidden)
+		return
+	}
+	if !cfg.TestMode && strings.TrimSpace(cfg.WebhookSecret) == "" {
+		logger.LogWarn(ctx, common.LogText("Tenant Creem webhook missing secret in live mode merchant_id=%d tenant_id=%d", merchant.ID, merchant.TenantID))
+		c.AbortWithStatus(http.StatusForbidden)
+		return
+	}
+
+	bodyBytes, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		logger.LogError(ctx, common.LogText("Tenant Creem webhook failed to read request body merchant_id=%d error=%q", merchant.ID, err.Error()))
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
+
+	signature := c.GetHeader(CreemSignatureHeader)
+	if signature == "" {
+		logger.LogWarn(ctx, common.LogText("Tenant Creem webhook missing signature merchant_id=%d tenant_id=%d client_ip=%s", merchant.ID, merchant.TenantID, c.ClientIP()))
+		c.AbortWithStatus(http.StatusUnauthorized)
+		return
+	}
+
+	if !verifyCreemSignatureForMode(string(bodyBytes), signature, cfg.WebhookSecret, cfg.TestMode) {
+		logger.LogWarn(ctx, common.LogText("Tenant Creem webhook signature verification failed merchant_id=%d tenant_id=%d client_ip=%s", merchant.ID, merchant.TenantID, c.ClientIP()))
+		c.AbortWithStatus(http.StatusUnauthorized)
+		return
+	}
+
+	var webhookEvent CreemWebhookEvent
+	if err := common.Unmarshal(bodyBytes, &webhookEvent); err != nil {
+		logger.LogError(ctx, common.LogText("Tenant Creem webhook failed to parse path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), err.Error()))
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
+
+	switch webhookEvent.EventType {
+	case "checkout.completed":
+		handleCheckoutCompletedForScope(c, &webhookEvent, merchant.TenantID, merchant.ID, false)
+	default:
+		logger.LogInfo(ctx, common.LogText("Tenant Creem webhook ignored event tenant_id=%d merchant_id=%d event_type=%s event_id=%s", merchant.TenantID, merchant.ID, webhookEvent.EventType, webhookEvent.Id))
+		c.Status(http.StatusOK)
+	}
+}
+
 func CreemWebhook(c *gin.Context) {
 	if !isCreemWebhookEnabled() {
 		logger.LogWarn(c.Request.Context(), common.LogText("Creem webhook rejected reason=webhook_disabled path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
@@ -259,8 +398,17 @@ func CreemWebhook(c *gin.Context) {
 		return
 	}
 
-	// 验证签名
-	if !verifyCreemSignature(string(bodyBytes), signature, setting.CreemWebhookSecret) {
+	var verifiedMerchantID int
+	verified := verifyCreemSignatureForMode(string(bodyBytes), signature, setting.CreemWebhookSecret, setting.CreemTestMode)
+	if !verified {
+		if fallbackCfg, fallbackMerchantID, ok := resolveLegacyCreemFallbackConfig(bodyBytes); ok {
+			if verifyCreemSignatureForMode(string(bodyBytes), signature, fallbackCfg.WebhookSecret, fallbackCfg.TestMode) {
+				verified = true
+				verifiedMerchantID = fallbackMerchantID
+			}
+		}
+	}
+	if !verified {
 		logger.LogWarn(c.Request.Context(), common.LogText("Creem webhook signature verification failed path=%q client_ip=%s signature=%q body=%q", c.Request.RequestURI, c.ClientIP(), signature, string(bodyBytes)))
 		c.AbortWithStatus(http.StatusUnauthorized)
 		return
@@ -268,12 +416,9 @@ func CreemWebhook(c *gin.Context) {
 
 	logger.LogInfo(c.Request.Context(), common.LogText("Creem webhook signature verified path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
 
-	// 重新设置body供后续的ShouldBindJSON使用
-	c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-
 	// 解析新格式的webhook数据
 	var webhookEvent CreemWebhookEvent
-	if err := c.ShouldBindJSON(&webhookEvent); err != nil {
+	if err := common.Unmarshal(bodyBytes, &webhookEvent); err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Creem webhook failed to parse path=%q client_ip=%s error=%q body=%q", c.Request.RequestURI, c.ClientIP(), err.Error(), string(bodyBytes)))
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
@@ -284,7 +429,7 @@ func CreemWebhook(c *gin.Context) {
 	// 根据事件类型处理不同的webhook
 	switch webhookEvent.EventType {
 	case "checkout.completed":
-		handleCheckoutCompleted(c, &webhookEvent)
+		handleCheckoutCompletedForScope(c, &webhookEvent, 0, verifiedMerchantID, true)
 	default:
 		logger.LogInfo(c.Request.Context(), common.LogText("Creem webhook ignored event event_type=%s event_id=%s", webhookEvent.EventType, webhookEvent.Id))
 		c.Status(http.StatusOK)
@@ -293,6 +438,10 @@ func CreemWebhook(c *gin.Context) {
 
 // 处理支付完成事件
 func handleCheckoutCompleted(c *gin.Context, event *CreemWebhookEvent) {
+	handleCheckoutCompletedForScope(c, event, 0, 0, true)
+}
+
+func handleCheckoutCompletedForScope(c *gin.Context, event *CreemWebhookEvent, expectedTenantID int, expectedMerchantID int, legacyCallback bool) {
 	// 验证订单状态
 	if event.Object.Order.Status != "paid" {
 		logger.LogInfo(c.Request.Context(), common.LogText("Creem order not paid, ignored request_id=%s order_id=%s order_status=%s", event.Object.RequestId, event.Object.Order.Id, event.Object.Order.Status))
@@ -308,14 +457,19 @@ func handleCheckoutCompleted(c *gin.Context, event *CreemWebhookEvent) {
 		return
 	}
 
-	// Try complete subscription order first
+	// Try complete subscription order first.
 	LockOrder(referenceId)
 	defer UnlockOrder(referenceId)
-	if err := model.CompleteSubscriptionOrder(referenceId, common.GetJsonString(event), model.PaymentProviderCreem, ""); err == nil {
-		logger.LogInfo(c.Request.Context(), common.LogText("Creem subscription order processed trade_no=%s creem_order_id=%s", referenceId, event.Object.Order.Id))
+	if err := model.CompleteSubscriptionOrderForScope(referenceId, common.GetJsonString(event), model.PaymentProviderCreem, "", expectedTenantID, expectedMerchantID, legacyCallback); err == nil {
+		logger.LogInfo(c.Request.Context(), common.LogText("Creem subscription order processed tenant_id=%d merchant_id=%d trade_no=%s creem_order_id=%s", expectedTenantID, expectedMerchantID, referenceId, event.Object.Order.Id))
 		c.Status(http.StatusOK)
 		return
-	} else if err != nil && !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
+	} else if !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
+		if errors.Is(err, model.ErrPaymentTenantMismatch) || errors.Is(err, model.ErrPaymentMerchantMismatch) {
+			logger.LogWarn(c.Request.Context(), common.LogText("Creem subscription order rejected trade_no=%s tenant_id=%d merchant_id=%d reason=%q client_ip=%s", referenceId, expectedTenantID, expectedMerchantID, err.Error(), c.ClientIP()))
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
 		logger.LogError(c.Request.Context(), common.LogText("Creem subscription order processing failed trade_no=%s creem_order_id=%s error=%q", referenceId, event.Object.Order.Id, err.Error()))
 		c.AbortWithStatus(http.StatusInternalServerError)
 		return
@@ -330,20 +484,6 @@ func handleCheckoutCompleted(c *gin.Context, event *CreemWebhookEvent) {
 
 	logger.LogInfo(c.Request.Context(), common.LogText("Creem payment completed callback trade_no=%s creem_order_id=%s amount_paid=%d currency=%s product_name=%q customer_email=%q customer_name=%q", referenceId, event.Object.Order.Id, event.Object.Order.AmountPaid, event.Object.Order.Currency, event.Object.Product.Name, event.Object.Customer.Email, event.Object.Customer.Name))
 
-	// 查询本地订单确认存在
-	topUp := model.GetTopUpByTradeNo(referenceId)
-	if topUp == nil {
-		logger.LogWarn(c.Request.Context(), common.LogText("Creem top-up order not found trade_no=%s creem_order_id=%s", referenceId, event.Object.Order.Id))
-		c.AbortWithStatus(http.StatusBadRequest)
-		return
-	}
-
-	if topUp.Status != common.TopUpStatusPending {
-		logger.LogInfo(c.Request.Context(), common.LogText("Creem top-up order not pending, ignored trade_no=%s status=%s creem_order_id=%s", referenceId, topUp.Status, event.Object.Order.Id))
-		c.Status(http.StatusOK) // 已处理过的订单，返回成功避免重复处理
-		return
-	}
-
 	// 处理充值，传入客户邮箱和姓名信息
 	customerEmail := event.Object.Customer.Email
 	customerName := event.Object.Customer.Name
@@ -356,14 +496,29 @@ func handleCheckoutCompleted(c *gin.Context, event *CreemWebhookEvent) {
 		logger.LogWarn(c.Request.Context(), common.LogText("Creem callback customer name is empty trade_no=%s creem_order_id=%s", referenceId, event.Object.Order.Id))
 	}
 
-	err := model.RechargeCreem(referenceId, customerEmail, customerName, c.ClientIP())
+	alreadyDone, err := model.RechargeCreemWithVerification(referenceId, customerEmail, customerName, c.ClientIP(), expectedTenantID, expectedMerchantID, legacyCallback)
 	if err != nil {
+		if errors.Is(err, model.ErrPaymentTenantMismatch) || errors.Is(err, model.ErrPaymentMerchantMismatch) {
+			logger.LogWarn(c.Request.Context(), common.LogText("Creem top-up rejected trade_no=%s tenant_id=%d merchant_id=%d reason=%q client_ip=%s", referenceId, expectedTenantID, expectedMerchantID, err.Error(), c.ClientIP()))
+			c.AbortWithStatus(http.StatusForbidden)
+			return
+		}
+		if errors.Is(err, model.ErrTopUpNotFound) {
+			logger.LogWarn(c.Request.Context(), common.LogText("Creem top-up order not found trade_no=%s creem_order_id=%s", referenceId, event.Object.Order.Id))
+			c.AbortWithStatus(http.StatusBadRequest)
+			return
+		}
 		logger.LogError(c.Request.Context(), common.LogText("Creem top-up processing failed trade_no=%s creem_order_id=%s client_ip=%s error=%q", referenceId, event.Object.Order.Id, c.ClientIP(), err.Error()))
 		c.AbortWithStatus(http.StatusInternalServerError)
 		return
 	}
+	if alreadyDone {
+		logger.LogInfo(c.Request.Context(), common.LogText("Creem top-up order already completed, ignored trade_no=%s creem_order_id=%s", referenceId, event.Object.Order.Id))
+		c.Status(http.StatusOK)
+		return
+	}
 
-	logger.LogInfo(c.Request.Context(), common.LogText("Creem top-up succeeded trade_no=%s creem_order_id=%s quota=%d money=%.2f client_ip=%s", referenceId, event.Object.Order.Id, topUp.Amount, topUp.Money, c.ClientIP()))
+	logger.LogInfo(c.Request.Context(), common.LogText("Creem top-up succeeded tenant_id=%d trade_no=%s creem_order_id=%s client_ip=%s", expectedTenantID, referenceId, event.Object.Order.Id, c.ClientIP()))
 	c.Status(http.StatusOK)
 }
 
@@ -382,13 +537,29 @@ type CreemCheckoutResponse struct {
 }
 
 func genCreemLink(ctx context.Context, referenceId string, product *CreemProduct, email string, username string) (string, error) {
-	if setting.CreemApiKey == "" {
+	cfg := &model.TenantCreemSettings{
+		CreemMerchantConfig: model.CreemMerchantConfig{
+			ApiKey:        setting.CreemApiKey,
+			WebhookSecret: setting.CreemWebhookSecret,
+			TestMode:      setting.CreemTestMode,
+		},
+		Products: setting.CreemProducts,
+	}
+	return genCreemLinkForConfig(ctx, cfg, referenceId, product, email, username)
+}
+
+func genCreemLinkForConfig(ctx context.Context, cfg *model.TenantCreemSettings, referenceId string, product *CreemProduct, email string, username string) (string, error) {
+	return creemCheckoutCreator(ctx, cfg, referenceId, product, email, username)
+}
+
+func defaultCreemCheckoutCreator(ctx context.Context, cfg *model.TenantCreemSettings, referenceId string, product *CreemProduct, email string, username string) (string, error) {
+	if cfg == nil || strings.TrimSpace(cfg.ApiKey) == "" {
 		return "", errors.New("Creem API key is not configured")
 	}
 
 	// 根据测试模式选择 API 端点
 	apiUrl := "https://api.creem.io/v1/checkouts"
-	if setting.CreemTestMode {
+	if cfg.TestMode {
 		apiUrl = "https://test-api.creem.io/v1/checkouts"
 		logger.LogInfo(ctx, common.LogText("Creem using test environment api_url=%s", apiUrl))
 	}
@@ -411,7 +582,7 @@ func genCreemLink(ctx context.Context, referenceId string, product *CreemProduct
 	}
 
 	// 序列化请求数据
-	jsonData, err := json.Marshal(requestData)
+	jsonData, err := common.Marshal(requestData)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal request data: %v", err)
 	}
@@ -424,7 +595,7 @@ func genCreemLink(ctx context.Context, referenceId string, product *CreemProduct
 
 	// 设置请求头
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-api-key", setting.CreemApiKey)
+	req.Header.Set("x-api-key", cfg.ApiKey)
 
 	logger.LogInfo(ctx, common.LogText("Creem payment request sent api_url=%s product_id=%s email=%q trade_no=%s", apiUrl, product.ProductId, email, referenceId))
 
@@ -452,7 +623,7 @@ func genCreemLink(ctx context.Context, referenceId string, product *CreemProduct
 	}
 	// 解析响应
 	var checkoutResp CreemCheckoutResponse
-	err = json.Unmarshal(body, &checkoutResp)
+	err = common.Unmarshal(body, &checkoutResp)
 	if err != nil {
 		return "", fmt.Errorf("failed to parse response: %v", err)
 	}

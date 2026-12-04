@@ -85,9 +85,11 @@ var auditRouteActions = map[string]string{
 	"POST /api/models/sync_upstream": "model.sync_upstream",
 
 	// 部署
-	"POST /api/deployments/":      "deployment.create",
-	"PUT /api/deployments/:id":    "deployment.update",
-	"DELETE /api/deployments/:id": "deployment.delete",
+	"POST /api/deployments/":           "deployment.create",
+	"PUT /api/deployments/:id":         "deployment.update",
+	"PUT /api/deployments/:id/name":    "deployment.update",
+	"POST /api/deployments/:id/extend": "deployment.update",
+	"DELETE /api/deployments/:id":      "deployment.delete",
 
 	// 订阅（管理员）
 	"POST /api/subscription/admin/plans":    "subscription.plan_create",
@@ -149,9 +151,18 @@ func finishAdminAudit(c *gin.Context, writer *auditResponseWriter) {
 	for _, p := range c.Params {
 		routeParams[p.Key] = p.Value
 	}
+	if raw, ok := c.Get("tenant_scope"); ok {
+		scope := raw.(TenantScope)
+		routeParams["tenant_id"] = strconv.Itoa(scope.Tenant.ID)
+	}
 
 	// op.params 为语言无关参数，供前端 i18n 渲染；generic 时携带 method/route。
 	opParams := map[string]any{}
+	if raw, ok := c.Get("tenant_scope"); ok {
+		scope := raw.(TenantScope)
+		opParams["target_tenant_id"] = scope.Tenant.ID
+		opParams["target_tenant_slug"] = scope.Tenant.Slug
+	}
 	if action == "generic" {
 		opParams["method"] = method
 		opParams["route"] = route
@@ -235,6 +246,11 @@ func TokenOperationAudit() gin.HandlerFunc {
 		if id, err := strconv.Atoi(c.Param("id")); err == nil && id > 0 {
 			params["id"] = id
 		}
+		if raw, ok := c.Get("tenant_scope"); ok {
+			scope := raw.(TenantScope)
+			params["target_tenant_id"] = scope.Tenant.ID
+			params["target_tenant_slug"] = scope.Tenant.Slug
+		}
 		common.SetContextKey(c, constant.ContextKeyTokenAuditParams, params)
 		entry := model.AuditLog{
 			UserId: c.GetInt("id"), Username: c.GetString("username"), ActorRole: c.GetInt("role"),
@@ -312,6 +328,18 @@ func finishAccessTokenAudit(c *gin.Context) {
 	audit, ok := value.(*accessTokenRequestAudit)
 	if !ok {
 		return
+	}
+	if raw, ok := c.Get("tenant_scope"); ok {
+		scope := raw.(TenantScope)
+		if audit.entry.Other.Op == nil {
+			audit.entry.Other.Op = &model.AuditOperation{Params: model.AuditFields{}}
+		}
+		if _, has := audit.entry.Other.Op.Params["target_tenant_id"]; !has {
+			audit.entry.Other.Op.Params["target_tenant_id"] = scope.Tenant.ID
+		}
+		if _, has := audit.entry.Other.Op.Params["target_tenant_slug"]; !has {
+			audit.entry.Other.Op.Params["target_tenant_slug"] = scope.Tenant.Slug
+		}
 	}
 	audit.entry.Status = audit.writer.Status()
 	audit.entry.Success = auditResponseSuccess(audit.entry.Status, audit.writer.body.Bytes())

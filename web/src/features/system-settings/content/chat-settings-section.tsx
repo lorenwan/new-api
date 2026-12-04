@@ -37,6 +37,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { SettingsForm } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
+import { useSearch } from '@tanstack/react-router'
+
 import { useUpdateOption } from '../hooks/use-update-option'
 import { ChatSettingsVisualEditor } from './chat-settings-visual-editor'
 import { formatJsonForEditor, normalizeJsonString } from './utils'
@@ -95,7 +97,8 @@ export function ChatSettingsSection({
   defaultValue,
 }: ChatSettingsSectionProps) {
   const { t } = useTranslation()
-  const updateOption = useUpdateOption()
+  const { tenant } = useSearch({ strict: false })
+  const updateOption = useUpdateOption(tenant)
   const [editMode, setEditMode] = useState<'visual' | 'json'>('visual')
 
   const chatSchema = createChatSchema(t)

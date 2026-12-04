@@ -336,6 +336,10 @@ func Register(c *gin.Context) {
 }
 
 func GetAllUsers(c *gin.Context) {
+	if value, ok := c.Get("tenant_scope"); ok {
+		listTenantUsers(c, value.(middleware.TenantScope), false)
+		return
+	}
 	pageInfo := common.GetPageQuery(c)
 	sortOptions := model.NewUserSortOptions(c.Query("sort_by"), c.Query("sort_order"))
 	users, total, err := model.GetAllUsers(pageInfo, sortOptions)
@@ -352,6 +356,10 @@ func GetAllUsers(c *gin.Context) {
 }
 
 func SearchUsers(c *gin.Context) {
+	if value, ok := c.Get("tenant_scope"); ok {
+		listTenantUsers(c, value.(middleware.TenantScope), true)
+		return
+	}
 	keyword := c.Query("keyword")
 	group := c.Query("group")
 	var role *int
@@ -388,6 +396,10 @@ func GetUser(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		common.ApiError(c, err)
+		return
+	}
+	if value, ok := c.Get("tenant_scope"); ok {
+		getTenantUser(c, value.(middleware.TenantScope), id)
 		return
 	}
 	user, err := model.GetUserById(id, false)
@@ -473,11 +485,58 @@ func GetSelf(c *gin.Context) {
 		return
 	}
 	responseData := buildSelfUserData(user)
+	if value, ok := c.Get("tenant_scope"); ok {
+		scope := value.(middleware.TenantScope)
+		responseData["tenant_slug"] = scope.Tenant.Slug
+		responseData["tenant_id"] = scope.Tenant.ID
+		responseData["role"] = scope.Role
+		responseData["group"] = scope.Group
+		userRole = scope.Role
+		if scope.Tenant.Slug != "default" {
+			account, err := model.GetTenantUserAccount(scope.Tenant.ID, id)
+			if err != nil && !(errors.Is(err, gorm.ErrRecordNotFound) && user.Role == common.RoleRootUser) {
+				common.ApiError(c, err)
+				return
+			}
+			if account != nil {
+				responseData["quota"] = account.Quota
+				responseData["used_quota"] = account.UsedQuota
+				responseData["request_count"] = account.RequestCount
+				responseData["aff_count"] = account.AffCount
+				responseData["aff_quota"] = account.AffQuota
+				responseData["aff_history_quota"] = account.AffHistoryQuota
+				responseData["inviter_id"] = account.InviterID
+			} else {
+				responseData["quota"] = 0
+				responseData["used_quota"] = 0
+				responseData["request_count"] = 0
+				responseData["aff_count"] = 0
+				responseData["aff_quota"] = 0
+				responseData["aff_history_quota"] = 0
+				responseData["inviter_id"] = 0
+			}
+			responseData["stripe_customer"] = ""
+		}
+		pref, err := model.GetTenantUserBillingPreference(scope.Tenant.ID, id)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		userSetting := user.GetSetting()
+		userSetting.BillingPreference = pref
+		if settingBytes, err := common.Marshal(userSetting); err == nil {
+			responseData["setting"] = string(settingBytes)
+		}
+	}
 	// The authenticated role is loaded from GetUserCache. It should equal the
 	// row role, but use it for capabilities so GetSelf and login/refresh remain
 	// consistent with the authorization decision made for this request.
 	permissions := calculateUserPermissions(userRole)
-	permissions["admin_permissions"] = authz.Capabilities(id, userRole)
+	if value, ok := c.Get("tenant_scope"); ok {
+		permissions["admin_permissions"] = authz.TenantCapabilities(value.(middleware.TenantScope).Tenant.ID, id, userRole)
+	} else {
+		permissions["admin_permissions"] = authz.Capabilities(id, userRole)
+	}
 	responseData["permissions"] = permissions
 
 	c.JSON(http.StatusOK, gin.H{
@@ -501,6 +560,7 @@ func buildSelfUserData(user *model.User) map[string]any {
 		"display_name":      user.DisplayName,
 		"has_password":      user.HasPassword,
 		"role":              user.Role,
+		"platform_root":     user.Role == common.RoleRootUser,
 		"status":            user.Status,
 		"email":             user.Email,
 		"github_id":         user.GitHubId,
@@ -616,16 +676,21 @@ func generateDefaultSidebarConfig(userRole int) string {
 }
 
 func GetUserModels(c *gin.Context) {
-	id, err := strconv.Atoi(c.Param("id"))
-	if err != nil {
-		id = c.GetInt("id")
+	tenantID, isDefault := resolveCatalogTenant(c)
+	userGroup := resolveCatalogUserGroup(c)
+	if userGroup == "" {
+		id, err := strconv.Atoi(c.Param("id"))
+		if err != nil {
+			id = c.GetInt("id")
+		}
+		user, err := model.GetUserCache(id)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		userGroup = user.Group
 	}
-	user, err := model.GetUserCache(id)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	groups := service.GetUserUsableGroups(user.Group)
+	groups := service.GetUserUsableGroupsForTenant(tenantID, isDefault, userGroup)
 	group := c.Query("group")
 	var groupsToQuery []string
 	switch {
@@ -633,23 +698,32 @@ func GetUserModels(c *gin.Context) {
 		for g := range groups {
 			groupsToQuery = append(groupsToQuery, g)
 		}
+		if userGroup != "" {
+			if _, ok := groups[userGroup]; !ok {
+				groupsToQuery = append(groupsToQuery, userGroup)
+			}
+		}
 	case group == "auto":
 		if _, ok := groups[group]; ok {
-			groupsToQuery = service.GetUserAutoGroup(user.Group)
+			groupsToQuery = service.GetUserAutoGroupForTenant(tenantID, isDefault, userGroup)
 		}
 	default:
-		if _, ok := groups[group]; ok {
+		if _, ok := groups[group]; ok || group == userGroup {
 			groupsToQuery = []string{group}
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    service.GetGroupsEnabledModels(groupsToQuery),
+		"data":    service.GetGroupsEnabledModelsForTenant(tenantID, isDefault, groupsToQuery),
 	})
 }
 
 func UpdateUser(c *gin.Context) {
+	if value, ok := c.Get("tenant_scope"); ok {
+		updateTenantUser(c, value.(middleware.TenantScope))
+		return
+	}
 	var updatedUser model.User
 	err := common.DecodeJson(c.Request.Body, &updatedUser)
 	if err != nil || updatedUser.Id == 0 {
@@ -932,6 +1006,10 @@ func DeleteUser(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if value, ok := c.Get("tenant_scope"); ok {
+		removeTenantUser(c, value.(middleware.TenantScope), id)
+		return
+	}
 	originUser, err := model.GetUserById(id, false)
 	if err != nil {
 		common.ApiError(c, err)
@@ -998,6 +1076,10 @@ func DeleteSelf(c *gin.Context) {
 }
 
 func CreateUser(c *gin.Context) {
+	if value, ok := c.Get("tenant_scope"); ok {
+		createTenantUser(c, value.(middleware.TenantScope))
+		return
+	}
 	var user model.User
 	err := common.DecodeJson(c.Request.Body, &user)
 	user.Username = strings.TrimSpace(user.Username)
@@ -1094,9 +1176,12 @@ type ManageRequest struct {
 func ManageUser(c *gin.Context) {
 	var req ManageRequest
 	err := common.DecodeJson(c.Request.Body, &req)
-
 	if err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if value, ok := c.Get("tenant_scope"); ok {
+		manageTenantUser(c, value.(middleware.TenantScope), req)
 		return
 	}
 	if req.Action == "add_quota" {
@@ -1304,11 +1389,12 @@ func TopUp(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	quota, err := model.Redeem(req.Key, id)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	quota, err := model.Redeem(tenantID, isDefault, req.Key, id)
 	if err != nil {
 		// 不向用户暴露兑换失败的细分原因，避免攻击者根据错误类型判断兑换码状态。
 		common.ApiErrorT(c, "Redemption failed, please try again later")
-		logger.LogError(c, common.LogText("failed to redeem key %s for user %d: %s", req.Key, id, err.Error()))
+		logger.LogError(c, common.LogText("failed to redeem code for user %d: %s", id, err.Error()))
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{

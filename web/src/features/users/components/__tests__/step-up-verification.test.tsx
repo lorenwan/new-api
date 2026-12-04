@@ -18,12 +18,13 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { Row } from '@tanstack/react-table'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useEffect } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { useAuthStore } from '@/stores/auth-store'
 
 import type { User } from '../../types'
 import { DataTableRowActions } from '../data-table-row-actions'
@@ -83,13 +84,16 @@ function OpenDeleteDialog() {
   return null
 }
 
-function renderInProvider(children: React.ReactNode) {
+function renderInProvider(
+  children: React.ReactNode,
+  scope?: Parameters<typeof UsersProvider>[0]['scope']
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   return render(
     <QueryClientProvider client={client}>
-      <UsersProvider>{children}</UsersProvider>
+      <UsersProvider scope={scope}>{children}</UsersProvider>
     </QueryClientProvider>
   )
 }
@@ -197,4 +201,90 @@ it('disabling a user from the row menu binds the proof to the user and action', 
     }),
     expect.anything()
   )
+})
+
+it('removing a user from the tenant view binds the proof to the tenant', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({
+      id: 1,
+      username: 'operator',
+      role: 10,
+      tenant_slug: 'acme',
+      tenant_id: 7,
+    })
+  const proof = mockVerification('admin.user.delete', 'remove-proof')
+  const post = vi.spyOn(api, 'post').mockResolvedValue(proof)
+  const del = vi
+    .spyOn(api, 'delete')
+    .mockResolvedValue({ data: { success: true } })
+  renderInProvider(
+    <>
+      <OpenDeleteDialog />
+      <UsersDeleteDialog />
+    </>,
+    { tenant: 'acme' }
+  )
+  const confirmButton = await screen.findByRole('button', {
+    name: 'Remove user from tenant',
+  })
+  expect(
+    screen.getByText(
+      'This will remove managed-user from the current tenant. The account and history are preserved, and their API keys in this tenant will be revoked.'
+    )
+  ).toBeInTheDocument()
+  await userEvent.click(confirmButton)
+  await screen.findByLabelText('Authenticator code or backup code')
+  expect(del).not.toHaveBeenCalled()
+  await completeTwoFactorVerification()
+  await waitFor(() =>
+    expect(del).toHaveBeenCalledWith(
+      '/api/user/2/',
+      expect.objectContaining({
+        headers: { 'X-Security-Proof': 'remove-proof' },
+        singleUseAuthorization: true,
+        params: { tenant: 'acme' },
+      })
+    )
+  )
+  expect(post).toHaveBeenCalledWith(
+    '/api/verify',
+    expect.objectContaining({
+      scope: 'admin.user.delete',
+      context: { user_id: 2, tenant_id: 7 },
+    }),
+    expect.anything()
+  )
+})
+
+it('tenant view keeps global account security actions out of the row menu', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({
+      id: 1,
+      username: 'operator',
+      role: 10,
+      tenant_slug: 'acme',
+      tenant_id: 7,
+    })
+  renderInProvider(
+    <DataTableRowActions row={{ original: target } as Row<User>} />,
+    { tenant: 'acme' }
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+  const menu = await screen.findByRole('menu')
+  expect(
+    within(menu).getByRole('menuitem', { name: 'Remove user from tenant' })
+  ).toBeInTheDocument()
+  for (const name of [
+    'Delete',
+    'Manage Bindings',
+    'Manage Subscriptions',
+    'Reset Passkey',
+    'Reset 2FA',
+  ]) {
+    expect(
+      within(menu).queryByRole('menuitem', { name })
+    ).not.toBeInTheDocument()
+  }
 })

@@ -46,6 +46,13 @@ func AppendTaskPluginIdentityFilter(c *gin.Context, pluginKey string) {
 	GetChannelConstraints(c).AddFilter(filter)
 }
 
+func requestChannelTenant(c *gin.Context) (int, bool) {
+	if id := c.GetInt("tenant_id"); id > 0 {
+		return id, c.GetString("tenant_slug") == "default"
+	}
+	return model.ResolveTenantFilterTarget(model.DB, 0)
+}
+
 type RetryParam struct {
 	Ctx          *gin.Context
 	TokenGroup   string
@@ -117,6 +124,7 @@ func (p *RetryParam) ResetRetryNextTry() {
 //	Retry=3: GroupB, priority1 (startRetryIndex=2, priorityRetry=1)
 //	         分组B, 优先级1
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
+	tenantID, isDefault := requestChannelTenant(param.Ctx)
 	filters := GetChannelConstraints(param.Ctx).Filters
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
 
@@ -152,7 +160,8 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			priorityRetry := max(groupRetry-affinityRetryOffset, 0)
 			logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
 
-			candidate, groupErr := model.GetRandomSatisfiedChannel(
+			candidate, groupErr := model.GetRandomSatisfiedChannelForTenant(
+				tenantID, isDefault,
 				autoGroup,
 				param.ModelName,
 				priorityRetry,
@@ -202,7 +211,8 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		return nil, param.TokenGroup, lookupErr
 	}
 
-	channel, err := model.GetRandomSatisfiedChannel(
+	channel, err := model.GetRandomSatisfiedChannelForTenant(
+		tenantID, isDefault,
 		param.TokenGroup,
 		param.ModelName,
 		max(param.GetRetry()-affinityRetryOffset, 0),
@@ -302,6 +312,7 @@ type ChannelSelectError struct {
 // filters. The group the channel was chosen from is returned for auto-group
 // callers. The caller still applies SetupContextForSelectedChannel.
 func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam) (*model.Channel, string, *ChannelSelectError) {
+	tenantID, isDefault := requestChannelTenant(c)
 	constraints := GetChannelConstraints(c)
 	if pin, found, overridden := constraints.ResolvedPin(); found {
 		for _, lost := range overridden {
@@ -310,7 +321,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				pin.Source, pin.ChannelId, lost.Source, lost.ChannelId,
 			))
 		}
-		channel, err := model.CacheGetChannel(pin.ChannelId)
+		channel, err := model.CacheGetChannelForTenant(tenantID, isDefault, pin.ChannelId)
 		if err != nil {
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusBadRequest, i18n.MsgDistributorInvalidChannelId)
 		}
@@ -333,7 +344,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	if retry.GetRetry() == 0 {
 		if preferredChannelID, found := GetPreferredChannelByAffinity(c, modelName, usingGroup); found {
 			affinityUsable := false
-			preferred, err := model.CacheGetChannel(preferredChannelID)
+			preferred, err := model.CacheGetChannelForTenant(tenantID, isDefault, preferredChannelID)
 			affinitySatisfied := false
 			if err == nil && preferred != nil && preferred.Status == common.ChannelStatusEnabled {
 				affinitySatisfied, _ = model.ChannelSatisfiesFilters(preferred, modelName, constraints.Filters)
@@ -342,7 +353,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				if usingGroup == "auto" {
 					userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 					for _, g := range GetRequestAutoGroups(c, userGroup) {
-						if model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
+						if model.IsChannelEnabledForGroupModelForTenant(tenantID, isDefault, g, modelName, preferred.Id) {
 							selectGroup = g
 							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
 							channel = preferred
@@ -351,7 +362,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 							break
 						}
 					}
-				} else if model.IsChannelEnabledForGroupModel(usingGroup, modelName, preferred.Id) {
+				} else if model.IsChannelEnabledForGroupModelForTenant(tenantID, isDefault, usingGroup, modelName, preferred.Id) {
 					channel = preferred
 					selectGroup = usingGroup
 					affinityUsable = true
@@ -376,7 +387,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			if usingGroup == "auto" {
 				groups = GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
 			}
-			configured, err = model.IsModelConfiguredForGroups(groups, modelName)
+			configured, err = model.IsModelConfiguredForTenantGroups(tenantID, isDefault, groups, modelName)
 		}
 		if err != nil {
 			showGroup := usingGroup

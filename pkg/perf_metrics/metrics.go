@@ -58,6 +58,7 @@ func RecordRelayResult(ctx context.Context, info *relaycommon.RelayInfo, apiErr 
 		generationMs = latencyMs
 	}
 	Record(Sample{
+		TenantID:     info.TenantID,
 		Model:        info.OriginModelName,
 		Group:        info.UsingGroup,
 		LatencyMs:    latencyMs,
@@ -110,6 +111,7 @@ func RecordImmediateTaskResult(info *relaycommon.RelayInfo, result *relaycommon.
 		return
 	}
 	sample := Sample{
+		TenantID:  info.TenantID,
 		Model:     info.OriginModelName,
 		Group:     info.UsingGroup,
 		LatencyMs: time.Since(info.StartTime).Milliseconds(),
@@ -135,6 +137,7 @@ func Record(sample Sample) {
 	}
 
 	key := bucketKey{
+		tenantID: sample.TenantID,
 		model:    sample.Model,
 		group:    sample.Group,
 		bucketTs: bucketStart(time.Now().Unix()),
@@ -162,7 +165,7 @@ func Query(params QueryParams) (QueryResult, error) {
 	allowedGroups := allowedGroupSet(params.AllowedGroups)
 
 	merged := map[bucketKey]counters{}
-	rows, err := model.GetPerfMetrics(params.Model, params.Group, startTs, endTs)
+	rows, err := model.GetPerfMetrics(params.Model, params.Group, startTs, endTs, params.Tenant)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -173,6 +176,7 @@ func Query(params QueryParams) (QueryResult, error) {
 			}
 		}
 		mergeCounters(merged, bucketKey{
+			tenantID: row.TenantID,
 			model:    row.ModelName,
 			group:    row.Group,
 			bucketTs: row.BucketTs,
@@ -189,7 +193,7 @@ func Query(params QueryParams) (QueryResult, error) {
 
 	hotBuckets.Range(func(key, value any) bool {
 		k := key.(bucketKey)
-		if k.model != params.Model || k.bucketTs < startTs || k.bucketTs > endTs {
+		if !params.Tenant.Matches(k.tenantID) || k.model != params.Model || k.bucketTs < startTs || k.bucketTs > endTs {
 			return true
 		}
 		if params.Group != "" && k.group != params.Group {
@@ -210,6 +214,10 @@ func Query(params QueryParams) (QueryResult, error) {
 }
 
 func QuerySummaryAll(hours int, groups []string, recentModels ...string) (SummaryAllResult, error) {
+	return QuerySummaryAllForTenant(model.TenantQueryScope{}, hours, groups, recentModels...)
+}
+
+func QuerySummaryAllForTenant(tenant model.TenantQueryScope, hours int, groups []string, recentModels ...string) (SummaryAllResult, error) {
 	if len(recentModels) > MaxRecentModels {
 		return SummaryAllResult{}, common.NewMessage("Invalid parameters")
 	}
@@ -228,7 +236,7 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 			continue
 		}
 		recentBuckets[name] = map[int64]counters{}
-		buckets, err := model.GetRecentPerfMetricSuccessBuckets(name, recentStartTs, endTs, groups, recentSuccessSampleLimit)
+		buckets, err := model.GetRecentPerfMetricSuccessBuckets(name, recentStartTs, endTs, groups, recentSuccessSampleLimit, tenant)
 		if err != nil {
 			return SummaryAllResult{}, err
 		}
@@ -241,7 +249,7 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 		}
 	}
 
-	rows, err := model.GetPerfMetricsSummaryBucketsAll(queryStartTs, endTs, groups)
+	rows, err := model.GetPerfMetricsSummaryBucketsAll(queryStartTs, endTs, groups, tenant)
 	if err != nil {
 		return SummaryAllResult{}, err
 	}
@@ -260,7 +268,7 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 
 	hotBuckets.Range(func(key, value any) bool {
 		k := key.(bucketKey)
-		if k.bucketTs > endTs {
+		if !tenant.Matches(k.tenantID) || k.bucketTs > endTs {
 			return true
 		}
 		if allowedGroups != nil {
@@ -452,10 +460,7 @@ func buildQueryResult(modelName string, merged map[bucketKey]counters) QueryResu
 		if value.requestCount == 0 {
 			continue
 		}
-		if _, ok := groupBuckets[key.group]; !ok {
-			groupBuckets[key.group] = map[int64]counters{}
-		}
-		groupBuckets[key.group][key.bucketTs] = value
+		mergeModelBucket(groupBuckets, key.group, key.bucketTs, value)
 		mergeModelBucket(modelBuckets, modelName, key.bucketTs, value)
 	}
 
@@ -603,7 +608,7 @@ func mergeRedisActiveBuckets(merged map[bucketKey]counters, params QueryParams, 
 	if active < startTs || active > endTs {
 		return
 	}
-	key := bucketKey{model: params.Model, group: params.Group, bucketTs: active}
+	key := bucketKey{tenantID: params.Tenant.TenantID, model: params.Model, group: params.Group, bucketTs: active}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	values, err := common.RDB.HGetAll(ctx, redisBucketKey(key)).Result()
@@ -614,5 +619,5 @@ func mergeRedisActiveBuckets(merged map[bucketKey]counters, params QueryParams, 
 }
 
 func redisBucketKey(key bucketKey) string {
-	return fmt.Sprintf("perf:%s:%s:%d", key.model, key.group, key.bucketTs)
+	return fmt.Sprintf("perf:tenant:%d:%s:%s:%d", key.tenantID, key.model, key.group, key.bucketTs)
 }

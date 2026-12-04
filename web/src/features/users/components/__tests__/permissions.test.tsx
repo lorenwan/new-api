@@ -183,7 +183,7 @@ it('root saving an administrator without changing permissions or password does n
     expect(put).toHaveBeenCalledWith(
       '/api/user/',
       expect.objectContaining({ id: 2, display_name: 'Renamed admin' }),
-      {}
+      { params: { scope: 'platform' } }
     )
   )
   expect(put.mock.calls[0][1]).not.toHaveProperty('admin_permissions')

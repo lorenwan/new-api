@@ -26,6 +26,7 @@ import type {
   ResolvedSidebarView,
   SidebarBadges,
 } from '@/components/layout/types'
+import { isTenantSettingsSectionPath } from '@/features/system-settings/option-scope'
 import { useModelPricingIssueBadge } from '@/features/system-settings/models/pricing-issues'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
@@ -53,6 +54,7 @@ export function useSidebarView(): ResolvedSidebarView {
   const { t } = useTranslation()
   const pathname = useLocation({ select: (l) => l.pathname })
   const userRole = useAuthStore((s) => s.auth.user?.role)
+  const platformRoot = useAuthStore((s) => s.auth.user?.platform_root)
   const modelPricingBadge = useModelPricingIssueBadge()
   const badges: SidebarBadges = { modelPricing: modelPricingBadge }
   const rootSidebarData = useSidebarData(badges)
@@ -74,11 +76,26 @@ export function useSidebarView(): ResolvedSidebarView {
   const view = resolveSidebarView(pathname)
 
   if (view) {
-    return {
-      key: view.id,
-      view,
-      navGroups: view.getNavGroups(t, badges),
+    const navGroups = view.getNavGroups(t, badges)
+    if (view.id === 'system-settings' && platformRoot === false) {
+      return {
+        key: view.id,
+        view,
+        navGroups: navGroups.map((group) => ({
+          ...group,
+          items: group.items.flatMap((item) => {
+            if (!item.items) return []
+            const items = item.items.filter(
+              (child) =>
+                child.url !== undefined &&
+                isTenantSettingsSectionPath(child.url)
+            )
+            return items.length ? [{ ...item, items }] : []
+          }),
+        })),
+      }
     }
+    return { key: view.id, view, navGroups }
   }
 
   return {

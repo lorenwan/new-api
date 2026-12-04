@@ -76,7 +76,9 @@ func setupSecurityEnrollmentTest(t *testing.T) (*model.User, service.AuthIdentit
 	var version string
 	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 	t.Logf("database: %s %s", dialect, version)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.TwoFA{}, &model.TwoFABackupCode{}, &model.PasskeyCredential{}, &model.AuthFlow{}, &model.UserOAuthBinding{}, &model.Option{}, &model.UserAccessToken{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.TwoFA{}, &model.TwoFABackupCode{}, &model.PasskeyCredential{}, &model.AuthFlow{}, &model.UserOAuthBinding{}, &model.Option{}, &model.UserAccessToken{}, &model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}))
+	tenant := model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&tenant).Error)
 	require.NoError(t, logDB.AutoMigrate(&model.AuditLog{}))
 	model.DB, model.LOG_DB = db, logDB
 	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
@@ -88,6 +90,7 @@ func setupSecurityEnrollmentTest(t *testing.T) (*model.User, service.AuthIdentit
 		dbType = common.DatabaseTypePostgreSQL
 	}
 	common.SetDatabaseTypes(dbType, dbType)
+	model.InitColumnVars()
 	common.PasswordLoginEncryptionEnabled = false
 	common.RedisEnabled = false
 	common.SessionSecret = "security-enrollment-test-secret"
@@ -107,6 +110,7 @@ func setupSecurityEnrollmentTest(t *testing.T) (*model.User, service.AuthIdentit
 	require.NoError(t, err)
 	user := &model.User{Username: "enrollment-user", Password: password, Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1}
 	require.NoError(t, db.Create(user).Error)
+	require.NoError(t, db.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: user.Id, Role: user.Role, Group: user.Group, Status: common.UserStatusEnabled}).Error)
 	require.NoError(t, model.PublishUserAuthCache(user.Id))
 	bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "enrollment-test")
 	require.NoError(t, err)
@@ -1880,4 +1884,46 @@ func TestSecurityEnrollmentRejectsChangedFirstFactorPolicy(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestTenantAdminStepUpBindsProofToTenantAndRechecksRole(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	tenants := []model.Tenant{
+		{Slug: "proof-a", Name: "A", Status: common.UserStatusEnabled},
+		{Slug: "proof-b", Name: "B", Status: common.UserStatusEnabled},
+	}
+	require.NoError(t, model.DB.Create(&tenants).Error)
+	for _, tenant := range tenants {
+		require.NoError(t, model.DB.Create(&model.TenantMembership{
+			TenantID: tenant.ID, UserID: user.Id, Status: common.UserStatusEnabled,
+			Role: common.RoleAdminUser, Group: "default",
+		}).Error)
+	}
+	scope := service.VerificationScopeAdminUserDelete
+	a := service.VerificationOperation{Scope: scope, Context: []byte(fmt.Sprintf(`{"tenant_id":%d,"user_id":123}`, tenants[0].ID))}
+	b := service.VerificationOperation{Scope: scope, Context: []byte(fmt.Sprintf(`{"tenant_id":%d,"user_id":123}`, tenants[1].ID))}
+	issue := func() string {
+		input := service.VerificationInput{
+			Scope: a.Scope, Context: a.Context, Method: service.VerificationMethodPassword,
+			Password: "enrollment-password",
+		}
+		proof, err := service.VerifySecurityInput(identity, input)
+		require.NoError(t, err)
+		return proof.ProofToken
+	}
+
+	first := issue()
+	_, err := service.ConsumeOperationProof(first, identity, b)
+	require.ErrorIs(t, err, service.ErrProofContext)
+	_, err = service.ConsumeOperationProof(first, identity, a)
+	require.NoError(t, err)
+	_, err = service.ConsumeOperationProof(first, identity, a)
+	require.ErrorIs(t, err, service.ErrProofConsumed)
+
+	second := issue()
+	require.NoError(t, model.DB.Model(&model.TenantMembership{}).Where("tenant_id = ? AND user_id = ?", tenants[0].ID, user.Id).Update("role", common.RoleCommonUser).Error)
+	_, err = service.ConsumeOperationProof(second, identity, a)
+	require.ErrorIs(t, err, service.ErrVerificationForbidden)
+	_, err = service.GetVerificationRequirements(identity, scope)
+	assert.ErrorIs(t, err, service.ErrVerificationForbidden, "a tenant admin cannot obtain a platform proof")
 }

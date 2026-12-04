@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -1173,6 +1174,68 @@ func TestSamePriceCacheReadsRemainInInput(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, previousCost, cost, "folding cache reads into input must preserve the charge")
 			assert.Equal(t, separateParams.Len, params.Len, "tier conditions keep the full context length")
+		})
+	}
+}
+
+func TestBillingSessionUsesTheRequestTenantWallet(t *testing.T) {
+	for _, dialect := range []struct {
+		kind common.DatabaseType
+		env  string
+	}{
+		{common.DatabaseTypeSQLite, ""},
+		{common.DatabaseTypeMySQL, "TEST_MYSQL_DSN"},
+		{common.DatabaseTypePostgreSQL, "TEST_POSTGRES_DSN"},
+	} {
+		t.Run(string(dialect.kind), func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip(dialect.env + " is not configured")
+			}
+			t.Setenv("TEST_TASK_DB_DIALECT", string(dialect.kind))
+			db := useProviderPluginDatabase(t)
+			t.Cleanup(func() {
+				require.NoError(t, db.Migrator().DropTable(&model.UserSubscription{}, &model.TenantUserAccount{}, &model.Tenant{}))
+			})
+			const userID = 703
+			seedUser(t, userID, 500)
+			require.NoError(t, model.DB.AutoMigrate(&model.Tenant{}, &model.TenantUserAccount{}, &model.UserSubscription{}))
+			alpha := model.Tenant{Slug: "billing-alpha", Name: "Alpha", Status: common.UserStatusEnabled}
+			beta := model.Tenant{Slug: "billing-beta", Name: "Beta", Status: common.UserStatusEnabled}
+			require.NoError(t, model.DB.Create(&alpha).Error)
+			require.NoError(t, model.DB.Create(&beta).Error)
+			accounts := []model.TenantUserAccount{
+				{TenantID: alpha.ID, UserID: userID, Quota: 100},
+				{TenantID: beta.ID, UserID: userID, Quota: 200},
+			}
+			require.NoError(t, model.DB.Create(&accounts).Error)
+
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{UserId: userID, TenantID: alpha.ID, TenantSlug: alpha.Slug, IsPlayground: true}
+			session, apiErr := NewBillingSession(c, info, 50)
+			require.Nil(t, apiErr)
+			require.NoError(t, session.ReserveBeforeSubmit(80))
+			require.Error(t, session.ReserveBeforeSubmit(200))
+			require.NoError(t, session.Settle(75))
+			require.NoError(t, PostConsumeQuota(info, 5, 0, false))
+			updateRelayUseCounters(info, 80)
+
+			failed := &WalletFunding{tenantID: beta.ID, userId: userID}
+			require.NoError(t, failed.PreConsume(50))
+			require.NoError(t, failed.Refund())
+
+			walletA, err := model.GetTenantUserAccount(alpha.ID, userID)
+			require.NoError(t, err)
+			walletB, err := model.GetTenantUserAccount(beta.ID, userID)
+			require.NoError(t, err)
+			legacyWallet, err := model.GetUserQuota(userID, false)
+			require.NoError(t, err)
+			assert.Equal(t, 20, walletA.Quota)
+			assert.Equal(t, 80, walletA.UsedQuota)
+			assert.Equal(t, 1, walletA.RequestCount)
+			assert.Equal(t, 200, walletB.Quota)
+			assert.Zero(t, walletB.UsedQuota)
+			assert.Equal(t, 500, legacyWallet)
 		})
 	}
 }

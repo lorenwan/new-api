@@ -91,6 +91,7 @@ type AppHeaderProps = {
    * Whether to show profile dropdown
    * @default true
    */
+  tenantSwitcher?: React.ReactNode
   showProfileDropdown?: boolean
 }
 
@@ -103,6 +104,7 @@ export function AppHeader({
   showNotifications = true,
   showConfigDrawer = true,
   showProfileDropdown = true,
+  tenantSwitcher,
 }: AppHeaderProps) {
   // Prioritize dynamically generated links from backend
   const dynamicLinks = useTopNavLinks()
@@ -146,6 +148,7 @@ export function AppHeader({
           )}
           <LanguageSwitcher />
           {showConfigDrawer && <ConfigDrawer />}
+          {tenantSwitcher}
           {showProfileDropdown && <ProfileDropdown />}
         </div>
       )}

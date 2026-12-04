@@ -184,7 +184,13 @@ func TestModelRateLimitCountsConfiguredGroupsSeparately(t *testing.T) {
 			setting.ModelRequestRateLimitGroup = map[string][2]int{"a": tc.counts, "b": tc.counts}
 			userID := 7200000 + int(modelRateLimitTestUsers.Add(1))
 			router := gin.New()
-			router.GET("/:group", func(c *gin.Context) {
+			router.GET("/:tenant/:group", func(c *gin.Context) {
+				tenantID, err := strconv.Atoi(c.Param("tenant"))
+				require.NoError(t, err)
+				c.Set("tenant_id", tenantID)
+				if tenantID == 1 {
+					c.Set("tenant_slug", "default")
+				}
 				c.Set("id", userID)
 				common.SetContextKey(c, constant.ContextKeyTokenGroup, c.Param("group"))
 			}, ModelRequestRateLimit(), func(c *gin.Context) {
@@ -192,7 +198,12 @@ func TestModelRateLimitCountsConfiguredGroupsSeparately(t *testing.T) {
 			})
 
 			for _, step := range steps {
-				assert.Equal(t, step.want, performRateLimitRequest(router, "/"+step.group, "127.0.0.1:1000").Code, "group %s", step.group)
+				assert.Equal(t, step.want, performRateLimitRequest(router, "/0/"+step.group, "127.0.0.1:1000").Code, "group %s", step.group)
+			}
+			assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(router, "/1/a", "127.0.0.1:1000").Code)
+			for _, path := range []string{"/2/a", "/3/a"} {
+				assert.Equal(t, http.StatusOK, performRateLimitRequest(router, path, "127.0.0.1:1000").Code)
+				assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(router, path, "127.0.0.1:1000").Code)
 			}
 		})
 	}

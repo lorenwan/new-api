@@ -27,11 +27,12 @@ import (
 
 type Channel struct {
 	Id                 int     `json:"id"`
+	TenantID           int     `json:"tenant_id,omitempty" gorm:"not null;default:0;index:idx_channels_tenant_status,priority:1;index:idx_channels_tenant_tag,priority:1"`
 	Type               int     `json:"type" gorm:"default:0"`
 	Key                string  `json:"key" gorm:"not null"`
 	OpenAIOrganization *string `json:"openai_organization"`
 	TestModel          *string `json:"test_model"`
-	Status             int     `json:"status" gorm:"default:1"`
+	Status             int     `json:"status" gorm:"default:1;index:idx_channels_tenant_status,priority:2"`
 	Name               string  `json:"name" gorm:"index"`
 	Weight             *uint   `json:"weight" gorm:"default:0"`
 	CreatedTime        int64   `json:"created_time" gorm:"bigint"`
@@ -50,7 +51,7 @@ type Channel struct {
 	Priority          *int64  `json:"priority" gorm:"bigint;default:0"`
 	AutoBan           *int    `json:"auto_ban" gorm:"default:1"`
 	OtherInfo         string  `json:"other_info"`
-	Tag               *string `json:"tag" gorm:"index"`
+	Tag               *string `json:"tag" gorm:"index;index:idx_channels_tenant_tag,priority:2"`
 	Setting           *string `json:"setting" gorm:"type:text"` // 渠道额外设置
 	ParamOverride     *string `json:"param_override" gorm:"type:text"`
 	HeaderOverride    *string `json:"header_override" gorm:"type:text"`
@@ -423,22 +424,73 @@ func UpdateChannelOtherInfo(channelID int, update func(channel *Channel) (map[st
 	return false, ErrChannelOtherInfoBusy
 }
 
+func ApplyChannelTenantFilter(query *gorm.DB, tenantID int, isDefault bool) *gorm.DB {
+	return applyTenantFilter(query, "", tenantID, isDefault)
+}
+
+func EnsureNoForeignChannelsForTenant(db *gorm.DB, tenantID int, isDefault bool, ids []int) ([]int, error) {
+	return ensureChannelIDsBelongToTenant(db, tenantID, isDefault, ids)
+}
+
+func ensureChannelIDsBelongToTenant(db *gorm.DB, tenantID int, isDefault bool, ids []int) ([]int, error) {
+	seen := make(map[int]struct{}, len(ids))
+	unique := make([]int, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			return nil, gorm.ErrRecordNotFound
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return unique, nil
+	}
+	var foreignCount int64
+	query := db.Model(&Channel{}).Where("id IN ?", unique)
+	if isDefault {
+		query = query.Where("(tenant_id <> ? AND tenant_id <> 0)", tenantID)
+	} else {
+		query = query.Where("tenant_id <> ?", tenantID)
+	}
+	if err := query.Count(&foreignCount).Error; err != nil {
+		return nil, err
+	}
+	if foreignCount > 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	return unique, nil
+}
+
 func GetAllChannels(startIdx int, num int, selectAll bool, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetAllChannelsForTenant(tenantID, isDefault, startIdx, num, selectAll, idSort, sortOptions...)
+}
+
+func GetAllChannelsForTenant(tenantID int, isDefault bool, startIdx int, num int, selectAll bool, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
 	var channels []*Channel
 	var err error
 	order := resolveChannelSortOptions(idSort, sortOptions)
+	query := applyTenantFilter(DB.Model(&Channel{}), "", tenantID, isDefault)
 	if selectAll {
-		err = order.Apply(DB).Find(&channels).Error
+		err = order.Apply(query).Find(&channels).Error
 	} else {
-		err = order.Apply(DB).Limit(num).Offset(startIdx).Omit("key").Find(&channels).Error
+		err = order.Apply(query).Limit(num).Offset(startIdx).Omit("key").Find(&channels).Error
 	}
 	return channels, err
 }
 
 func GetChannelsByTag(tag string, idSort bool, selectAll bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetChannelsByTagForTenant(tenantID, isDefault, tag, idSort, selectAll, sortOptions...)
+}
+
+func GetChannelsByTagForTenant(tenantID int, isDefault bool, tag string, idSort bool, selectAll bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
 	var channels []*Channel
 	order := resolveChannelSortOptions(idSort, sortOptions)
-	query := order.Apply(DB.Where("tag = ?", tag))
+	query := order.Apply(applyTenantFilter(DB.Where("tag = ?", tag), "", tenantID, isDefault))
 	if !selectAll {
 		query = query.Omit("key")
 	}
@@ -447,6 +499,11 @@ func GetChannelsByTag(tag string, idSort bool, selectAll bool, sortOptions ...Ch
 }
 
 func SearchChannels(keyword string, group string, model string, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return SearchChannelsForTenant(tenantID, isDefault, keyword, group, model, idSort, sortOptions...)
+}
+
+func SearchChannelsForTenant(tenantID int, isDefault bool, keyword string, group string, model string, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
 	var channels []*Channel
 	modelsCol := "`models`"
 
@@ -464,7 +521,7 @@ func SearchChannels(keyword string, group string, model string, idSort bool, sor
 	order := resolveChannelSortOptions(idSort, sortOptions)
 
 	// 构造基础查询
-	baseQuery := DB.Model(&Channel{}).Omit("key")
+	baseQuery := applyTenantFilter(DB.Model(&Channel{}).Omit("key"), "", tenantID, isDefault)
 
 	// 构造WHERE子句
 	whereClause := "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
@@ -497,6 +554,18 @@ func GetChannelById(id int, selectAll bool) (*Channel, error) {
 		err = DB.Omit("key").First(channel, "id = ?", id).Error
 	}
 	if err != nil {
+		return nil, err
+	}
+	return channel, nil
+}
+
+func GetChannelByIdForTenant(tenantID int, isDefault bool, id int, selectAll bool) (*Channel, error) {
+	channel := &Channel{}
+	query := applyTenantFilter(DB, "", tenantID, isDefault)
+	if !selectAll {
+		query = query.Omit("key")
+	}
+	if err := query.First(channel, "id = ?", id).Error; err != nil {
 		return nil, err
 	}
 	return channel, nil
@@ -538,17 +607,26 @@ func BatchInsertChannels(channels []Channel) error {
 }
 
 func BatchDeleteChannels(ids []int) (int64, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return BatchDeleteChannelsForTenant(tenantID, isDefault, ids)
+}
+
+func BatchDeleteChannelsForTenant(tenantID int, isDefault bool, ids []int) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	// 使用事务 分批删除channel表和abilities表
 	tx := DB.Begin()
 	if tx.Error != nil {
 		return 0, tx.Error
 	}
+	uniqueIDs, err := ensureChannelIDsBelongToTenant(tx, tenantID, isDefault, ids)
+	if err != nil {
+		tx.Rollback()
+		return 0, err
+	}
 	var deletedCount int64
-	for _, chunk := range lo.Chunk(ids, 200) {
-		result := tx.Where("id in (?)", chunk).Delete(&Channel{})
+	for _, chunk := range lo.Chunk(uniqueIDs, 200) {
+		result := applyTenantFilter(tx.Where("id in (?)", chunk), "", tenantID, isDefault).Delete(&Channel{})
 		if result.Error != nil {
 			tx.Rollback()
 			return 0, result.Error
@@ -654,7 +732,7 @@ func (channel *Channel) Update() error {
 		}
 	}
 	var err error
-	err = DB.Model(channel).Omit("key").Updates(channel).Error
+	err = DB.Model(channel).Omit("key", "tenant_id").Updates(channel).Error
 	if err != nil {
 		return err
 	}
@@ -980,20 +1058,32 @@ func channelPluginHasHook(ch *Channel, hook string) bool {
 }
 
 func EnableChannelByTag(tag string) error {
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusEnabled).Error
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return EnableChannelByTagForTenant(tenantID, isDefault, tag)
+}
+
+func EnableChannelByTagForTenant(tenantID int, isDefault bool, tag string) error {
+	err := applyTenantFilter(DB.Model(&Channel{}), "", tenantID, isDefault).
+		Where("tag = ?", tag).
+		Update("status", common.ChannelStatusEnabled).Error
 	if err != nil {
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
-	err = UpdateAbilityStatusByTag(tag, true)
+	err = UpdateAbilityStatusByTagForTenant(tenantID, isDefault, tag, true)
 	return err
 }
 
 func DisableChannelByTag(tag string) error {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return DisableChannelByTagForTenant(tenantID, isDefault, tag)
+}
+
+func DisableChannelByTagForTenant(tenantID int, isDefault bool, tag string) error {
 	// Explicit tag-level disable also cancels automatic restoration for
 	// channels that were already disabled because all keys were unavailable.
 	var channels []Channel
-	if err := DB.Where("tag = ?", tag).Find(&channels).Error; err != nil {
+	if err := applyTenantFilter(DB.Where("tag = ?", tag), "", tenantID, isDefault).Find(&channels).Error; err != nil {
 		return err
 	}
 	for _, channel := range channels {
@@ -1003,16 +1093,23 @@ func DisableChannelByTag(tag string) error {
 			}
 		}
 	}
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Update("status", common.ChannelStatusManuallyDisabled).Error
+	err := applyTenantFilter(DB.Model(&Channel{}), "", tenantID, isDefault).
+		Where("tag = ?", tag).
+		Update("status", common.ChannelStatusManuallyDisabled).Error
 	if err != nil {
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
-	err = UpdateAbilityStatusByTag(tag, false)
+	err = UpdateAbilityStatusByTagForTenant(tenantID, isDefault, tag, false)
 	return err
 }
 
 func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *string, group *string, priority *int64, weight *uint, paramOverride *string, headerOverride *string) error {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return EditChannelByTagForTenant(tenantID, isDefault, tag, newTag, modelMapping, models, group, priority, weight, paramOverride, headerOverride)
+}
+
+func EditChannelByTagForTenant(tenantID int, isDefault bool, tag string, newTag *string, modelMapping *string, models *string, group *string, priority *int64, weight *uint, paramOverride *string, headerOverride *string) error {
 	updateData := Channel{}
 	shouldReCreateAbilities := false
 	updatedTag := tag
@@ -1045,13 +1142,13 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 		updateData.HeaderOverride = headerOverride
 	}
 
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Updates(updateData).Error
+	err := applyTenantFilter(DB.Model(&Channel{}), "", tenantID, isDefault).Where("tag = ?", tag).Updates(updateData).Error
 	if err != nil {
 		return err
 	}
 	defer BumpSyncTopic(SyncTopicChannels)
 	if shouldReCreateAbilities {
-		channels, err := GetChannelsByTag(updatedTag, false, false)
+		channels, err := GetChannelsByTagForTenant(tenantID, isDefault, updatedTag, false, false)
 		if err == nil {
 			for _, channel := range channels {
 				err = channel.UpdateAbilities(nil)
@@ -1061,7 +1158,7 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 			}
 		}
 	} else {
-		err := UpdateAbilityByTag(tag, newTag, priority, weight)
+		err := UpdateAbilityByTagForTenant(tenantID, isDefault, tag, newTag, priority, weight)
 		if err != nil {
 			return err
 		}
@@ -1090,15 +1187,26 @@ func DeleteChannelByStatus(status int64) (int64, error) {
 }
 
 func DeleteDisabledChannel() (int64, error) {
-	result := DB.Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).Delete(&Channel{})
-	if result.Error == nil {
-		BumpSyncTopic(SyncTopicChannels)
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return DeleteDisabledChannelForTenant(tenantID, isDefault)
+}
+
+func DeleteDisabledChannelForTenant(tenantID int, isDefault bool) (int64, error) {
+	var ids []int
+	if err := applyTenantFilter(DB.Model(&Channel{}), "", tenantID, isDefault).
+		Where("status = ? or status = ?", common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled).
+		Pluck("id", &ids).Error; err != nil {
+		return 0, err
 	}
-	return result.RowsAffected, result.Error
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	return BatchDeleteChannelsForTenant(tenantID, isDefault, ids)
 }
 
 func GetPaginatedTags(offset int, limit int) ([]*string, error) {
-	return GetPaginatedChannelTags(DB.Model(&Channel{}), offset, limit)
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetPaginatedChannelTags(applyTenantFilter(DB.Model(&Channel{}), "", tenantID, isDefault), offset, limit)
 }
 
 func GetPaginatedChannelTags(query *gorm.DB, offset int, limit int) ([]*string, error) {
@@ -1114,6 +1222,11 @@ func GetPaginatedChannelTags(query *gorm.DB, offset int, limit int) ([]*string, 
 }
 
 func SearchTags(keyword string, group string, model string, idSort bool) ([]*string, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return SearchTagsForTenant(tenantID, isDefault, keyword, group, model, idSort)
+}
+
+func SearchTagsForTenant(tenantID int, isDefault bool, keyword string, group string, model string, idSort bool) ([]*string, error) {
 	var tags []*string
 	modelsCol := "`models`"
 
@@ -1134,7 +1247,7 @@ func SearchTags(keyword string, group string, model string, idSort bool) ([]*str
 	}
 
 	// 构造基础查询
-	baseQuery := DB.Model(&Channel{}).Omit("key")
+	baseQuery := applyTenantFilter(DB.Model(&Channel{}).Omit("key"), "", tenantID, isDefault)
 
 	// 构造WHERE子句
 	whereClause := "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
@@ -1280,15 +1393,42 @@ func GetChannelsByIds(ids []int) ([]*Channel, error) {
 	return channels, err
 }
 
+func GetChannelsByIdsForTenant(tenantID int, isDefault bool, ids []int) ([]*Channel, error) {
+	uniqueIDs, err := ensureChannelIDsBelongToTenant(DB, tenantID, isDefault, ids)
+	if err != nil {
+		return nil, err
+	}
+	if len(uniqueIDs) == 0 {
+		return []*Channel{}, nil
+	}
+	var channels []*Channel
+	err = applyTenantFilter(DB.Where("id in (?)", uniqueIDs), "", tenantID, isDefault).Find(&channels).Error
+	return channels, err
+}
+
 func BatchSetChannelTag(ids []int, tag *string) error {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return BatchSetChannelTagForTenant(tenantID, isDefault, ids, tag)
+}
+
+func BatchSetChannelTagForTenant(tenantID int, isDefault bool, ids []int, tag *string) error {
 	// 开启事务
 	tx := DB.Begin()
 	if tx.Error != nil {
 		return tx.Error
 	}
+	uniqueIDs, err := ensureChannelIDsBelongToTenant(tx, tenantID, isDefault, ids)
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	if len(uniqueIDs) == 0 {
+		tx.Rollback()
+		return nil
+	}
 
 	// 更新标签
-	err := tx.Model(&Channel{}).Where("id in (?)", ids).Update("tag", tag).Error
+	err = applyTenantFilter(tx.Model(&Channel{}), "", tenantID, isDefault).Where("id in (?)", uniqueIDs).Update("tag", tag).Error
 	if err != nil {
 		tx.Rollback()
 		return err
@@ -1296,7 +1436,7 @@ func BatchSetChannelTag(ids []int, tag *string) error {
 
 	// Read our uncommitted tag changes before rebuilding abilities.
 	var channels []*Channel
-	err = tx.Where("id in (?)", ids).Find(&channels).Error
+	err = applyTenantFilter(tx.Where("id in (?)", uniqueIDs), "", tenantID, isDefault).Find(&channels).Error
 	if err != nil {
 		tx.Rollback()
 		return err
@@ -1320,14 +1460,20 @@ func BatchSetChannelTag(ids []int, tag *string) error {
 
 // CountAllChannels returns total channels in DB
 func CountAllChannels() (int64, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return CountAllChannelsForTenant(tenantID, isDefault)
+}
+
+func CountAllChannelsForTenant(tenantID int, isDefault bool) (int64, error) {
 	var total int64
-	err := DB.Model(&Channel{}).Count(&total).Error
+	err := applyTenantFilter(DB.Model(&Channel{}), "", tenantID, isDefault).Count(&total).Error
 	return total, err
 }
 
 // CountAllTags returns number of non-empty distinct tags
 func CountAllTags() (int64, error) {
-	return CountChannelTags(DB.Model(&Channel{}))
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return CountChannelTags(applyTenantFilter(DB.Model(&Channel{}), "", tenantID, isDefault))
 }
 
 func CountChannelTags(query *gorm.DB) (int64, error) {
@@ -1338,30 +1484,50 @@ func CountChannelTags(query *gorm.DB) (int64, error) {
 
 // Get channels of specified type with pagination
 func GetChannelsByType(startIdx int, num int, idSort bool, channelType int) ([]*Channel, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetChannelsByTypeForTenant(tenantID, isDefault, startIdx, num, idSort, channelType)
+}
+
+func GetChannelsByTypeForTenant(tenantID int, isDefault bool, startIdx int, num int, idSort bool, channelType int) ([]*Channel, error) {
 	var channels []*Channel
 	order := "priority desc"
 	if idSort {
 		order = "id desc"
 	}
-	err := DB.Where("type = ?", channelType).Order(order).Limit(num).Offset(startIdx).Omit("key").Find(&channels).Error
+	err := applyTenantFilter(DB.Where("type = ?", channelType), "", tenantID, isDefault).
+		Order(order).
+		Limit(num).
+		Offset(startIdx).
+		Omit("key").
+		Find(&channels).Error
 	return channels, err
 }
 
 // Count channels of specific type
 func CountChannelsByType(channelType int) (int64, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return CountChannelsByTypeForTenant(tenantID, isDefault, channelType)
+}
+
+func CountChannelsByTypeForTenant(tenantID int, isDefault bool, channelType int) (int64, error) {
 	var count int64
-	err := DB.Model(&Channel{}).Where("type = ?", channelType).Count(&count).Error
+	err := applyTenantFilter(DB.Model(&Channel{}), "", tenantID, isDefault).Where("type = ?", channelType).Count(&count).Error
 	return count, err
 }
 
 // Return map[type]count for all channels
 func CountChannelsGroupByType() (map[int64]int64, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return CountChannelsGroupByTypeForTenant(tenantID, isDefault)
+}
+
+func CountChannelsGroupByTypeForTenant(tenantID int, isDefault bool) (map[int64]int64, error) {
 	type result struct {
 		Type  int64 `gorm:"column:type"`
 		Count int64 `gorm:"column:count"`
 	}
 	var results []result
-	err := DB.Model(&Channel{}).Select("type, count(*) as count").Group("type").Find(&results).Error
+	err := applyTenantFilter(DB.Model(&Channel{}), "", tenantID, isDefault).Select("type, count(*) as count").Group("type").Find(&results).Error
 	if err != nil {
 		return nil, err
 	}
@@ -1370,4 +1536,13 @@ func CountChannelsGroupByType() (map[int64]int64, error) {
 		counts[r.Type] = r.Count
 	}
 	return counts, nil
+}
+
+func GetTenantChannelGroups(tenantID int, isDefault bool) ([]string, error) {
+	var groups []string
+	err := applyTenantFilter(DB.Model(&Ability{}), "", tenantID, isDefault).
+		Distinct(commonGroupCol).
+		Where(commonGroupCol+" <> ''").
+		Pluck(commonGroupCol, &groups).Error
+	return groups, err
 }

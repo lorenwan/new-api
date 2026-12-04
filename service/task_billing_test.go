@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -50,6 +51,9 @@ func TestMain(m *testing.M) {
 	}
 
 	if err := db.AutoMigrate(
+		&model.Tenant{},
+		&model.TenantMembership{},
+		&model.TenantUserAccount{},
 		&model.Task{},
 		&model.User{},
 		&model.Token{},
@@ -83,6 +87,9 @@ func truncate(t *testing.T) {
 		model.DB.Exec("DELETE FROM top_ups")
 		model.DB.Exec("DELETE FROM user_subscriptions")
 		model.DB.Exec("DELETE FROM system_task_locks")
+		model.DB.Exec("DELETE FROM tenant_user_accounts")
+		model.DB.Exec("DELETE FROM tenant_memberships")
+		model.DB.Exec("DELETE FROM tenants")
 		model.DB.Exec("DELETE FROM system_tasks")
 	})
 }
@@ -1809,4 +1816,145 @@ func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 			assert.Equal(t, testCase.wantQuota, task.Quota)
 		})
 	}
+}
+
+func TestTaskTenantSettlementAndRefundAfterRemovalAndTokenDeletion(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	tenantDefault := model.Tenant{ID: 1, Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	tenantA := model.Tenant{ID: 2, Slug: "tenant-a", Name: "Tenant A", Status: common.UserStatusEnabled}
+	tenantB := model.Tenant{ID: 3, Slug: "tenant-b", Name: "Tenant B", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&tenantDefault).Error)
+	require.NoError(t, model.DB.Create(&tenantA).Error)
+	require.NoError(t, model.DB.Create(&tenantB).Error)
+
+	const userID = 101
+	seedUser(t, userID, 50_000)
+	require.NoError(t, model.DB.Create(&model.TenantMembership{TenantID: tenantA.ID, UserID: userID, Role: common.RoleCommonUser, Group: "vip", Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, model.DB.Create(&model.TenantMembership{TenantID: tenantB.ID, UserID: userID, Role: common.RoleCommonUser, Group: "default", Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, model.DB.Create(&model.TenantUserAccount{TenantID: tenantA.ID, UserID: userID, Quota: 20_000, UsedQuota: 3_000, RequestCount: 1}).Error)
+	require.NoError(t, model.DB.Create(&model.TenantUserAccount{TenantID: tenantB.ID, UserID: userID, Quota: 40_000, UsedQuota: 0, RequestCount: 0}).Error)
+
+	const tokenAID, channelAID = 201, 301
+	require.NoError(t, model.DB.Create(&model.Token{Id: tokenAID, TenantID: tenantA.ID, UserId: userID, Key: "sk-tenant-a-deleted", RemainQuota: 10_000, Status: common.TokenStatusEnabled}).Error)
+	seedChannel(t, channelAID)
+
+	// 1. Task submitted in tenant A with frozen BillingContext (ModelRatio=2.0, GroupRatio=1.5).
+	taskSettle := &model.Task{
+		TenantID:  tenantA.ID,
+		TaskID:    "task_tenant_a_settle",
+		Platform:  constant.TaskPlatformSuno,
+		UserId:    userID,
+		Group:     "vip",
+		ChannelId: channelAID,
+		Quota:     3_000,
+		Status:    model.TaskStatusInProgress,
+		PrivateData: model.TaskPrivateData{
+			TokenId: tokenAID,
+			BillingContext: &model.TaskBillingContext{
+				OriginModelName: "suno-v4",
+				ModelRatio:      2.0,
+				GroupRatio:      1.5,
+			},
+		},
+	}
+	require.NoError(t, model.DB.Create(taskSettle).Error)
+
+	// Task that will fail and refund in tenant A.
+	taskRefund := &model.Task{
+		TenantID:  tenantA.ID,
+		TaskID:    "task_tenant_a_refund",
+		Platform:  constant.TaskPlatformSuno,
+		UserId:    userID,
+		Group:     "vip",
+		ChannelId: channelAID,
+		Quota:     3_000,
+		Status:    model.TaskStatusInProgress,
+		PrivateData: model.TaskPrivateData{
+			TokenId: tokenAID,
+		},
+	}
+	require.NoError(t, model.DB.Create(taskRefund).Error)
+
+	// Midjourney task in tenant A.
+	mjRefund := &model.Midjourney{
+		TenantID:         tenantA.ID,
+		UserId:           userID,
+		MjId:             "mj_tenant_a_refund",
+		Action:           "IMAGINE",
+		ChannelId:        channelAID,
+		BillingChannelId: channelAID,
+		Quota:            2_000,
+		TokenId:          tokenAID,
+		Progress:         "0%",
+		Status:           "IN_PROGRESS",
+	}
+	require.NoError(t, model.DB.Create(mjRefund).Error)
+
+	// Simulate user switched to tenant B, removed from tenant A (revoking token), and tenant A disabled.
+	require.NoError(t, model.DB.Model(&model.TenantMembership{}).
+		Where("tenant_id = ? AND user_id = ?", tenantA.ID, userID).
+		Update("status", model.TenantMembershipRemoved).Error)
+	require.NoError(t, model.DB.Delete(&model.Token{}, tokenAID).Error)
+	require.NoError(t, model.DB.Model(&model.Tenant{}).Where("id = ?", tenantA.ID).Update("status", common.UserStatusDisabled).Error)
+
+	// Settle taskSettle: 1500 tokens * 2.0 * 1.5 = 4500 actual quota -> delta +1500 from tenant A wallet.
+	settled := RecalculateTaskQuotaByTokens(ctx, taskSettle, 1500)
+	require.True(t, settled)
+	assert.Equal(t, 4_500, taskSettle.Quota)
+
+	accA, err := model.GetTenantUserAccount(tenantA.ID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, 18_500, accA.Quota)
+	assert.Equal(t, 4_500, accA.UsedQuota)
+
+	accB, err := model.GetTenantUserAccount(tenantB.ID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, 40_000, accB.Quota)
+	assert.Zero(t, accB.UsedQuota)
+
+	lastLog := getLastLog(t)
+	require.NotNil(t, lastLog)
+	assert.Equal(t, tenantA.ID, lastLog.TenantID)
+	assert.Equal(t, model.LogTypeConsume, lastLog.Type)
+	assert.Equal(t, 1_500, lastLog.Quota)
+
+	// CAS prevents duplicate settlement/refund on retries.
+	taskRefund.Status = model.TaskStatusFailure
+	wonFirst, err := taskRefund.UpdateWithStatus(model.TaskStatusInProgress)
+	require.NoError(t, err)
+	require.True(t, wonFirst)
+	assert.True(t, RefundTaskQuota(ctx, taskRefund, "upstream failure"))
+
+	wonSecond, err := taskRefund.UpdateWithStatus(model.TaskStatusInProgress)
+	require.NoError(t, err)
+	assert.False(t, wonSecond)
+
+	accA, err = model.GetTenantUserAccount(tenantA.ID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, 21_500, accA.Quota)
+	assert.Equal(t, 1_500, accA.UsedQuota)
+
+	lastLog = getLastLog(t)
+	require.NotNil(t, lastLog)
+	assert.Equal(t, tenantA.ID, lastLog.TenantID)
+	assert.Equal(t, model.LogTypeRefund, lastLog.Type)
+	assert.Equal(t, 3_000, lastLog.Quota)
+
+	// Midjourney refund also credits tenant A wallet and writes tenant A log.
+	assert.True(t, RefundMidjourneyQuota(ctx, mjRefund, "mj failure"))
+	accA, err = model.GetTenantUserAccount(tenantA.ID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, 23_500, accA.Quota)
+
+	accB, err = model.GetTenantUserAccount(tenantB.ID, userID)
+	require.NoError(t, err)
+	assert.Equal(t, 40_000, accB.Quota)
+
+	lastLog = getLastLog(t)
+	require.NotNil(t, lastLog)
+	assert.Equal(t, tenantA.ID, lastLog.TenantID)
+	assert.Equal(t, model.LogTypeRefund, lastLog.Type)
+	assert.Equal(t, 2_000, lastLog.Quota)
 }

@@ -67,6 +67,28 @@ it('allows a security key when the browser has WebAuthn but no platform authenti
   expect(requirements.methods).toEqual([{ method: 'passkey', available: true }])
 })
 
+it('requests tenant-specific verification methods for tenant operations', async () => {
+  const get = vi.spyOn(api, 'get').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        scope: 'admin.user.manage',
+        methods: [],
+        oauth_providers: [],
+        password_encryption_enabled: false,
+      },
+    },
+  })
+
+  await checkVerificationMethods('admin.user.manage', undefined, 42)
+  expect(get).toHaveBeenCalledWith(
+    '/api/verify/methods',
+    expect.objectContaining({
+      params: { scope: 'admin.user.manage', tenant_id: 42 },
+    })
+  )
+})
+
 it.each([false, true])(
   'retains the Telegram verification request after popup close and honors caller cancellation: %s',
   async (cancel) => {

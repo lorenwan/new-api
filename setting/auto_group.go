@@ -11,8 +11,14 @@ import (
 
 const DefaultMaxTokenAutoGroups = 5
 
-var autoGroups = []string{
+var defaultAutoGroups = []string{
 	"default",
+}
+
+var autoGroups = slices.Clone(defaultAutoGroups)
+
+func DefaultAutoGroupsCopy() []string {
+	return slices.Clone(defaultAutoGroups)
 }
 
 var DefaultUseAutoGroup = false

@@ -77,12 +77,17 @@ func MetadataRecordVersion(local *Model, localVendor, upstreamVendor *Vendor) st
 }
 
 func GetMetadataSyncState(db *gorm.DB) (map[string]*Model, map[string]*Vendor, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(db, 0)
+	return GetMetadataSyncStateForTenant(db, tenantID, isDefault)
+}
+
+func GetMetadataSyncStateForTenant(db *gorm.DB, tenantID int, isDefault bool) (map[string]*Model, map[string]*Vendor, error) {
 	var models []*Model
 	var vendors []*Vendor
-	if err := db.Session(&gorm.Session{}).Order("id").Find(&models).Error; err != nil {
+	if err := applyTenantFilter(db.Session(&gorm.Session{}), "", tenantID, isDefault).Order("id").Find(&models).Error; err != nil {
 		return nil, nil, err
 	}
-	if err := db.Session(&gorm.Session{}).Order("id").Find(&vendors).Error; err != nil {
+	if err := applyTenantFilter(db.Session(&gorm.Session{}), "", tenantID, isDefault).Order("id").Find(&vendors).Error; err != nil {
 		return nil, nil, err
 	}
 	modelMap := make(map[string]*Model, len(models))
@@ -156,6 +161,11 @@ func ValidateModelEndpoints(raw string) error {
 }
 
 func ApplyMetadataSync(updates []MetadataSyncUpdate, upstreamVendors map[string]Vendor) (*MetadataSyncResult, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return ApplyMetadataSyncForTenant(tenantID, isDefault, updates, upstreamVendors)
+}
+
+func ApplyMetadataSyncForTenant(tenantID int, isDefault bool, updates []MetadataSyncUpdate, upstreamVendors map[string]Vendor) (*MetadataSyncResult, error) {
 	if len(updates) == 0 {
 		return nil, errors.New("select metadata changes before applying")
 	}
@@ -186,7 +196,8 @@ func ApplyMetadataSync(updates []MetadataSyncUpdate, upstreamVendors map[string]
 	}
 	result := &MetadataSyncResult{CreatedModels: []string{}, UpdatedModels: []MetadataSyncSelection{}, CreatedVendors: []string{}}
 	err := metadataTransaction(func(tx *gorm.DB) error {
-		locals, vendors, err := GetMetadataSyncState(lockForUpdate(tx))
+		effectiveTID := resolveEffectiveTenantID(tx, tenantID)
+		locals, vendors, err := GetMetadataSyncStateForTenant(lockForUpdate(tx), effectiveTID, isDefault)
 		if err != nil {
 			return err
 		}
@@ -241,7 +252,7 @@ func ApplyMetadataSync(updates []MetadataSyncUpdate, upstreamVendors map[string]
 							if !ok {
 								return fmt.Errorf("upstream vendor not found: %s", name)
 							}
-							vendor = &Vendor{Name: name, Description: up.Description, Icon: up.Icon, Status: 1, CreatedTime: common.GetTimestamp(), UpdatedTime: common.GetTimestamp()}
+							vendor = &Vendor{TenantID: effectiveTID, Name: name, Description: up.Description, Icon: up.Icon, Status: 1, CreatedTime: common.GetTimestamp(), UpdatedTime: common.GetTimestamp()}
 							if err := validateVendorMetadata(tx, vendor); err != nil {
 								return err
 							}
@@ -258,6 +269,7 @@ func ApplyMetadataSync(updates []MetadataSyncUpdate, upstreamVendors map[string]
 			}
 			fields["updated_time"] = common.GetTimestamp()
 			if update.Create {
+				fields["tenant_id"] = effectiveTID
 				fields["model_name"] = update.ModelName
 				fields["sync_official"] = 1
 				fields["created_time"] = common.GetTimestamp()
@@ -277,6 +289,8 @@ func ApplyMetadataSync(updates []MetadataSyncUpdate, upstreamVendors map[string]
 	if err != nil {
 		return nil, err
 	}
-	RefreshPricing()
+	if isDefault {
+		RefreshPricing()
+	}
 	return result, nil
 }

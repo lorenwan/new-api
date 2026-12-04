@@ -41,6 +41,8 @@ import {
 } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
+import { useSearch } from '@tanstack/react-router'
+
 import { useUpdateOption } from '../hooks/use-update-option'
 import {
   HEADER_NAV_DEFAULT,
@@ -102,7 +104,8 @@ export function HeaderNavigationSection({
   initialSerialized,
 }: HeaderNavigationSectionProps) {
   const { t } = useTranslation()
-  const updateOption = useUpdateOption()
+  const { tenant } = useSearch({ strict: false })
+  const updateOption = useUpdateOption(tenant)
   const formDefaults = useMemo(() => toFormValues(config), [config])
 
   const form = useForm<HeaderNavFormValues>({

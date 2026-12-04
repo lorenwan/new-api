@@ -139,6 +139,50 @@ func getLocalPricingSyncData() map[string]any {
 	return data
 }
 
+func getLocalPricingSyncDataForTenant(tenantID int, isDefault bool) (map[string]any, error) {
+	if isDefault || tenantID <= 0 {
+		return getLocalPricingSyncData(), nil
+	}
+	values, err := model.TenantPricingSyncOptions(tenantID, isDefault)
+	if err != nil {
+		return nil, err
+	}
+	data := map[string]any{
+		"model_ratio":                    values["ModelRatio"],
+		"completion_ratio":               values["CompletionRatio"],
+		"cache_ratio":                    values["CacheRatio"],
+		"create_cache_ratio":             values["CreateCacheRatio"],
+		"image_ratio":                    values["ImageRatio"],
+		"audio_ratio":                    values["AudioRatio"],
+		"audio_completion_ratio":         values["AudioCompletionRatio"],
+		"model_price":                    values["ModelPrice"],
+		billing_setting.BillingModeField: make(map[string]any),
+		billing_setting.BillingExprField: make(map[string]any),
+	}
+	modes := data[billing_setting.BillingModeField].(map[string]any)
+	exprs := data[billing_setting.BillingExprField].(map[string]any)
+	for name, mode := range values[billing_setting.BillingModeField] {
+		modes[name] = mode
+	}
+	for name, expr := range values[billing_setting.BillingExprField] {
+		exprs[name] = expr
+	}
+	for name, expr := range billing_setting.GetBuiltinBillingExprCopy() {
+		if _, hasMode := modes[name]; hasMode {
+			continue
+		}
+		if _, hasPrice := values["ModelPrice"][name]; hasPrice {
+			continue
+		}
+		if _, hasRatio := values["ModelRatio"][name]; hasRatio {
+			continue
+		}
+		modes[name] = billing_setting.BillingModeTieredExpr
+		exprs[name] = expr
+	}
+	return data, nil
+}
+
 // effectivePricingSyncData follows the billing engine's mode precedence. An
 // inactive expression and numeric settings covered by an active expression
 // are not separate prices and must not appear as synchronization differences.
@@ -223,6 +267,7 @@ func FetchUpstreamRatios(c *gin.Context) {
 		req.Timeout = defaultTimeoutSeconds
 	}
 
+	tenantID, isDefault := resolveCatalogTenant(c)
 	var upstreams []dto.UpstreamDTO
 
 	if len(req.Upstreams) > 0 {
@@ -240,7 +285,7 @@ func FetchUpstreamRatios(c *gin.Context) {
 		for _, id64 := range req.ChannelIDs {
 			intIds = append(intIds, int(id64))
 		}
-		dbChannels, err := model.GetChannelsByIds(intIds)
+		dbChannels, err := model.GetChannelsByIdsForTenant(tenantID, isDefault, intIds)
 		if err != nil {
 			logger.LogError(c.Request.Context(), common.LogText("failed to query channels: %s", err.Error()))
 			common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to query channels"))
@@ -573,7 +618,12 @@ func FetchUpstreamRatios(c *gin.Context) {
 	wg.Wait()
 	close(ch)
 
-	localData := effectivePricingSyncData(getLocalPricingSyncData())
+	rawLocalData, err := getLocalPricingSyncDataForTenant(tenantID, isDefault)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	localData := effectivePricingSyncData(rawLocalData)
 
 	var testResults []dto.TestResult
 	var successfulChannels []struct {
@@ -1129,7 +1179,8 @@ func convertModelsDevToRatioData(reader io.Reader) (map[string]any, error) {
 }
 
 func GetSyncableChannels(c *gin.Context) {
-	channels, err := model.GetAllChannels(0, 0, true, false)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	channels, err := model.GetAllChannelsForTenant(tenantID, isDefault, 0, 0, true, false)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,

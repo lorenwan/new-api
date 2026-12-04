@@ -14,23 +14,17 @@ import (
 )
 
 func GetAllRedemptions(c *gin.Context) {
-	pageInfo := common.GetPageQuery(c)
-	redemptions, total, err := model.GetAllRedemptions(pageInfo.GetStartIdx(), pageInfo.GetPageSize())
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(redemptions)
-	common.ApiSuccess(c, pageInfo)
-	return
+	listRedemptions(c, "", "")
 }
 
 func SearchRedemptions(c *gin.Context) {
-	keyword := c.Query("keyword")
-	status := c.Query("status")
+	listRedemptions(c, c.Query("keyword"), c.Query("status"))
+}
+
+func listRedemptions(c *gin.Context, keyword, status string) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	pageInfo := common.GetPageQuery(c)
-	redemptions, total, err := model.SearchRedemptions(keyword, status, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	redemptions, total, err := model.SearchRedemptions(tenantID, isDefault, keyword, status, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -47,7 +41,8 @@ func GetRedemption(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	redemption, err := model.GetRedemptionById(id)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	redemption, err := model.GetRedemptionById(tenantID, isDefault, id)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -96,10 +91,12 @@ func AddRedemption(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	tenantID, _ := resolveCatalogTenant(c)
 	var keys []string
 	for i := 0; i < redemption.Count; i++ {
 		key := common.GetUUID()
 		cleanRedemption := model.Redemption{
+			TenantID:    tenantID,
 			UserId:      c.GetInt("id"),
 			Name:        redemption.Name,
 			Key:         key,
@@ -130,7 +127,8 @@ func AddRedemption(c *gin.Context) {
 
 func DeleteRedemption(c *gin.Context) {
 	id, _ := strconv.Atoi(c.Param("id"))
-	err := model.DeleteRedemptionById(id)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	err := model.DeleteRedemptionById(tenantID, isDefault, id)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -150,7 +148,8 @@ func UpdateRedemption(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	cleanRedemption, err := model.GetRedemptionById(redemption.Id)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	cleanRedemption, err := model.GetRedemptionById(tenantID, isDefault, redemption.Id)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -190,7 +189,8 @@ func UpdateRedemption(c *gin.Context) {
 }
 
 func DeleteInvalidRedemption(c *gin.Context) {
-	rows, err := model.DeleteInvalidRedemptions()
+	tenantID, isDefault := resolveCatalogTenant(c)
+	rows, err := model.DeleteInvalidRedemptions(tenantID, isDefault)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -218,7 +218,8 @@ func DeleteRedemptionBatch(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	count, err := model.BatchDeleteRedemptions(request.Ids)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	count, err := model.BatchDeleteRedemptions(tenantID, isDefault, request.Ids)
 	if err != nil {
 		common.ApiError(c, err)
 		return

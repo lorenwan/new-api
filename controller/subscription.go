@@ -5,9 +5,10 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -29,13 +30,14 @@ type SubscriptionBalancePayRequest struct {
 // ---- User APIs ----
 
 func GetSubscriptionPlans(c *gin.Context) {
+	tenantID, _ := resolveCatalogTenant(c)
 	if !operation_setting.IsPaymentComplianceConfirmed() {
 		common.ApiSuccess(c, []SubscriptionPlanDTO{})
 		return
 	}
 
 	var plans []model.SubscriptionPlan
-	if err := model.DB.Where("enabled = ?", true).Order("sort_order desc, id desc").Find(&plans).Error; err != nil {
+	if err := model.SubscriptionTenantQuery(model.DB, tenantID).Where("enabled = ?", true).Order("sort_order desc, id desc").Find(&plans).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -50,20 +52,33 @@ func GetSubscriptionPlans(c *gin.Context) {
 }
 
 func GetSubscriptionSelf(c *gin.Context) {
+	tenantID, _ := resolveCatalogTenant(c)
 	userId := c.GetInt("id")
-	settingMap, _ := model.GetUserSetting(userId, false)
-	pref := common.NormalizeBillingPreference(settingMap.BillingPreference)
-
-	// Get all subscriptions (including expired)
-	allSubscriptions, err := model.GetAllUserSubscriptions(userId)
-	if err != nil {
-		allSubscriptions = []model.SubscriptionSummary{}
+	pref := ""
+	if _, ok := c.Get("tenant_scope"); ok {
+		var err error
+		pref, err = model.GetTenantUserBillingPreference(tenantID, userId)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	} else {
+		setting, err := model.GetUserSetting(userId, false)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		pref = common.NormalizeBillingPreference(setting.BillingPreference)
 	}
-
-	// Get active subscriptions for backward compatibility
-	activeSubscriptions, err := model.GetAllActiveUserSubscriptions(userId)
+	allSubscriptions, err := model.GetAllUserSubscriptions(userId, tenantID)
 	if err != nil {
-		activeSubscriptions = []model.SubscriptionSummary{}
+		common.ApiError(c, err)
+		return
+	}
+	activeSubscriptions, err := model.GetAllActiveUserSubscriptions(userId, tenantID)
+	if err != nil {
+		common.ApiError(c, err)
+		return
 	}
 
 	common.ApiSuccess(c, gin.H{
@@ -82,6 +97,16 @@ func UpdateSubscriptionPreference(c *gin.Context) {
 	}
 	pref := common.NormalizeBillingPreference(req.BillingPreference)
 
+	if value, ok := c.Get("tenant_scope"); ok {
+		scope := value.(middleware.TenantScope)
+		if err := model.UpdateTenantUserBillingPreference(scope.Tenant.ID, userId, pref); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		common.ApiSuccess(c, gin.H{"billing_preference": pref})
+		return
+	}
+
 	user, err := model.GetUserById(userId, true)
 	if err != nil {
 		common.ApiError(c, err)
@@ -97,6 +122,7 @@ func UpdateSubscriptionPreference(c *gin.Context) {
 }
 
 func SubscriptionRequestBalancePay(c *gin.Context) {
+	tenantID, _ := resolveCatalogTenant(c)
 	if !requirePaymentCompliance(c) {
 		return
 	}
@@ -108,7 +134,7 @@ func SubscriptionRequestBalancePay(c *gin.Context) {
 		return
 	}
 
-	if err := model.PurchaseSubscriptionWithBalance(userId, req.PlanId); err != nil {
+	if err := model.PurchaseSubscriptionWithBalance(userId, req.PlanId, tenantID); err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -118,8 +144,9 @@ func SubscriptionRequestBalancePay(c *gin.Context) {
 // ---- Admin APIs ----
 
 func AdminListSubscriptionPlans(c *gin.Context) {
+	tenantID, _ := resolveCatalogTenant(c)
 	var plans []model.SubscriptionPlan
-	if err := model.DB.Order("sort_order desc, id desc").Find(&plans).Error; err != nil {
+	if err := model.SubscriptionTenantQuery(model.DB, tenantID).Order("sort_order desc, id desc").Find(&plans).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -138,6 +165,7 @@ type AdminUpsertSubscriptionPlanRequest struct {
 }
 
 func AdminCreateSubscriptionPlan(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	if !requirePaymentCompliance(c) {
 		return
 	}
@@ -148,6 +176,7 @@ func AdminCreateSubscriptionPlan(c *gin.Context) {
 		return
 	}
 	req.Plan.Id = 0
+	req.Plan.TenantID = tenantID
 	if strings.TrimSpace(req.Plan.Title) == "" {
 		common.ApiErrorT(c, "Subscription plan title cannot be empty")
 		return
@@ -186,14 +215,14 @@ func AdminCreateSubscriptionPlan(c *gin.Context) {
 	}
 	req.Plan.UpgradeGroup = strings.TrimSpace(req.Plan.UpgradeGroup)
 	if req.Plan.UpgradeGroup != "" {
-		if _, ok := ratio_setting.GetGroupRatioCopy()[req.Plan.UpgradeGroup]; !ok {
+		if _, ok := service.GetGroupRatioCopyForTenant(tenantID, isDefault)[req.Plan.UpgradeGroup]; !ok {
 			common.ApiErrorT(c, "Upgrade group does not exist")
 			return
 		}
 	}
 	req.Plan.DowngradeGroup = strings.TrimSpace(req.Plan.DowngradeGroup)
 	if req.Plan.DowngradeGroup != "" {
-		if _, ok := ratio_setting.GetGroupRatioCopy()[req.Plan.DowngradeGroup]; !ok {
+		if _, ok := service.GetGroupRatioCopyForTenant(tenantID, isDefault)[req.Plan.DowngradeGroup]; !ok {
 			common.ApiErrorT(c, "Downgrade group does not exist")
 			return
 		}
@@ -213,6 +242,7 @@ func AdminCreateSubscriptionPlan(c *gin.Context) {
 }
 
 func AdminUpdateSubscriptionPlan(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	if !requirePaymentCompliance(c) {
 		return
 	}
@@ -260,14 +290,14 @@ func AdminUpdateSubscriptionPlan(c *gin.Context) {
 	}
 	req.Plan.UpgradeGroup = strings.TrimSpace(req.Plan.UpgradeGroup)
 	if req.Plan.UpgradeGroup != "" {
-		if _, ok := ratio_setting.GetGroupRatioCopy()[req.Plan.UpgradeGroup]; !ok {
+		if _, ok := service.GetGroupRatioCopyForTenant(tenantID, isDefault)[req.Plan.UpgradeGroup]; !ok {
 			common.ApiErrorT(c, "Upgrade group does not exist")
 			return
 		}
 	}
 	req.Plan.DowngradeGroup = strings.TrimSpace(req.Plan.DowngradeGroup)
 	if req.Plan.DowngradeGroup != "" {
-		if _, ok := ratio_setting.GetGroupRatioCopy()[req.Plan.DowngradeGroup]; !ok {
+		if _, ok := service.GetGroupRatioCopyForTenant(tenantID, isDefault)[req.Plan.DowngradeGroup]; !ok {
 			common.ApiErrorT(c, "Downgrade group does not exist")
 			return
 		}
@@ -278,6 +308,10 @@ func AdminUpdateSubscriptionPlan(c *gin.Context) {
 		return
 	}
 
+	if _, err := model.GetSubscriptionPlanById(id, tenantID); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	err := model.DB.Transaction(func(tx *gorm.DB) error {
 		// update plan (allow zero values updates with map)
 		updateMap := map[string]any{
@@ -307,7 +341,7 @@ func AdminUpdateSubscriptionPlan(c *gin.Context) {
 		if req.Plan.AllowWalletOverflow != nil {
 			updateMap["allow_wallet_overflow"] = *req.Plan.AllowWalletOverflow
 		}
-		if err := tx.Model(&model.SubscriptionPlan{}).Where("id = ?", id).Updates(updateMap).Error; err != nil {
+		if err := model.SubscriptionTenantQuery(tx.Model(&model.SubscriptionPlan{}), tenantID).Where("id = ?", id).Updates(updateMap).Error; err != nil {
 			return err
 		}
 		return nil
@@ -325,6 +359,7 @@ type AdminUpdateSubscriptionPlanStatusRequest struct {
 }
 
 func AdminUpdateSubscriptionPlanStatus(c *gin.Context) {
+	tenantID, _ := resolveCatalogTenant(c)
 	if !requirePaymentCompliance(c) {
 		return
 	}
@@ -339,7 +374,11 @@ func AdminUpdateSubscriptionPlanStatus(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	if err := model.DB.Model(&model.SubscriptionPlan{}).Where("id = ?", id).Update("enabled", *req.Enabled).Error; err != nil {
+	if _, err := model.GetSubscriptionPlanById(id, tenantID); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := model.SubscriptionTenantQuery(model.DB.Model(&model.SubscriptionPlan{}), tenantID).Where("id = ?", id).Update("enabled", *req.Enabled).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -353,6 +392,7 @@ type AdminBindSubscriptionRequest struct {
 }
 
 func AdminBindSubscription(c *gin.Context) {
+	tenantID, _ := resolveCatalogTenant(c)
 	if !requirePaymentCompliance(c) {
 		return
 	}
@@ -362,7 +402,7 @@ func AdminBindSubscription(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	msg, err := model.AdminBindSubscription(req.UserId, req.PlanId, "")
+	msg, err := model.AdminBindSubscription(req.UserId, req.PlanId, "", tenantID)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -385,12 +425,13 @@ func subscriptionChangeSuccess(c *gin.Context, notice *common.Message) {
 // ---- Admin: user subscription management ----
 
 func AdminListUserSubscriptions(c *gin.Context) {
+	tenantID, _ := resolveCatalogTenant(c)
 	userId, _ := strconv.Atoi(c.Param("id"))
 	if userId <= 0 {
 		common.ApiErrorT(c, "Invalid user ID")
 		return
 	}
-	subs, err := model.GetAllUserSubscriptions(userId)
+	subs, err := model.GetAllUserSubscriptions(userId, tenantID)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -429,6 +470,7 @@ func recordSubscriptionResetUserLogs(c *gin.Context, result *model.SubscriptionR
 
 // AdminCreateUserSubscription creates a new user subscription from a plan (no payment).
 func AdminCreateUserSubscription(c *gin.Context) {
+	tenantID, _ := resolveCatalogTenant(c)
 	if !requirePaymentCompliance(c) {
 		return
 	}
@@ -443,7 +485,7 @@ func AdminCreateUserSubscription(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	msg, err := model.AdminBindSubscription(userId, req.PlanId, "")
+	msg, err := model.AdminBindSubscription(userId, req.PlanId, "", tenantID)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -452,6 +494,7 @@ func AdminCreateUserSubscription(c *gin.Context) {
 }
 
 func AdminResetUserSubscriptionsByPlan(c *gin.Context) {
+	tenantID, _ := resolveCatalogTenant(c)
 	userId, _ := strconv.Atoi(c.Param("id"))
 	if userId <= 0 {
 		common.ApiErrorT(c, "Invalid user ID")
@@ -467,7 +510,7 @@ func AdminResetUserSubscriptionsByPlan(c *gin.Context) {
 		return
 	}
 	advanceResetTime := resolveAdvanceResetTime(req.AdvanceResetTime)
-	result, err := model.AdminResetUserSubscriptionsByPlan(userId, req.PlanId, advanceResetTime)
+	result, err := model.AdminResetUserSubscriptionsByPlan(userId, req.PlanId, advanceResetTime, tenantID)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -485,6 +528,7 @@ func AdminResetUserSubscriptionsByPlan(c *gin.Context) {
 }
 
 func AdminResetPlanSubscriptions(c *gin.Context) {
+	tenantID, _ := resolveCatalogTenant(c)
 	planId, _ := strconv.Atoi(c.Param("id"))
 	if planId <= 0 {
 		common.ApiErrorT(c, "Invalid ID")
@@ -496,7 +540,7 @@ func AdminResetPlanSubscriptions(c *gin.Context) {
 		return
 	}
 	advanceResetTime := resolveAdvanceResetTime(req.AdvanceResetTime)
-	result, err := model.AdminResetPlanSubscriptions(planId, advanceResetTime)
+	result, err := model.AdminResetPlanSubscriptions(planId, advanceResetTime, tenantID)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -516,12 +560,13 @@ func AdminResetPlanSubscriptions(c *gin.Context) {
 
 // AdminInvalidateUserSubscription cancels a user subscription immediately.
 func AdminInvalidateUserSubscription(c *gin.Context) {
+	tenantID, _ := resolveCatalogTenant(c)
 	subId, _ := strconv.Atoi(c.Param("id"))
 	if subId <= 0 {
 		common.ApiErrorT(c, "Invalid subscription ID")
 		return
 	}
-	msg, err := model.AdminInvalidateUserSubscription(subId)
+	msg, err := model.AdminInvalidateUserSubscription(subId, tenantID)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -531,12 +576,13 @@ func AdminInvalidateUserSubscription(c *gin.Context) {
 
 // AdminDeleteUserSubscription hard-deletes a user subscription.
 func AdminDeleteUserSubscription(c *gin.Context) {
+	tenantID, _ := resolveCatalogTenant(c)
 	subId, _ := strconv.Atoi(c.Param("id"))
 	if subId <= 0 {
 		common.ApiErrorT(c, "Invalid subscription ID")
 		return
 	}
-	msg, err := model.AdminDeleteUserSubscription(subId)
+	msg, err := model.AdminDeleteUserSubscription(subId, tenantID)
 	if err != nil {
 		common.ApiError(c, err)
 		return

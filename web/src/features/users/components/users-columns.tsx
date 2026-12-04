@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { ColumnDef } from '@tanstack/react-table'
+import type { ColumnDef, Row } from '@tanstack/react-table'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -292,7 +292,9 @@ export function useUsersColumns(): ColumnDef<User>[] {
       {
         id: 'actions',
         header: () => t('Actions'),
-        cell: ({ row }) => <DataTableRowActions row={row} />,
+        cell: ({ row }: { row: Row<User> }) => (
+          <DataTableRowActions row={row} />
+        ),
         meta: { pinned: 'right' as const },
       },
     ],

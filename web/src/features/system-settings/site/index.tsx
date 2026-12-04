@@ -16,7 +16,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useParams, useSearch } from '@tanstack/react-router'
+
 import { SettingsPage } from '../components/settings-page'
+import { isTenantSettingsSectionPath } from '../option-scope'
 import type { SiteSettings } from '../types'
 import {
   SITE_DEFAULT_SECTION,
@@ -41,8 +44,17 @@ const defaultSiteSettings: SiteSettings = {
 }
 
 export function SiteSettings() {
+  const { section } = useParams({
+    from: '/_authenticated/system-settings/site/$section',
+  })
+  const { tenant } = useSearch({ strict: false })
   return (
     <SettingsPage
+      tenant={
+        isTenantSettingsSectionPath(`/system-settings/site/${section}`)
+          ? tenant
+          : undefined
+      }
       routePath='/_authenticated/system-settings/site/$section'
       defaultSettings={defaultSiteSettings}
       defaultSection={SITE_DEFAULT_SECTION}

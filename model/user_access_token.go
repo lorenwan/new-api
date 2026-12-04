@@ -40,7 +40,8 @@ var legacyAccessTokenRetireAt atomic.Int64
 // token_ref.
 type UserAccessToken struct {
 	Id         int    `json:"id"`
-	UserId     int    `json:"-" gorm:"index"`
+	UserId     int    `json:"-" gorm:"index;index:idx_user_access_token_user_tenant,priority:1"`
+	TenantID   int    `json:"tenant_id,omitempty" gorm:"not null;default:0;index:idx_user_access_token_user_tenant,priority:2"`
 	Name       string `json:"name" gorm:"type:varchar(64)"`
 	TokenHash  string `json:"token_ref" gorm:"type:varchar(64);uniqueIndex"`
 	TokenHint  string `json:"token_hint" gorm:"type:varchar(8)"`
@@ -162,6 +163,25 @@ func UpdateUserAccessToken(userID, id int, name string, scopes []string) (*UserA
 		return nil, err
 	}
 	return token, nil
+}
+
+// ResolveAccessTokenTenant returns the tenant bound to token, falling back to the
+// default tenant for legacy rows with TenantID == 0.
+func ResolveAccessTokenTenant(db *gorm.DB, token *UserAccessToken) (Tenant, bool, error) {
+	if db == nil {
+		db = DB
+	}
+	var tenant Tenant
+	if token == nil || token.TenantID <= 0 {
+		if err := db.Where("slug = ?", "default").First(&tenant).Error; err != nil {
+			return Tenant{}, false, err
+		}
+		return tenant, true, nil
+	}
+	if err := db.First(&tenant, token.TenantID).Error; err != nil {
+		return Tenant{}, false, err
+	}
+	return tenant, tenant.Slug == "default", nil
 }
 
 // DeleteUserAccessToken hard-deletes one token owned by userID and returns the

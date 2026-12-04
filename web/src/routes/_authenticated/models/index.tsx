@@ -35,6 +35,7 @@ export const Route = createFileRoute('/_authenticated/models/')({
     throw redirect({
       to: '/models/$section',
       params: { section: MODELS_DEFAULT_SECTION },
+      search: (prev) => (prev.tenant ? { tenant: prev.tenant } : {}),
     })
   },
 })

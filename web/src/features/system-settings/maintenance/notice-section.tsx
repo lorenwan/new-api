@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
+import { useSearch } from '@tanstack/react-router'
 import { useEffect } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -49,7 +50,8 @@ type NoticeSectionProps = {
 
 export function NoticeSection({ defaultValue }: NoticeSectionProps) {
   const { t } = useTranslation()
-  const updateOption = useUpdateOption()
+  const { tenant } = useSearch({ strict: false })
+  const updateOption = useUpdateOption(tenant)
   const form = useForm<NoticeFormValues>({
     resolver: zodResolver(noticeSchema),
     defaultValues: {

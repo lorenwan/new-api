@@ -40,7 +40,7 @@ func setupAccessTokenAudit(t *testing.T) (*model.User, string) {
 	require.NoError(t, err)
 	require.NoError(t, i18n.Init())
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Log{}, &model.AuditLog{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.UserAccessToken{}, &model.Option{},
-		&model.AuthFlow{}, &model.TwoFA{}, &model.TwoFABackupCode{}, &model.PasskeyCredential{}, &model.UserOAuthBinding{}))
+		&model.AuthFlow{}, &model.TwoFA{}, &model.TwoFABackupCode{}, &model.PasskeyCredential{}, &model.UserOAuthBinding{}, &model.Tenant{}, &model.TenantMembership{}))
 	model.DB, model.LOG_DB = db, db
 	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
 	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
@@ -57,6 +57,9 @@ func setupAccessTokenAudit(t *testing.T) (*model.User, string) {
 	token := "legacy-opaque-token"
 	user := &model.User{Username: "audit-owner", Password: "placeholder", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, Group: "default", AccessToken: &token, AuthVersion: 1, AffCode: "audit-owner"}
 	require.NoError(t, db.Create(user).Error)
+	tenant := model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&tenant).Error)
+	require.NoError(t, db.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: user.Id, Role: user.Role, Group: user.Group, Status: common.UserStatusEnabled}).Error)
 	return user, token
 }
 
@@ -217,6 +220,9 @@ func TestAccessTokenLifecycleAndLateRequests(t *testing.T) {
 	// A token id only resolves among the caller's own tokens.
 	other := &model.User{Username: "audit-other", Password: "placeholder", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "audit-other"}
 	require.NoError(t, model.DB.Create(other).Error)
+	var tenant model.Tenant
+	require.NoError(t, model.DB.Where("slug = ?", "default").First(&tenant).Error)
+	require.NoError(t, model.DB.Create(&model.TenantMembership{TenantID: tenant.ID, UserID: other.Id, Role: other.Role, Group: other.Group, Status: common.UserStatusEnabled}).Error)
 	otherRaw, otherToken := createScopedAccessToken(t, other.Id, 0, "profile:read")
 	otherProof := issueAccessTokenRevokeProof(t, identity, service.AccessTokenRevokeContext{TokenID: otherToken.Id})
 	response = accessTokenRequest(router, "DELETE", fmt.Sprintf("/api/user/access_tokens/%d", otherToken.Id), browser, otherProof, "")
@@ -293,6 +299,7 @@ func TestAccessTokenLifecycleAndLateRequests(t *testing.T) {
 func TestAccessTokenScopeDictionaryIgnoresTheViewersGrants(t *testing.T) {
 	user, _ := setupAccessTokenAudit(t)
 	require.NoError(t, model.DB.Model(user).Update("role", common.RoleCommonUser).Error)
+	require.NoError(t, model.DB.Model(&model.TenantMembership{}).Where("user_id = ?", user.Id).Update("role", common.RoleCommonUser).Error)
 	router := newAccessTokenTestRouter()
 	_, browser := createAccessTokenTestSession(t, user.Id, "dictionary-session")
 	response := accessTokenRequest(router, "GET", "/api/user/access_tokens/scopes", browser, "", "")
@@ -354,6 +361,7 @@ func TestAccessTokenCreationChecksGrantBeforeConsumingProof(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			require.NoError(t, model.DB.Model(user).Update("role", test.role).Error)
+			require.NoError(t, model.DB.Model(&model.TenantMembership{}).Where("user_id = ?", user.Id).Update("role", test.role).Error)
 			proof := issueAccessTokenGenerateProof(t, identity, test.proofExpiry, test.proofScopes...)
 			response := accessTokenRequest(router, "POST", "/api/user/access_tokens", browser, proof, test.body)
 			assert.Equal(t, test.status, response.Code)
@@ -368,6 +376,7 @@ func TestAccessTokenCreationChecksGrantBeforeConsumingProof(t *testing.T) {
 	assert.Empty(t, tokens)
 
 	require.NoError(t, model.DB.Model(user).Update("role", common.RoleAdminUser).Error)
+	require.NoError(t, model.DB.Model(&model.TenantMembership{}).Where("user_id = ?", user.Id).Update("role", common.RoleAdminUser).Error)
 	proof := issueAccessTokenGenerateProof(t, identity, 0, "usage:read", "profile:read")
 	response = accessTokenRequest(router, "POST", "/api/user/access_tokens", browser, proof, `{"name":" ci ","scopes":["profile:read","usage:read","profile:read"],"expires_at":0}`)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
@@ -1223,6 +1232,7 @@ func TestIndependentAuditLogStores(t *testing.T) {
 					assert.NotContains(t, strings.ToUpper(create), "TTL")
 					require.NoError(t, model.LOG_DB.Raw("SHOW CREATE TABLE logs").Scan(&create).Error)
 					assert.Contains(t, strings.ToUpper(create), "TTL")
+					assert.Contains(t, create, "tenant_id")
 				}
 			})
 		}

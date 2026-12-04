@@ -26,6 +26,27 @@ import (
 
 var stripeAdaptor = &StripeAdaptor{}
 
+var stripeSessionCreator = func(apiSecret string, params *stripe.CheckoutSessionParams) (string, error) {
+	client := &session.Client{
+		B:   stripe.GetBackend(stripe.APIBackend),
+		Key: apiSecret,
+	}
+	result, err := client.New(params)
+	if err != nil {
+		return "", err
+	}
+	return result.URL, nil
+}
+
+// SetStripeSessionCreatorForTest swaps stripeSessionCreator during tests and returns a cleanup callback.
+func SetStripeSessionCreatorForTest(fn func(apiSecret string, params *stripe.CheckoutSessionParams) (string, error)) func() {
+	prev := stripeSessionCreator
+	stripeSessionCreator = fn
+	return func() {
+		stripeSessionCreator = prev
+	}
+}
+
 // StripePayRequest represents a payment request for Stripe checkout.
 type StripePayRequest struct {
 	// Amount is the quantity of units to purchase.
@@ -44,8 +65,15 @@ type StripeAdaptor struct {
 }
 
 func (*StripeAdaptor) RequestAmount(c *gin.Context, req *StripePayRequest) {
-	if req.Amount < getStripeMinTopup() {
-		paymentError(c, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": getStripeMinTopup()}))
+	tenantID, isDefault := resolveCatalogTenant(c)
+	stripeSettings, err := model.GetTenantStripeSettings(tenantID, isDefault)
+	if err != nil {
+		paymentError(c, common.NewMessage("Payment information has not been configured by administrator"))
+		return
+	}
+	minTopup := getStripeMinTopupForSettings(stripeSettings)
+	if req.Amount < minTopup {
+		paymentError(c, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": minTopup}))
 		return
 	}
 	if req.Amount > 10000 {
@@ -53,15 +81,16 @@ func (*StripeAdaptor) RequestAmount(c *gin.Context, req *StripePayRequest) {
 		return
 	}
 	id := c.GetInt("id")
-	group, err := model.GetUserGroup(id, true)
+	group, err := resolveUserGroupForTopUp(c, id, tenantID, isDefault)
 	if err != nil {
 		paymentError(c, common.NewMessage("Failed to get the user group"))
 		return
 	}
-	if rejectInvalidCreditedQuota(c, id, getStripeCreditedQuota(req.Amount, group)) {
+	creditedQuota := getStripeCreditedQuotaForSettings(req.Amount, group, stripeSettings)
+	if rejectInvalidCreditedQuotaForTenant(c, tenantID, isDefault, id, creditedQuota) {
 		return
 	}
-	payMoney := getStripePayMoney(float64(req.Amount), group)
+	payMoney := getStripePayMoneyForSettings(float64(req.Amount), group, stripeSettings)
 	if payMoney <= 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
@@ -74,8 +103,15 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 		paymentError(c, common.NewMessage("Unsupported payment channel"))
 		return
 	}
-	if req.Amount < getStripeMinTopup() {
-		common.ApiErrorStatus(c, http.StatusOK, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": getStripeMinTopup()}), gin.H{"data": 10})
+	tenantID, isDefault := resolveCatalogTenant(c)
+	stripeSettings, err := model.GetTenantStripeSettings(tenantID, isDefault)
+	if err != nil {
+		paymentError(c, common.NewMessage("Payment information has not been configured by administrator"))
+		return
+	}
+	minTopup := getStripeMinTopupForSettings(stripeSettings)
+	if req.Amount < minTopup {
+		common.ApiErrorStatus(c, http.StatusOK, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": minTopup}), gin.H{"data": 10})
 		return
 	}
 	if req.Amount > 10000 {
@@ -99,40 +135,74 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 		paymentError(c, common.NewMessage("User does not exist"))
 		return
 	}
-	chargedMoney := GetChargedAmount(float64(req.Amount), *user)
-	if rejectInvalidCreditedQuota(c, id,
+	group, err := resolveUserGroupForTopUp(c, id, tenantID, isDefault)
+	if err != nil {
+		paymentError(c, common.NewMessage("Failed to get the user group"))
+		return
+	}
+	chargedMoney := getChargedAmountForSettings(float64(req.Amount), group, stripeSettings)
+	if rejectInvalidCreditedQuotaForTenant(c, tenantID, isDefault, id,
 		decimal.NewFromFloat(chargedMoney).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
 	) {
 		return
 	}
 
+	var merchantID int
+	if tenantID > 0 {
+		cfgJSON, marshalErr := model.MarshalStripeMerchantConfig(stripeSettings.StripeMerchantConfig)
+		if marshalErr != nil {
+			paymentError(c, common.NewMessage("Payment information has not been configured by administrator"))
+			return
+		}
+		merchant, merchantErr := model.EnsureActiveTenantPaymentMerchant(tenantID, model.PaymentProviderStripe, model.MerchantEnvLive, cfgJSON)
+		if merchantErr != nil {
+			paymentError(c, common.NewMessage("Failed to create order"))
+			return
+		}
+		merchantID = merchant.ID
+	}
+
 	reference := fmt.Sprintf("new-api-ref-%d-%d-%s", user.Id, time.Now().UnixMilli(), randstr.String(4))
 	referenceId := "ref_" + common.Sha1([]byte(reference))
 
-	payLink, err := genStripeLink(referenceId, user.StripeCustomer, user.Email, req.Amount, req.SuccessURL, req.CancelURL)
+	stripeCustomer := ""
+	if isDefault {
+		stripeCustomer = user.StripeCustomer
+	}
+	successURL := req.SuccessURL
+	if successURL == "" {
+		successURL = tenantPaymentReturnPath(c, "/usage-logs")
+	}
+	cancelURL := req.CancelURL
+	if cancelURL == "" {
+		cancelURL = tenantPaymentReturnPath(c, "/wallet")
+	}
+	payLink, err := genStripeLinkForConfig(stripeSettings, referenceId, stripeCustomer, user.Email, req.Amount, successURL, cancelURL)
 	if err != nil {
-		logger.LogError(c.Request.Context(), common.LogText("Stripe failed to create Checkout Session user_id=%d trade_no=%s amount=%d error=%q", id, referenceId, req.Amount, err.Error()))
+		logger.LogError(c.Request.Context(), common.LogText("Stripe failed to create Checkout Session tenant_id=%d user_id=%d trade_no=%s amount=%d error=%q", tenantID, id, referenceId, req.Amount, err.Error()))
 		paymentError(c, common.NewMessage("Failed to start payment"))
 		return
 	}
 
 	topUp := &model.TopUp{
-		UserId:          id,
-		Amount:          req.Amount,
-		Money:           chargedMoney,
-		TradeNo:         referenceId,
-		PaymentMethod:   model.PaymentMethodStripe,
-		PaymentProvider: model.PaymentProviderStripe,
-		CreateTime:      time.Now().Unix(),
-		Status:          common.TopUpStatusPending,
+		TenantID:          tenantID,
+		PaymentMerchantID: merchantID,
+		UserId:            id,
+		Amount:            req.Amount,
+		Money:             chargedMoney,
+		TradeNo:           referenceId,
+		PaymentMethod:     model.PaymentMethodStripe,
+		PaymentProvider:   model.PaymentProviderStripe,
+		CreateTime:        time.Now().Unix(),
+		Status:            common.TopUpStatusPending,
 	}
 	err = topUp.Insert()
 	if err != nil {
-		logger.LogError(c.Request.Context(), common.LogText("Stripe failed to create top-up order user_id=%d trade_no=%s amount=%d error=%q", id, referenceId, req.Amount, err.Error()))
+		logger.LogError(c.Request.Context(), common.LogText("Stripe failed to create top-up order tenant_id=%d user_id=%d trade_no=%s amount=%d error=%q", tenantID, id, referenceId, req.Amount, err.Error()))
 		paymentError(c, common.NewMessage("Failed to create order"))
 		return
 	}
-	logger.LogInfo(c.Request.Context(), common.LogText("Stripe top-up order created user_id=%d trade_no=%s amount=%d money=%.2f", id, referenceId, req.Amount, chargedMoney))
+	logger.LogInfo(c.Request.Context(), common.LogText("Stripe top-up order created tenant_id=%d merchant_id=%d user_id=%d trade_no=%s amount=%d money=%.2f", tenantID, merchantID, id, referenceId, req.Amount, chargedMoney))
 	c.JSON(http.StatusOK, gin.H{
 		"message": "success",
 		"data": gin.H{
@@ -161,6 +231,90 @@ func RequestStripePay(c *gin.Context) {
 	stripeAdaptor.RequestPay(c, &req)
 }
 
+func extractStripeReferenceFromPayload(payload []byte) string {
+	var envelope struct {
+		Data struct {
+			Object struct {
+				ClientReferenceID string `json:"client_reference_id"`
+			} `json:"object"`
+		} `json:"data"`
+	}
+	if err := common.Unmarshal(payload, &envelope); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(envelope.Data.Object.ClientReferenceID)
+}
+
+func resolveLegacyStripeFallbackSecret(payload []byte) (string, int) {
+	refID := extractStripeReferenceFromPayload(payload)
+	if refID == "" || model.DB == nil {
+		return "", 0
+	}
+	var orderTenantID int
+	var orderMerchantID int
+	var orderProvider string
+	if topUp := model.GetTopUpByTradeNo(refID); topUp != nil {
+		orderTenantID = topUp.TenantID
+		orderMerchantID = topUp.PaymentMerchantID
+		orderProvider = topUp.PaymentProvider
+	} else if subOrder := model.GetSubscriptionOrderByTradeNo(refID); subOrder != nil {
+		orderTenantID = subOrder.TenantID
+		orderMerchantID = subOrder.PaymentMerchantID
+		orderProvider = subOrder.PaymentProvider
+	} else {
+		return "", 0
+	}
+	if orderMerchantID <= 0 || orderProvider != model.PaymentProviderStripe {
+		return "", 0
+	}
+	defaultID, isDefault := model.ResolveTenantFilterTarget(model.DB, orderTenantID)
+	if !isDefault && !(orderTenantID == 0 || (defaultID > 0 && orderTenantID == defaultID)) {
+		return "", 0
+	}
+	if orderTenantID > 0 && defaultID > 0 && orderTenantID != defaultID {
+		return "", 0
+	}
+	merchant, err := model.GetTenantPaymentMerchantByID(orderMerchantID)
+	if err != nil || merchant.Provider != model.PaymentProviderStripe {
+		return "", 0
+	}
+	if merchant.Status != model.MerchantStatusActive && merchant.Status != model.MerchantStatusRotated {
+		return "", 0
+	}
+	cfg, err := model.ParseStripeMerchantConfig(merchant.Config)
+	if err != nil || strings.TrimSpace(cfg.WebhookSecret) == "" {
+		return "", 0
+	}
+	return cfg.WebhookSecret, merchant.ID
+}
+
+func handleTenantStripeWebhook(c *gin.Context, merchant *model.TenantPaymentMerchant) {
+	ctx := c.Request.Context()
+	cfg, err := model.ParseStripeMerchantConfig(merchant.Config)
+	if err != nil || strings.TrimSpace(cfg.WebhookSecret) == "" {
+		logger.LogWarn(ctx, common.LogText("Tenant Stripe webhook invalid merchant config merchant_id=%d tenant_id=%d", merchant.ID, merchant.TenantID))
+		c.AbortWithStatus(http.StatusForbidden)
+		return
+	}
+	payload, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		logger.LogError(ctx, common.LogText("Tenant Stripe webhook failed to read request body merchant_id=%d error=%q", merchant.ID, err.Error()))
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return
+	}
+	signature := c.GetHeader("Stripe-Signature")
+	event, err := webhook.ConstructEventWithOptions(payload, signature, cfg.WebhookSecret, webhook.ConstructEventOptions{
+		IgnoreAPIVersionMismatch: true,
+	})
+	if err != nil {
+		logger.LogWarn(ctx, common.LogText("Tenant Stripe webhook signature verification failed merchant_id=%d tenant_id=%d client_ip=%s error=%q", merchant.ID, merchant.TenantID, c.ClientIP(), err.Error()))
+		c.AbortWithStatus(http.StatusBadRequest)
+		return
+	}
+	status := processStripeWebhookEvent(ctx, event, c.ClientIP(), merchant.TenantID, merchant.ID, false)
+	c.Status(status)
+}
+
 func StripeWebhook(c *gin.Context) {
 	ctx := c.Request.Context()
 	if !isStripeWebhookEnabled() {
@@ -177,10 +331,22 @@ func StripeWebhook(c *gin.Context) {
 	}
 
 	signature := c.GetHeader("Stripe-Signature")
-	logger.LogInfo(ctx, common.LogText("Stripe webhook received request path=%q client_ip=%s signature=%q body=%q", c.Request.RequestURI, c.ClientIP(), signature, string(payload)))
+	logger.LogInfo(ctx, common.LogText("Stripe webhook received request path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
+	var verifiedMerchantID int
 	event, err := webhook.ConstructEventWithOptions(payload, signature, setting.StripeWebhookSecret, webhook.ConstructEventOptions{
 		IgnoreAPIVersionMismatch: true,
 	})
+	if err != nil {
+		if fallbackSecret, fallbackMerchantID := resolveLegacyStripeFallbackSecret(payload); fallbackSecret != "" {
+			if fallbackEvent, fallbackErr := webhook.ConstructEventWithOptions(payload, signature, fallbackSecret, webhook.ConstructEventOptions{
+				IgnoreAPIVersionMismatch: true,
+			}); fallbackErr == nil {
+				event = fallbackEvent
+				err = nil
+				verifiedMerchantID = fallbackMerchantID
+			}
+		}
+	}
 
 	if err != nil {
 		logger.LogWarn(ctx, common.LogText("Stripe webhook signature verification failed path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), err.Error()))
@@ -190,93 +356,80 @@ func StripeWebhook(c *gin.Context) {
 
 	callerIp := c.ClientIP()
 	logger.LogInfo(ctx, common.LogText("Stripe webhook signature verified event_type=%s client_ip=%s path=%q", string(event.Type), callerIp, c.Request.RequestURI))
-	switch event.Type {
-	case stripe.EventTypeCheckoutSessionCompleted:
-		sessionCompleted(ctx, event, callerIp)
-	case stripe.EventTypeCheckoutSessionExpired:
-		sessionExpired(ctx, event)
-	case stripe.EventTypeCheckoutSessionAsyncPaymentSucceeded:
-		sessionAsyncPaymentSucceeded(ctx, event, callerIp)
-	case stripe.EventTypeCheckoutSessionAsyncPaymentFailed:
-		sessionAsyncPaymentFailed(ctx, event, callerIp)
-	default:
-		logger.LogInfo(ctx, common.LogText("Stripe webhook ignored event event_type=%s client_ip=%s", string(event.Type), callerIp))
-	}
-
-	c.Status(http.StatusOK)
+	status := processStripeWebhookEvent(ctx, event, callerIp, 0, verifiedMerchantID, true)
+	c.Status(status)
 }
 
-func sessionCompleted(ctx context.Context, event stripe.Event, callerIp string) {
+func processStripeWebhookEvent(ctx context.Context, event stripe.Event, callerIp string, expectedTenantID int, expectedMerchantID int, legacyCallback bool) int {
+	switch event.Type {
+	case stripe.EventTypeCheckoutSessionCompleted:
+		return sessionCompletedForScope(ctx, event, callerIp, expectedTenantID, expectedMerchantID, legacyCallback)
+	case stripe.EventTypeCheckoutSessionExpired:
+		return sessionExpiredForScope(ctx, event, expectedTenantID, expectedMerchantID, legacyCallback)
+	case stripe.EventTypeCheckoutSessionAsyncPaymentSucceeded:
+		return sessionAsyncPaymentSucceededForScope(ctx, event, callerIp, expectedTenantID, expectedMerchantID, legacyCallback)
+	case stripe.EventTypeCheckoutSessionAsyncPaymentFailed:
+		return sessionAsyncPaymentFailedForScope(ctx, event, callerIp, expectedTenantID, expectedMerchantID, legacyCallback)
+	default:
+		logger.LogInfo(ctx, common.LogText("Stripe webhook ignored event event_type=%s client_ip=%s", string(event.Type), callerIp))
+		return http.StatusOK
+	}
+}
+
+func sessionCompletedForScope(ctx context.Context, event stripe.Event, callerIp string, expectedTenantID, expectedMerchantID int, legacyCallback bool) int {
 	customerId := event.GetObjectValue("customer")
 	referenceId := event.GetObjectValue("client_reference_id")
 	status := event.GetObjectValue("status")
 	if "complete" != status {
 		logger.LogWarn(ctx, common.LogText("Stripe checkout.completed has unexpected status, ignored trade_no=%s status=%s client_ip=%s", referenceId, status, callerIp))
-		return
+		return http.StatusOK
 	}
 
 	paymentStatus := event.GetObjectValue("payment_status")
 	if paymentStatus != "paid" {
 		logger.LogInfo(ctx, common.LogText("Stripe Checkout payment not completed, waiting for async result trade_no=%s payment_status=%s client_ip=%s", referenceId, paymentStatus, callerIp))
-		return
+		return http.StatusOK
 	}
 
-	fulfillOrder(ctx, event, referenceId, customerId, callerIp)
+	return fulfillOrderForScope(ctx, event, referenceId, customerId, callerIp, expectedTenantID, expectedMerchantID, legacyCallback)
 }
 
-// sessionAsyncPaymentSucceeded handles delayed payment methods (bank transfer, SEPA, etc.)
-// that confirm payment after the checkout session completes.
-func sessionAsyncPaymentSucceeded(ctx context.Context, event stripe.Event, callerIp string) {
+func sessionAsyncPaymentSucceededForScope(ctx context.Context, event stripe.Event, callerIp string, expectedTenantID, expectedMerchantID int, legacyCallback bool) int {
 	customerId := event.GetObjectValue("customer")
 	referenceId := event.GetObjectValue("client_reference_id")
 	logger.LogInfo(ctx, common.LogText("Stripe async payment succeeded trade_no=%s client_ip=%s", referenceId, callerIp))
-
-	fulfillOrder(ctx, event, referenceId, customerId, callerIp)
+	return fulfillOrderForScope(ctx, event, referenceId, customerId, callerIp, expectedTenantID, expectedMerchantID, legacyCallback)
 }
 
-// sessionAsyncPaymentFailed marks orders as failed when delayed payment methods
-// ultimately fail (e.g. bank transfer not received, SEPA rejected).
-func sessionAsyncPaymentFailed(ctx context.Context, event stripe.Event, callerIp string) {
+func sessionAsyncPaymentFailedForScope(ctx context.Context, event stripe.Event, callerIp string, expectedTenantID, expectedMerchantID int, legacyCallback bool) int {
 	referenceId := event.GetObjectValue("client_reference_id")
 	logger.LogWarn(ctx, common.LogText("Stripe async payment failed trade_no=%s client_ip=%s", referenceId, callerIp))
 
 	if len(referenceId) == 0 {
 		logger.LogWarn(ctx, common.LogText("Stripe async payment failed event missing order number client_ip=%s", callerIp))
-		return
+		return http.StatusOK
 	}
 
 	LockOrder(referenceId)
 	defer UnlockOrder(referenceId)
 
-	topUp := model.GetTopUpByTradeNo(referenceId)
-	if topUp == nil {
-		logger.LogWarn(ctx, common.LogText("Stripe async payment failed but local order not found trade_no=%s client_ip=%s", referenceId, callerIp))
-		return
+	err := model.UpdatePendingTopUpStatusForScope(referenceId, model.PaymentProviderStripe, common.TopUpStatusFailed, expectedTenantID, expectedMerchantID, legacyCallback)
+	if errors.Is(err, model.ErrPaymentTenantMismatch) || errors.Is(err, model.ErrPaymentMerchantMismatch) {
+		return http.StatusForbidden
 	}
-
-	if topUp.PaymentProvider != model.PaymentProviderStripe {
-		logger.LogWarn(ctx, common.LogText("Stripe async payment failed but order payment gateway mismatch trade_no=%s payment_provider=%s client_ip=%s", referenceId, topUp.PaymentProvider, callerIp))
-		return
-	}
-
-	if topUp.Status != common.TopUpStatusPending {
-		logger.LogInfo(ctx, common.LogText("Stripe async payment failed but order not pending, ignored trade_no=%s status=%s client_ip=%s", referenceId, topUp.Status, callerIp))
-		return
-	}
-
-	topUp.Status = common.TopUpStatusFailed
-	if err := topUp.Update(); err != nil {
-		logger.LogError(ctx, common.LogText("Stripe failed to mark top-up order as failed trade_no=%s client_ip=%s error=%q", referenceId, callerIp, err.Error()))
-		return
+	if err != nil {
+		logger.LogWarn(ctx, common.LogText("Stripe async payment failed ignored trade_no=%s client_ip=%s reason=%q", referenceId, callerIp, err.Error()))
+		return http.StatusOK
 	}
 	logger.LogInfo(ctx, common.LogText("Stripe top-up order marked as failed trade_no=%s client_ip=%s", referenceId, callerIp))
+	return http.StatusOK
 }
 
-// fulfillOrder is the shared logic for crediting quota after payment is confirmed.
-func fulfillOrder(ctx context.Context, event stripe.Event, referenceId string, customerId string, callerIp string) {
+// fulfillOrderForScope is the shared logic for crediting quota after payment is confirmed.
+func fulfillOrderForScope(ctx context.Context, event stripe.Event, referenceId string, customerId string, callerIp string, expectedTenantID int, expectedMerchantID int, legacyCallback bool) int {
 	if len(referenceId) == 0 {
 		logger.LogWarn(ctx, common.LogText("Stripe order completion missing order number client_ip=%s", callerIp))
-		return
+		return http.StatusOK
 	}
 
 	LockOrder(referenceId)
@@ -287,82 +440,94 @@ func fulfillOrder(ctx context.Context, event stripe.Event, referenceId string, c
 		"currency":     strings.ToUpper(event.GetObjectValue("currency")),
 		"event_type":   string(event.Type),
 	}
-	if err := model.CompleteSubscriptionOrder(referenceId, common.GetJsonString(payload), model.PaymentProviderStripe, ""); err == nil {
-		logger.LogInfo(ctx, common.LogText("Stripe subscription order processed trade_no=%s event_type=%s client_ip=%s", referenceId, string(event.Type), callerIp))
-		return
-	} else if err != nil && !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
+	if err := model.CompleteSubscriptionOrderForScope(referenceId, common.GetJsonString(payload), model.PaymentProviderStripe, "", expectedTenantID, expectedMerchantID, legacyCallback); err == nil {
+		logger.LogInfo(ctx, common.LogText("Stripe subscription order processed tenant_id=%d merchant_id=%d trade_no=%s event_type=%s client_ip=%s", expectedTenantID, expectedMerchantID, referenceId, string(event.Type), callerIp))
+		return http.StatusOK
+	} else if !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
+		if errors.Is(err, model.ErrPaymentTenantMismatch) || errors.Is(err, model.ErrPaymentMerchantMismatch) {
+			logger.LogWarn(ctx, common.LogText("Stripe subscription order rejected trade_no=%s tenant_id=%d merchant_id=%d reason=%q client_ip=%s", referenceId, expectedTenantID, expectedMerchantID, err.Error(), callerIp))
+			return http.StatusForbidden
+		}
 		logger.LogError(ctx, common.LogText("Stripe subscription order processing failed trade_no=%s event_type=%s client_ip=%s error=%q", referenceId, string(event.Type), callerIp, err.Error()))
-		return
+		return http.StatusOK
 	}
 
-	err := model.Recharge(referenceId, customerId, callerIp)
+	alreadyDone, err := model.RechargeStripeWithVerification(referenceId, customerId, callerIp, expectedTenantID, expectedMerchantID, legacyCallback)
 	if err != nil {
+		if errors.Is(err, model.ErrPaymentTenantMismatch) || errors.Is(err, model.ErrPaymentMerchantMismatch) {
+			logger.LogWarn(ctx, common.LogText("Stripe top-up rejected trade_no=%s tenant_id=%d merchant_id=%d reason=%q client_ip=%s", referenceId, expectedTenantID, expectedMerchantID, err.Error(), callerIp))
+			return http.StatusForbidden
+		}
 		logger.LogError(ctx, common.LogText("Stripe top-up processing failed trade_no=%s event_type=%s client_ip=%s error=%q", referenceId, string(event.Type), callerIp, err.Error()))
-		return
+		return http.StatusOK
+	}
+	if alreadyDone {
+		logger.LogInfo(ctx, common.LogText("Stripe duplicate webhook ignored trade_no=%s event_type=%s client_ip=%s", referenceId, string(event.Type), callerIp))
+		return http.StatusOK
 	}
 
 	total, _ := strconv.ParseFloat(event.GetObjectValue("amount_total"), 64)
 	currency := strings.ToUpper(event.GetObjectValue("currency"))
-	logger.LogInfo(ctx, common.LogText("Stripe top-up succeeded trade_no=%s amount_total=%.2f currency=%s event_type=%s client_ip=%s", referenceId, total/100, currency, string(event.Type), callerIp))
+	logger.LogInfo(ctx, common.LogText("Stripe top-up succeeded tenant_id=%d trade_no=%s amount_total=%.2f currency=%s event_type=%s client_ip=%s", expectedTenantID, referenceId, total/100, currency, string(event.Type), callerIp))
+	return http.StatusOK
 }
 
-func sessionExpired(ctx context.Context, event stripe.Event) {
+func sessionExpiredForScope(ctx context.Context, event stripe.Event, expectedTenantID int, expectedMerchantID int, legacyCallback bool) int {
 	referenceId := event.GetObjectValue("client_reference_id")
 	status := event.GetObjectValue("status")
 	if "expired" != status {
 		logger.LogWarn(ctx, common.LogText("Stripe checkout.expired has unexpected status, ignored trade_no=%s status=%s", referenceId, status))
-		return
+		return http.StatusOK
 	}
 
 	if len(referenceId) == 0 {
 		logger.LogWarn(ctx, common.LogText("Stripe checkout.expired missing order number"))
-		return
+		return http.StatusOK
 	}
 
-	// Subscription order expiration
 	LockOrder(referenceId)
 	defer UnlockOrder(referenceId)
-	if err := model.ExpireSubscriptionOrder(referenceId, model.PaymentProviderStripe); err == nil {
+	if err := model.ExpireSubscriptionOrderForScope(referenceId, model.PaymentProviderStripe, expectedTenantID, expectedMerchantID, legacyCallback); err == nil {
 		logger.LogInfo(ctx, common.LogText("Stripe subscription order expired trade_no=%s", referenceId))
-		return
-	} else if err != nil && !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
+		return http.StatusOK
+	} else if !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
+		if errors.Is(err, model.ErrPaymentTenantMismatch) || errors.Is(err, model.ErrPaymentMerchantMismatch) {
+			return http.StatusForbidden
+		}
 		logger.LogError(ctx, common.LogText("Stripe subscription order expiry processing failed trade_no=%s error=%q", referenceId, err.Error()))
-		return
+		return http.StatusOK
 	}
 
-	err := model.UpdatePendingTopUpStatus(referenceId, model.PaymentProviderStripe, common.TopUpStatusExpired)
+	err := model.UpdatePendingTopUpStatusForScope(referenceId, model.PaymentProviderStripe, common.TopUpStatusExpired, expectedTenantID, expectedMerchantID, legacyCallback)
+	if errors.Is(err, model.ErrPaymentTenantMismatch) || errors.Is(err, model.ErrPaymentMerchantMismatch) {
+		return http.StatusForbidden
+	}
 	if errors.Is(err, model.ErrTopUpNotFound) {
 		logger.LogWarn(ctx, common.LogText("Stripe top-up order not found, cannot mark as expired trade_no=%s", referenceId))
-		return
+		return http.StatusOK
 	}
 	if err != nil {
 		logger.LogError(ctx, common.LogText("Stripe top-up order expiry processing failed trade_no=%s error=%q", referenceId, err.Error()))
-		return
+		return http.StatusOK
 	}
 
 	logger.LogInfo(ctx, common.LogText("Stripe top-up order expired trade_no=%s", referenceId))
+	return http.StatusOK
 }
 
-// genStripeLink generates a Stripe Checkout session URL for payment.
-// It creates a new checkout session with the specified parameters and returns the payment URL.
-//
-// Parameters:
-//   - referenceId: unique reference identifier for the transaction
-//   - customerId: existing Stripe customer ID (empty string if new customer)
-//   - email: customer email address for new customer creation
-//   - amount: quantity of units to purchase
-//   - successURL: custom URL to redirect after successful payment (empty for default)
-//   - cancelURL: custom URL to redirect when payment is canceled (empty for default)
-//
-// Returns the checkout session URL or an error if the session creation fails.
 func genStripeLink(referenceId string, customerId string, email string, amount int64, successURL string, cancelURL string) (string, error) {
-	if !strings.HasPrefix(setting.StripeApiSecret, "sk_") && !strings.HasPrefix(setting.StripeApiSecret, "rk_") {
+	settings, err := model.GetTenantStripeSettings(0, true)
+	if err != nil {
+		return "", err
+	}
+	return genStripeLinkForConfig(settings, referenceId, customerId, email, amount, successURL, cancelURL)
+}
+
+func genStripeLinkForConfig(settings *model.TenantStripeSettings, referenceId string, customerId string, email string, amount int64, successURL string, cancelURL string) (string, error) {
+	if settings == nil || (!strings.HasPrefix(settings.ApiSecret, "sk_") && !strings.HasPrefix(settings.ApiSecret, "rk_")) {
 		return "", errors.New("invalid Stripe API key")
 	}
 
-	stripe.Key = setting.StripeApiSecret
-
-	// Use custom URLs if provided, otherwise use defaults
 	if successURL == "" {
 		successURL = paymentReturnPath("/usage-logs")
 	}
@@ -376,12 +541,12 @@ func genStripeLink(referenceId string, customerId string, email string, amount i
 		CancelURL:         stripe.String(cancelURL),
 		LineItems: []*stripe.CheckoutSessionLineItemParams{
 			{
-				Price:    stripe.String(setting.StripePriceId),
+				Price:    stripe.String(settings.PriceId),
 				Quantity: stripe.Int64(amount),
 			},
 		},
 		Mode:                stripe.String(string(stripe.CheckoutSessionModePayment)),
-		AllowPromotionCodes: stripe.Bool(setting.StripePromotionCodesEnabled),
+		AllowPromotionCodes: stripe.Bool(settings.PromotionCodesEnabled),
 	}
 
 	if "" == customerId {
@@ -394,16 +559,23 @@ func genStripeLink(referenceId string, customerId string, email string, amount i
 		params.Customer = stripe.String(customerId)
 	}
 
-	result, err := session.New(params)
-	if err != nil {
-		return "", err
-	}
-
-	return result.URL, nil
+	return stripeSessionCreator(settings.ApiSecret, params)
 }
 
 func GetChargedAmount(count float64, user model.User) float64 {
-	topUpGroupRatio := common.GetTopupGroupRatio(user.Group)
+	settings, err := model.GetTenantStripeSettings(0, true)
+	if err != nil {
+		topUpGroupRatio := common.GetTopupGroupRatio(user.Group)
+		if topUpGroupRatio == 0 {
+			topUpGroupRatio = 1
+		}
+		return count * topUpGroupRatio
+	}
+	return getChargedAmountForSettings(count, user.Group, settings)
+}
+
+func getChargedAmountForSettings(count float64, group string, settings *model.TenantStripeSettings) float64 {
+	topUpGroupRatio := settings.TopupGroupRatioFor(group)
 	if topUpGroupRatio == 0 {
 		topUpGroupRatio = 1
 	}
@@ -412,7 +584,21 @@ func GetChargedAmount(count float64, user model.User) float64 {
 }
 
 func getStripeCreditedQuota(amount int64, group string) decimal.Decimal {
-	topUpGroupRatio := common.GetTopupGroupRatio(group)
+	settings, err := model.GetTenantStripeSettings(0, true)
+	if err != nil {
+		topUpGroupRatio := common.GetTopupGroupRatio(group)
+		if topUpGroupRatio == 0 {
+			topUpGroupRatio = 1
+		}
+		return decimal.NewFromInt(amount).
+			Mul(decimal.NewFromFloat(topUpGroupRatio)).
+			Mul(decimal.NewFromFloat(common.QuotaPerUnit))
+	}
+	return getStripeCreditedQuotaForSettings(amount, group, settings)
+}
+
+func getStripeCreditedQuotaForSettings(amount int64, group string, settings *model.TenantStripeSettings) decimal.Decimal {
+	topUpGroupRatio := settings.TopupGroupRatioFor(group)
 	if topUpGroupRatio == 0 {
 		topUpGroupRatio = 1
 	}
@@ -422,28 +608,50 @@ func getStripeCreditedQuota(amount int64, group string) decimal.Decimal {
 }
 
 func getStripePayMoney(amount float64, group string) float64 {
+	settings, err := model.GetTenantStripeSettings(0, true)
+	if err != nil {
+		return amount * setting.StripeUnitPrice
+	}
+	return getStripePayMoneyForSettings(amount, group, settings)
+}
+
+func getStripePayMoneyForSettings(amount float64, group string, settings *model.TenantStripeSettings) float64 {
 	originalAmount := amount
 	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
 		amount = amount / common.QuotaPerUnit
 	}
-	// Using float64 for monetary calculations is acceptable here due to the small amounts involved
-	topupGroupRatio := common.GetTopupGroupRatio(group)
+	topupGroupRatio := settings.TopupGroupRatioFor(group)
 	if topupGroupRatio == 0 {
 		topupGroupRatio = 1
 	}
-	// apply optional preset discount by the original request amount (if configured), default 1.0
 	discount := 1.0
-	if ds, ok := operation_setting.GetPaymentSetting().AmountDiscount[int(originalAmount)]; ok {
-		if ds > 0 {
-			discount = ds
+	if settings != nil {
+		if ds, ok := settings.AmountDiscount[int(originalAmount)]; ok {
+			if ds > 0 {
+				discount = ds
+			}
 		}
 	}
-	payMoney := amount * setting.StripeUnitPrice * topupGroupRatio * discount
-	return payMoney
+	unitPrice := setting.StripeUnitPrice
+	if settings != nil {
+		unitPrice = settings.UnitPrice
+	}
+	return amount * unitPrice * topupGroupRatio * discount
 }
 
 func getStripeMinTopup() int64 {
+	settings, err := model.GetTenantStripeSettings(0, true)
+	if err != nil {
+		return int64(setting.StripeMinTopUp)
+	}
+	return getStripeMinTopupForSettings(settings)
+}
+
+func getStripeMinTopupForSettings(settings *model.TenantStripeSettings) int64 {
 	minTopup := setting.StripeMinTopUp
+	if settings != nil {
+		minTopup = settings.MinTopUp
+	}
 	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
 		minTopup = minTopup * int(common.QuotaPerUnit)
 	}

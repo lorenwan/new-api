@@ -40,6 +40,28 @@ func TestStatus(c *gin.Context) {
 }
 
 func GetStatus(c *gin.Context) {
+	// Site status and brand fields are shared. Tenant notice, help, navigation
+	// visibility and chat presets come from the explicitly requested tenant.
+	tenantValues := map[string]string{}
+	tenantScoped := false
+	checkinEnabled := operation_setting.GetCheckinSetting().Enabled
+	if slug, explicit := c.GetQuery("tenant"); explicit {
+		var tenant model.Tenant
+		if err := model.DB.Where("slug = ? AND status = ?", slug, common.UserStatusEnabled).First(&tenant).Error; err != nil {
+			common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Tenant access denied"))
+			return
+		}
+		values, err := model.TenantOptions(tenant.ID)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+			return
+		}
+		if tenant.Slug != "default" {
+			checkinEnabled = model.TenantCheckinSetting(values).Enabled
+		}
+		tenantValues = values
+		tenantScoped = true
+	}
 
 	cs := console_setting.GetConsoleSetting()
 	passkeySetting := system_setting.PasskeySettingsSnapshot()
@@ -123,22 +145,72 @@ func GetStatus(c *gin.Context) {
 		"setup":                       constant.Setup,
 		"user_agreement_enabled":      legalSetting.UserAgreement != "",
 		"privacy_policy_enabled":      legalSetting.PrivacyPolicy != "",
-		"checkin_enabled":             operation_setting.GetCheckinSetting().Enabled,
+		"checkin_enabled":             checkinEnabled,
 		"log_export_enabled":          operation_setting.GetLogSetting().UserExportEnabled,
 		"log_max_range_days":          operation_setting.GetLogSetting().MaxRangeDays,
 		"quota_remind_enabled":        common.QuotaRemindEnabled,
 		"quota_remind_threshold":      common.QuotaRemindThreshold,
 	}
 
+	// Tenant-owned console content and module visibility come from the target
+	// tenant. A key the tenant never customized keeps the shared program value;
+	// module visibility has no built-in option entry, so a tenant without a
+	// stored row serves the program defaults (an empty value) instead of the
+	// default tenant's backfilled customization in the platform option map.
+	for _, entry := range []struct {
+		statusKey string
+		optionKey string
+	}{
+		{"HeaderNavModules", "HeaderNavModules"},
+		{"SidebarModulesAdmin", "SidebarModulesAdmin"},
+	} {
+		if raw, ok := tenantValues[entry.optionKey]; ok {
+			data[entry.statusKey] = raw
+		} else if tenantScoped {
+			data[entry.statusKey] = ""
+		}
+	}
+	if raw, ok := tenantValues["Chats"]; ok {
+		chats := make([]map[string]string, 0)
+		if err := common.UnmarshalJsonStr(raw, &chats); err == nil {
+			data["chats"] = chats
+		}
+	}
+	for _, entry := range []struct {
+		statusKey string
+		optionKey string
+	}{
+		{"api_info_enabled", "console_setting.api_info_enabled"},
+		{"uptime_kuma_enabled", "console_setting.uptime_kuma_enabled"},
+		{"announcements_enabled", "console_setting.announcements_enabled"},
+		{"faq_enabled", "console_setting.faq_enabled"},
+	} {
+		if raw, ok := tenantValues[entry.optionKey]; ok {
+			data[entry.statusKey] = raw == "true"
+		}
+	}
+
 	// 根据启用状态注入可选内容
-	if cs.ApiInfoEnabled {
-		data["api_info"] = console_setting.GetApiInfo()
+	if data["api_info_enabled"] == true {
+		if raw, ok := tenantValues["console_setting.api_info"]; ok {
+			data["api_info"] = console_setting.ParseJSONList(raw)
+		} else {
+			data["api_info"] = console_setting.GetApiInfo()
+		}
 	}
-	if cs.AnnouncementsEnabled {
-		data["announcements"] = console_setting.GetAnnouncements()
+	if data["announcements_enabled"] == true {
+		if raw, ok := tenantValues["console_setting.announcements"]; ok {
+			data["announcements"] = console_setting.ParseAnnouncements(raw)
+		} else {
+			data["announcements"] = console_setting.GetAnnouncements()
+		}
 	}
-	if cs.FAQEnabled {
-		data["faq"] = console_setting.GetFAQ()
+	if data["faq_enabled"] == true {
+		if raw, ok := tenantValues["console_setting.faq"]; ok {
+			data["faq"] = console_setting.ParseJSONList(raw)
+		} else {
+			data["faq"] = console_setting.GetFAQ()
+		}
 	}
 
 	// Add enabled custom OAuth providers
@@ -178,10 +250,21 @@ func GetStatus(c *gin.Context) {
 }
 
 func GetNotice(c *gin.Context) {
-	common.OptionMapRWMutex.RLock()
-	notice := common.OptionMap["Notice"]
-	common.OptionMapRWMutex.RUnlock()
-	serveRevalidatedJSON(c, notice)
+	slug, explicit := c.GetQuery("tenant")
+	if !explicit {
+		slug = "default"
+	}
+	var tenant model.Tenant
+	if err := model.DB.Where("slug = ? AND status = ?", slug, common.UserStatusEnabled).First(&tenant).Error; err != nil {
+		common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Tenant access denied"))
+		return
+	}
+	values, err := model.TenantOptions(tenant.ID)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+		return
+	}
+	serveRevalidatedJSON(c, values["Notice"])
 }
 
 func GetAbout(c *gin.Context) {

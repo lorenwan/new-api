@@ -33,6 +33,11 @@ func FindMetadataVendor(vendors map[string]*Vendor, name string) *Vendor {
 }
 
 func validateModelVendor(tx *gorm.DB, id int) error {
+	tenantID, isDefault := resolveTenantFilterTarget(tx, 0)
+	return validateModelVendorForTenant(tx, tenantID, isDefault, id)
+}
+
+func validateModelVendorForTenant(tx *gorm.DB, tenantID int, isDefault bool, id int) error {
 	if id == 0 {
 		return nil
 	}
@@ -40,7 +45,7 @@ func validateModelVendor(tx *gorm.DB, id int) error {
 		return errors.New("select a saved vendor")
 	}
 	var count int64
-	if err := tx.Model(&Vendor{}).Where("id = ?", id).Count(&count).Error; err != nil {
+	if err := applyTenantFilter(tx.Model(&Vendor{}), "", tenantID, isDefault).Where("id = ?", id).Count(&count).Error; err != nil {
 		return err
 	}
 	if count == 0 {
@@ -58,8 +63,9 @@ func validateVendorMetadata(tx *gorm.DB, vendor *Vendor) error {
 	if utf8.RuneCountInString(vendor.Name) > 128 || utf8.RuneCountInString(vendor.Icon) > 128 {
 		return errors.New("vendor name and icon must not exceed 128 characters")
 	}
+	tenantID, isDefault := resolveTenantFilterTarget(tx, vendor.TenantID)
 	var others []Vendor
-	if err := tx.Select("id", "name").Where("id <> ?", vendor.Id).Find(&others).Error; err != nil {
+	if err := applyTenantFilter(tx.Select("id", "name"), "", tenantID, isDefault).Where("id <> ?", vendor.Id).Find(&others).Error; err != nil {
 		return err
 	}
 	for _, other := range others {
@@ -106,7 +112,7 @@ type VendorOperationResult struct {
 	DeletedVendors []int `json:"deleted_vendors"`
 }
 
-func buildVendorOperationPreview(db *gorm.DB, operation VendorOperation) (*VendorOperationPreview, error) {
+func buildVendorOperationPreviewForTenant(db *gorm.DB, tenantID int, isDefault bool, operation VendorOperation) (*VendorOperationPreview, error) {
 	if operation.Action != "assign" && operation.Action != "merge" && operation.Action != "delete" {
 		return nil, errors.New("unsupported vendor operation")
 	}
@@ -125,7 +131,7 @@ func buildVendorOperationPreview(db *gorm.DB, operation VendorOperation) (*Vendo
 	}
 	preview := &VendorOperationPreview{Action: operation.Action, Sources: []Vendor{}, Models: []VendorAssignmentModel{}}
 	var vendors []Vendor
-	if err := db.Session(&gorm.Session{}).Order("id").Find(&vendors).Error; err != nil {
+	if err := applyTenantFilter(db.Session(&gorm.Session{}), "", tenantID, isDefault).Order("id").Find(&vendors).Error; err != nil {
 		return nil, err
 	}
 	byID := make(map[int]*Vendor, len(vendors))
@@ -144,7 +150,7 @@ func buildVendorOperationPreview(db *gorm.DB, operation VendorOperation) (*Vendo
 		}
 	}
 	var models []Model
-	query := db.Session(&gorm.Session{}).Model(&Model{}).Order("id")
+	query := applyTenantFilter(db.Session(&gorm.Session{}).Model(&Model{}), "", tenantID, isDefault).Order("id")
 	if operation.Action == "assign" {
 		query = query.Where("id IN ?", ids)
 	} else {
@@ -195,25 +201,40 @@ func buildVendorOperationPreview(db *gorm.DB, operation VendorOperation) (*Vendo
 }
 
 func PreviewVendorOperation(operation VendorOperation) (*VendorOperationPreview, error) {
-	return buildVendorOperationPreview(DB, operation)
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return PreviewVendorOperationForTenant(tenantID, isDefault, operation)
+}
+
+func PreviewVendorOperationForTenant(tenantID int, isDefault bool, operation VendorOperation) (*VendorOperationPreview, error) {
+	return buildVendorOperationPreviewForTenant(DB, tenantID, isDefault, operation)
 }
 
 func ApplyVendorOperation(operation VendorOperation) (*VendorOperationResult, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return ApplyVendorOperationForTenant(tenantID, isDefault, operation)
+}
+
+func ApplyVendorOperationForTenant(tenantID int, isDefault bool, operation VendorOperation) (*VendorOperationResult, error) {
 	if operation.ExpectedVersion == "" {
 		return nil, ErrVendorConflict
 	}
-	return applyVendorOperation(operation)
+	return applyVendorOperationForTenant(tenantID, isDefault, operation)
 }
 
 func DeleteVendors(ids []int) error {
-	_, err := applyVendorOperation(VendorOperation{Action: "delete", VendorIDs: ids})
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return DeleteVendorsForTenant(tenantID, isDefault, ids)
+}
+
+func DeleteVendorsForTenant(tenantID int, isDefault bool, ids []int) error {
+	_, err := applyVendorOperationForTenant(tenantID, isDefault, VendorOperation{Action: "delete", VendorIDs: ids})
 	return err
 }
 
-func applyVendorOperation(operation VendorOperation) (*VendorOperationResult, error) {
+func applyVendorOperationForTenant(tenantID int, isDefault bool, operation VendorOperation) (*VendorOperationResult, error) {
 	result := &VendorOperationResult{UpdatedModels: []int{}, DeletedVendors: []int{}}
 	err := metadataTransaction(func(tx *gorm.DB) error {
-		preview, err := buildVendorOperationPreview(lockForUpdate(tx), operation)
+		preview, err := buildVendorOperationPreviewForTenant(lockForUpdate(tx), tenantID, isDefault, operation)
 		if err != nil {
 			return err
 		}
@@ -226,7 +247,9 @@ func applyVendorOperation(operation VendorOperation) (*VendorOperationResult, er
 			}
 		}
 		if len(result.UpdatedModels) > 0 {
-			if err := tx.Model(&Model{}).Where("id IN ?", result.UpdatedModels).Updates(map[string]any{"vendor_id": operation.TargetVendorID, "updated_time": common.GetTimestamp()}).Error; err != nil {
+			if err := applyTenantFilter(tx.Model(&Model{}), "", tenantID, isDefault).
+				Where("id IN ?", result.UpdatedModels).
+				Updates(map[string]any{"vendor_id": operation.TargetVendorID, "updated_time": common.GetTimestamp()}).Error; err != nil {
 				return err
 			}
 		}
@@ -234,7 +257,7 @@ func applyVendorOperation(operation VendorOperation) (*VendorOperationResult, er
 			for _, vendor := range preview.Sources {
 				result.DeletedVendors = append(result.DeletedVendors, vendor.Id)
 			}
-			if err := tx.Where("id IN ?", result.DeletedVendors).Delete(&Vendor{}).Error; err != nil {
+			if err := applyTenantFilter(tx, "", tenantID, isDefault).Where("id IN ?", result.DeletedVendors).Delete(&Vendor{}).Error; err != nil {
 				return err
 			}
 		}
@@ -243,6 +266,8 @@ func applyVendorOperation(operation VendorOperation) (*VendorOperationResult, er
 	if err != nil {
 		return nil, err
 	}
-	RefreshPricing()
+	if isDefault {
+		RefreshPricing()
+	}
 	return result, nil
 }

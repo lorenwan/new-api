@@ -38,6 +38,7 @@ import type {
   PerformanceSeriesPoint,
 } from '@/features/performance-metrics/types'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { cn } from '@/lib/utils'
 
 import type { UptimeDayPoint } from '../lib/mock-stats'
@@ -124,7 +125,7 @@ function toGroupUptimeSeries(group: PerformanceGroup): UptimeDayPoint[] {
 export function ModelDetailsPerformance(props: { model: PricingModel }) {
   const { t } = useTranslation()
   const metricsQuery = useQuery({
-    queryKey: ['perf-metrics', props.model.model_name],
+    queryKey: ['perf-metrics', props.model.model_name, getCurrentTenantKey()],
     queryFn: async () =>
       requireServerSuccess(await getPerfMetrics(props.model.model_name, 24)),
     staleTime: 60 * 1000,

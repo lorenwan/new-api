@@ -40,6 +40,14 @@ func SetUserPermissions(userID int, permissions PermissionsMap) error {
 }
 
 func SetUserPermissionsInTx(tx *gorm.DB, userID int, permissions PermissionsMap) error {
+	return setSubjectPermissionsInTx(tx, UserSubject(userID), permissions)
+}
+
+func SetTenantUserPermissionsInTx(tx *gorm.DB, tenantID, userID int, permissions PermissionsMap) error {
+	return setSubjectPermissionsInTx(tx, TenantUserSubject(tenantID, userID), permissions)
+}
+
+func setSubjectPermissionsInTx(tx *gorm.DB, subject string, permissions PermissionsMap) error {
 	e := currentEnforcer()
 	if e == nil {
 		return fmt.Errorf("authz enforcer is not initialized")
@@ -49,7 +57,7 @@ func SetUserPermissionsInTx(tx *gorm.DB, userID int, permissions PermissionsMap)
 		if !isKnownResource(resource) {
 			continue
 		}
-		if err := tx.Where("ptype = ? AND v0 = ? AND v1 = ?", "p", UserSubject(userID), resource).Delete(&model.CasbinRule{}).Error; err != nil {
+		if err := tx.Where("ptype = ? AND v0 = ? AND v1 = ?", "p", subject, resource).Delete(&model.CasbinRule{}).Error; err != nil {
 			return err
 		}
 		policies := userOverridePolicies(e, resource, actions)
@@ -58,7 +66,7 @@ func SetUserPermissionsInTx(tx *gorm.DB, userID int, permissions PermissionsMap)
 		}
 		rules := make([]model.CasbinRule, 0, len(policies))
 		for _, policy := range policies {
-			rules = append(rules, newRule("p", []string{UserSubject(userID), policy.Resource, policy.Action, policy.Effect}))
+			rules = append(rules, newRule("p", []string{subject, policy.Resource, policy.Action, policy.Effect}))
 		}
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&rules).Error; err != nil {
 			return err
@@ -82,8 +90,16 @@ func ClearUserPermissions(userID int) error {
 }
 
 func ClearUserPermissionsInTx(tx *gorm.DB, userID int) error {
+	return clearSubjectPermissionsInTx(tx, UserSubject(userID))
+}
+
+func ClearTenantUserPermissionsInTx(tx *gorm.DB, tenantID, userID int) error {
+	return clearSubjectPermissionsInTx(tx, TenantUserSubject(tenantID, userID))
+}
+
+func clearSubjectPermissionsInTx(tx *gorm.DB, subject string) error {
 	for _, resource := range registry {
-		if err := tx.Where("ptype = ? AND v0 = ? AND v1 = ?", "p", UserSubject(userID), resource.Resource).Delete(&model.CasbinRule{}).Error; err != nil {
+		if err := tx.Where("ptype = ? AND v0 = ? AND v1 = ?", "p", subject, resource.Resource).Delete(&model.CasbinRule{}).Error; err != nil {
 			return err
 		}
 	}
@@ -106,6 +122,18 @@ func ExplicitUserPermissions(userID int) PermissionsMap {
 
 // ExplicitUserOverrides returns only the per-user override entries.
 func ExplicitUserOverrides(userID int) PermissionsMap {
+	return explicitSubjectOverrides(UserSubject(userID))
+}
+
+func ExplicitTenantUserOverrides(tenantID, userID int) PermissionsMap {
+	overrides, err := tenantOverrides(TenantUserSubject(tenantID, userID), nil)
+	if err != nil {
+		return PermissionsMap{}
+	}
+	return overrides
+}
+
+func explicitSubjectOverrides(subject string) PermissionsMap {
 	e := currentEnforcer()
 	if e == nil {
 		return PermissionsMap{}
@@ -113,7 +141,7 @@ func ExplicitUserOverrides(userID int) PermissionsMap {
 
 	result := PermissionsMap{}
 	for _, resource := range registry {
-		policies, err := e.GetFilteredPolicy(0, UserSubject(userID), resource.Resource)
+		policies, err := e.GetFilteredPolicy(0, subject, resource.Resource)
 		if err != nil {
 			return PermissionsMap{}
 		}

@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -19,8 +21,12 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 func TestModelPriceHelperTieredUsesPreloadedRequestInput(t *testing.T) {
@@ -802,3 +808,67 @@ func (s *priceTestReservation) GetPreConsumedQuota() int { return s.held }
 func (s *priceTestReservation) Reserve(quota int) error  { s.held = max(s.held, quota); return nil }
 
 func (s *priceTestReservation) ReserveBeforeSubmit(quota int) error { return s.Reserve(quota) }
+
+func TestModelPriceHelperUsesTenantPricingAndGroupSnapshot(t *testing.T) {
+	for _, dialect := range []struct{ name, env string }{
+		{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"},
+	} {
+		t.Run(dialect.name, func(t *testing.T) {
+			var driver gorm.Dialector = sqlite.Open(":memory:")
+			if dialect.env != "" {
+				dsn := os.Getenv(dialect.env)
+				if dsn == "" {
+					t.Skip(dialect.env + " is not configured")
+				}
+				if dialect.name == "mysql" {
+					driver = mysql.Open(dsn)
+				} else {
+					driver = postgres.Open(dsn)
+				}
+			}
+			db, err := gorm.Open(driver, &gorm.Config{})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+			priorDB := model.DB
+			model.DB = db
+			t.Cleanup(func() { model.DB = priorDB; require.NoError(t, sqlDB.Close()) })
+			require.NoError(t, db.AutoMigrate(&model.TenantOption{}))
+			t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(&model.TenantOption{})) })
+			require.NoError(t, db.Create(&[]model.TenantOption{
+				{TenantID: 7, Key: "ModelPrice", Value: `{"shared-model": 0.02}`},
+				{TenantID: 7, Key: "GroupRatio", Value: `{"default": 0.5}`},
+				{TenantID: 7, Key: "GroupGroupRatio", Value: `{"default":{"vip":0}}`},
+				{TenantID: 8, Key: "billing_setting.billing_mode", Value: `{"shared-model":"tiered_expr"}`},
+				{TenantID: 8, Key: "billing_setting.billing_expr", Value: `{"shared-model":"tier(\"request\", fixed(0.03))"}`},
+				{TenantID: 8, Key: "GroupRatio", Value: `{"default": 2}`},
+			}).Error)
+
+			for _, tc := range []struct {
+				tenantID  int
+				wantQuota int
+				wantRatio float64
+				tiered    bool
+			}{
+				{7, common.QuotaRound(0.01 * common.QuotaPerUnit), 0.5, false},
+				{8, common.QuotaRound(0.06 * common.QuotaPerUnit), 2, true},
+			} {
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := &relaycommon.RelayInfo{TenantID: tc.tenantID, TenantSlug: "custom", OriginModelName: "shared-model", UserGroup: "default", UsingGroup: "default"}
+				price, err := ModelPriceHelper(ctx, info, 100, &types.TokenCountMeta{})
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantQuota, price.QuotaToPreConsume)
+				assert.Equal(t, tc.wantRatio, price.GroupRatioInfo.GroupRatio)
+				assert.Equal(t, tc.tiered, info.TieredBillingSnapshot != nil)
+				if tc.tenantID == 7 {
+					ctx.Set("auto_group", "vip")
+					group := HandleGroupRatio(ctx, info)
+					assert.True(t, group.HasSpecialRatio)
+					assert.Zero(t, group.GroupRatio)
+				}
+			}
+		})
+	}
+}

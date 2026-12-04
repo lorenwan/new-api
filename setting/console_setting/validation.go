@@ -76,7 +76,7 @@ func checkDangerousContent(content string, index int, messages itemMessages) err
 	return nil
 }
 
-func getJSONList(jsonStr string) []map[string]any {
+func ParseJSONList(jsonStr string) []map[string]any {
 	if jsonStr == "" {
 		return []map[string]any{}
 	}
@@ -161,7 +161,7 @@ func validateApiInfo(apiInfoStr string) error {
 }
 
 func GetApiInfo() []map[string]any {
-	return getJSONList(GetConsoleSetting().ApiInfo)
+	return ParseJSONList(GetConsoleSetting().ApiInfo)
 }
 
 func validateAnnouncements(announcementsStr string) error {
@@ -248,16 +248,21 @@ func getPublishTime(item map[string]any) time.Time {
 	return time.Time{}
 }
 
-func GetAnnouncements() []map[string]any {
-	list := getJSONList(GetConsoleSetting().Announcements)
+// ParseAnnouncements parses a stored announcement list, newest first.
+func ParseAnnouncements(raw string) []map[string]any {
+	list := ParseJSONList(raw)
 	sort.SliceStable(list, func(i, j int) bool {
 		return getPublishTime(list[i]).After(getPublishTime(list[j]))
 	})
 	return list
 }
 
+func GetAnnouncements() []map[string]any {
+	return ParseAnnouncements(GetConsoleSetting().Announcements)
+}
+
 func GetFAQ() []map[string]any {
-	return getJSONList(GetConsoleSetting().FAQ)
+	return ParseJSONList(GetConsoleSetting().FAQ)
 }
 
 func validateUptimeKumaGroups(groupsStr string) error {
@@ -326,5 +331,5 @@ func validateUptimeKumaGroups(groupsStr string) error {
 }
 
 func GetUptimeKumaGroups() []map[string]any {
-	return getJSONList(GetConsoleSetting().UptimeKumaGroups)
+	return ParseJSONList(GetConsoleSetting().UptimeKumaGroups)
 }

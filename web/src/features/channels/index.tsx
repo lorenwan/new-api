@@ -30,6 +30,7 @@ import {
 } from '@/components/ui/tooltip'
 import { ROLE } from '@/lib/roles'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getChannelOps } from './api'
@@ -44,7 +45,7 @@ export function Channels() {
     (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
   )
   const channelOpsQuery = useQuery({
-    queryKey: ['channel-ops'],
+    queryKey: ['channel-ops', getCurrentTenantKey()],
     queryFn: async () => requireServerSuccess(await getChannelOps()),
     retry: false,
     staleTime: 5 * 60 * 1000,

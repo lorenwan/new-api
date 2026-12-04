@@ -81,6 +81,11 @@ export function AccessTokenItem(props: AccessTokenItemProps) {
       <div className='min-w-0 flex-1 space-y-1.5'>
         <div className='flex flex-wrap items-center gap-x-2 gap-y-1'>
           <p className='font-medium break-all'>{token.name}</p>
+          {(token.tenant_name || token.tenant_slug) && (
+            <Badge variant='outline'>
+              {token.tenant_name || token.tenant_slug}
+            </Badge>
+          )}
           <code className='text-muted-foreground text-xs'>
             nap_…{token.token_hint}
           </code>

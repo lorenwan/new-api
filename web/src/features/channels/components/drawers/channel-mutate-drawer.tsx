@@ -128,6 +128,7 @@ import {
   createServerError,
   getServerErrorMessage,
 } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -600,22 +601,23 @@ export function ChannelMutateDrawer({
   })
 
   // Fetch available groups
+  const tenantKey = getCurrentTenantKey()
   const { data: groupsData, isLoading: isLoadingGroups } = useQuery({
-    queryKey: ['groups'],
+    queryKey: ['groups', tenantKey],
     queryFn: async () => requireServerSuccess(await getGroups()),
     enabled: open && !showProviderPicker,
   })
 
   // Fetch all available models
   const { data: allModelsData } = useQuery({
-    queryKey: ['channel_models'],
+    queryKey: ['channel_models', tenantKey],
     queryFn: async () => requireServerSuccess(await getAllModels()),
     enabled: open && !showProviderPicker,
   })
 
   // Fetch prefill model groups
   const { data: prefillGroupsData } = useQuery({
-    queryKey: ['prefill_groups', 'model'],
+    queryKey: ['prefill_groups', tenantKey, 'model'],
     queryFn: async () => requireServerSuccess(await getPrefillGroups('model')),
     enabled: open && !showProviderPicker,
   })

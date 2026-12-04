@@ -51,13 +51,14 @@ import type {
 
 export async function checkVerificationMethods(
   scope: SecurityProofScope,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  tenantId?: number
 ): Promise<VerificationRequirements> {
   const [requirements, passkeySupported] = await Promise.all([
     authResult<VerificationRequirements>(
       api.get('/api/verify/methods', {
         ...authRequestOptions,
-        params: { scope },
+        params: { scope, ...(tenantId ? { tenant_id: tenantId } : {}) },
         signal,
         disableDuplicate: true,
       })

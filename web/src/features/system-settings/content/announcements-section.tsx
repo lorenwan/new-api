@@ -67,6 +67,8 @@ import { handleServerError } from '@/lib/handle-server-error'
 
 import { SettingsSwitchField } from '../components/settings-form-layout'
 import { SettingsSection } from '../components/settings-section'
+import { useSearch } from '@tanstack/react-router'
+
 import { useUpdateOption } from '../hooks/use-update-option'
 
 type Announcement = {
@@ -138,7 +140,8 @@ export function AnnouncementsSection({
 }: AnnouncementsSectionProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const updateOption = useUpdateOption()
+  const { tenant } = useSearch({ strict: false })
+  const updateOption = useUpdateOption(tenant)
   const [announcements, setAnnouncements] = useState<Announcement[]>([])
   const [isEnabled, setIsEnabled] = useState(enabled)
   const [hasChanges, setHasChanges] = useState(false)

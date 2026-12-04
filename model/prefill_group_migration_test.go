@@ -341,10 +341,20 @@ WHERE schemaname = current_schema()
 				Type:  "model",
 				Items: JSONValue(`[]`),
 			}).Error)
+			wantTotal := int64(2)
+			if test.name != "non_conflicting_indexes_are_preserved" {
+				require.NoError(t, tx.Create(&PrefillGroup{
+					TenantID: 2,
+					Name:     original.Name,
+					Type:     "model",
+					Items:    JSONValue(`[]`),
+				}).Error)
+				wantTotal = 3
+			}
 
 			var totalRows int64
 			require.NoError(t, tx.Unscoped().Model(&PrefillGroup{}).Count(&totalRows).Error)
-			assert.EqualValues(t, 2, totalRows)
+			assert.EqualValues(t, wantTotal, totalRows)
 		})
 	}
 }

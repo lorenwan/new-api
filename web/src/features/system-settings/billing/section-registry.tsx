@@ -183,6 +183,8 @@ const BILLING_SECTIONS = [
         }}
         waffoPancakeProvisionedStoreID={settings.WaffoPancakeStoreID ?? ''}
         waffoPancakeProvisionedProductID={settings.WaffoPancakeProductID ?? ''}
+        waffoPancakeWebhookTestURL={settings.WaffoPancakeWebhookURL_test}
+        waffoPancakeWebhookProdURL={settings.WaffoPancakeWebhookURL_prod}
         complianceDefaults={{
           confirmed: settings['payment_setting.compliance_confirmed'] ?? false,
           termsVersion:

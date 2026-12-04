@@ -86,7 +86,7 @@ const groups = [
 ]
 
 function renderModelDetails() {
-  client.setQueryData(['perf-metrics', 'test-model'], {
+  client.setQueryData(['perf-metrics', 'test-model', 'default'], {
     success: true,
     data: {
       model_name: 'test-model',
@@ -199,7 +199,7 @@ describe('server performance summaries', () => {
   })
 
   it('keeps an empty summary unknown instead of inventing a zero success rate', () => {
-    client.setQueryData(['dashboard-perf-metrics-summary', 24], {
+    client.setQueryData(['dashboard-perf-metrics-summary', 24, 'default'], {
       success: true,
       data: { models: [], summary: null },
     })

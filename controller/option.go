@@ -10,11 +10,11 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
-	"github.com/QuantumNous/new-api/setting/console_setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -81,22 +81,101 @@ func buildCompletionRatioMetaValue(optionValues map[string]string) string {
 	return string(jsonBytes)
 }
 
+func isSensitiveOptionKey(key string) bool {
+	return strings.HasSuffix(key, "Token") ||
+		strings.HasSuffix(key, "Secret") ||
+		strings.HasSuffix(key, "Key") ||
+		strings.HasSuffix(key, "secret") ||
+		strings.HasSuffix(key, "api_key") ||
+		strings.HasSuffix(key, "private_key")
+}
+
 func GetOptions(c *gin.Context) {
+	if raw, ok := c.Get("tenant_scope"); ok {
+		scope := raw.(middleware.TenantScope)
+		values, err := model.TenantOptions(scope.Tenant.ID)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+			return
+		}
+		options := make([]*model.Option, 0, len(values)+4)
+		for key, value := range values {
+			if isSensitiveOptionKey(key) {
+				continue
+			}
+			options = append(options, &model.Option{Key: key, Value: value})
+		}
+		pancakeSettings, err := model.GetTenantWaffoPancakeSettings(scope.Tenant.ID, false)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+			return
+		}
+		callbackBase := ""
+		if pancakeSettings.MerchantID != "" && pancakeSettings.PrivateKey != "" && pancakeSettings.StoreID != "" && pancakeSettings.ProductID != "" {
+			config, configErr := model.MarshalWaffoPancakeMerchantConfig(pancakeSettings.WaffoPancakeMerchantConfig)
+			if configErr != nil {
+				common.ApiErrorStatus(c, http.StatusInternalServerError, configErr)
+				return
+			}
+			merchant, merchantErr := model.EnsureActiveTenantPaymentMerchant(scope.Tenant.ID, model.PaymentProviderWaffoPancake, model.MerchantEnvLive, config)
+			if merchantErr != nil {
+				common.ApiErrorStatus(c, http.StatusInternalServerError, merchantErr)
+				return
+			}
+			callbackBase = strings.TrimRight(service.GetCallbackAddress(), "/") + "/api/payment/callback/" + merchant.CallbackRef + "/waffo_pancake_webhook_"
+		}
+		for _, env := range []string{"test", "prod"} {
+			callbackURL := ""
+			if callbackBase != "" {
+				callbackURL = callbackBase + env
+			}
+			options = append(options, &model.Option{Key: "WaffoPancakeWebhookURL_" + env, Value: callbackURL})
+		}
+		// Payment compliance terms are confirmed once at the platform level;
+		// expose read-only status so tenant payment settings reflect availability.
+		paymentSetting := operation_setting.GetPaymentSetting()
+		options = append(options,
+			&model.Option{Key: "payment_setting.compliance_confirmed", Value: strconv.FormatBool(paymentSetting.ComplianceConfirmed)},
+			&model.Option{Key: "payment_setting.compliance_terms_version", Value: paymentSetting.ComplianceTermsVersion},
+			&model.Option{Key: "payment_setting.compliance_confirmed_at", Value: strconv.FormatInt(paymentSetting.ComplianceConfirmedAt, 10)},
+			&model.Option{Key: "payment_setting.compliance_confirmed_by", Value: strconv.Itoa(paymentSetting.ComplianceConfirmedBy)},
+		)
+		common.ApiSuccess(c, options)
+		return
+	}
+
+	platformOnly := c.Query("scope") == "platform"
+	defaultTenantValues := map[string]string{}
+	if !platformOnly {
+		var tenant model.Tenant
+		if err := model.DB.Where("slug = ?", "default").First(&tenant).Error; err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+			return
+		}
+		values, err := model.TenantOptions(tenant.ID)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+			return
+		}
+		defaultTenantValues = values
+	}
 	var options []*model.Option
 	optionValues := make(map[string]string)
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
+		if model.IsTenantOptionKey(k) {
+			if platformOnly {
+				continue
+			}
+			// The unscoped legacy entry serves platform settings together with
+			// the default tenant's business settings.
+			v = defaultTenantValues[k]
+		}
 		if k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" {
 			continue
 		}
 		value := common.Interface2String(v)
-		isSensitiveKey := strings.HasSuffix(k, "Token") ||
-			strings.HasSuffix(k, "Secret") ||
-			strings.HasSuffix(k, "Key") ||
-			strings.HasSuffix(k, "secret") ||
-			strings.HasSuffix(k, "api_key") ||
-			strings.HasSuffix(k, "private_key")
-		if isSensitiveKey {
+		if isSensitiveOptionKey(k) {
 			continue
 		}
 		options = append(options, &model.Option{
@@ -184,6 +263,30 @@ func writePasskeyDomainSettingsError(c *gin.Context, err error) {
 	common.ApiError(c, err)
 }
 
+func optionStringValue(raw any) string {
+	switch value := raw.(type) {
+	case bool:
+		return common.Interface2String(value)
+	case float64:
+		return common.Interface2String(value)
+	case int:
+		return common.Interface2String(value)
+	default:
+		return fmt.Sprintf("%v", value)
+	}
+}
+
+func confirmRewardCompliance(c *gin.Context, key, value string) bool {
+	if key != "QuotaForInviter" && key != "QuotaForInvitee" {
+		return true
+	}
+	if isPositiveOptionValue(value) && !operation_setting.IsPaymentComplianceConfirmed() {
+		common.ApiErrorT(c, "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
+		return false
+	}
+	return true
+}
+
 func UpdateOption(c *gin.Context) {
 	var option OptionUpdateRequest
 	err := common.DecodeJson(c.Request.Body, &option)
@@ -191,39 +294,52 @@ func UpdateOption(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
-	switch option.Value.(type) {
-	case bool:
-		option.Value = common.Interface2String(option.Value.(bool))
-	case float64:
-		option.Value = common.Interface2String(option.Value.(float64))
-	case int:
-		option.Value = common.Interface2String(option.Value.(int))
-	default:
-		option.Value = fmt.Sprintf("%v", option.Value)
+	// The request plugin API validates each instance config.
+	if option.Key == request_plugin_setting.InstancesOption {
+		common.ApiErrorT(c, "Request plugin instances cannot be changed through the general settings API")
+		return
 	}
-	switch option.Key {
-	case "QuotaForInviter", "QuotaForInvitee":
-		if isPositiveOptionValue(option.Value.(string)) && !operation_setting.IsPaymentComplianceConfirmed() {
-			common.ApiErrorT(c, "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
+	value := optionStringValue(option.Value)
+	platformScope := c.Query("scope") == "platform"
+	if raw, ok := c.Get("tenant_scope"); ok {
+		scope := raw.(middleware.TenantScope)
+		if platformScope || !model.IsTenantOptionKey(option.Key) {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 			return
 		}
-	default:
-		if isPaymentComplianceOptionKey(option.Key) {
-			common.ApiErrorT(c, "Compliance confirmation fields cannot be changed through the general settings API")
+		if !confirmRewardCompliance(c, option.Key, value) {
 			return
 		}
-		// The request plugin API validates each instance config.
-		if option.Key == request_plugin_setting.InstancesOption {
-			common.ApiErrorT(c, "Request plugin instances cannot be changed through the general settings API")
+		if !validateBillingOptionInput(c, option.Key, value, scope.Tenant.ID, scope.Tenant.Slug == "default") {
 			return
 		}
-	}
-	if option.Key == "TaskPublicAddress" && option.Value.(string) != "" {
-		if err := service.ValidateTaskArtifactBaseURL(option.Value.(string)); err != nil {
+		if err := model.UpdateTenantOption(scope.Tenant.ID, option.Key, value); err != nil {
 			common.ApiError(c, err)
 			return
 		}
+		// The admin write audit middleware records the operator, key and tenant.
+		common.ApiSuccess(c, nil)
+		return
 	}
+	if model.IsTenantOptionKey(option.Key) {
+		if platformScope {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		if !confirmRewardCompliance(c, option.Key, value) {
+			return
+		}
+		if !validateBillingOptionInput(c, option.Key, value, 0, true) {
+			return
+		}
+		if err := model.UpdateDefaultTenantOption(option.Key, value); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		common.ApiSuccess(c, nil)
+		return
+	}
+	option.Value = value
 	switch option.Key {
 	case "GitHubOAuthEnabled":
 		if option.Value == "true" && common.GitHubClientId == "" {
@@ -274,12 +390,6 @@ func UpdateOption(c *gin.Context) {
 			common.ApiErrorT(c, "The Classic frontend has been removed. The theme can only be set to default")
 			return
 		}
-	case "GroupRatio":
-		err = ratio_setting.CheckGroupRatio(option.Value.(string))
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
 	case "gemini.safety_settings":
 		err = model_setting.ValidateGeminiSafetySettings(option.Value.(string))
 		if err != nil {
@@ -288,12 +398,6 @@ func UpdateOption(c *gin.Context) {
 		}
 	case "claude.default_max_tokens":
 		err = model_setting.ValidateClaudeDefaultMaxTokens(option.Value.(string))
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-	case operation_setting.ToolPriceOptionKey:
-		err = operation_setting.ValidateToolPricesJSON(option.Value.(string))
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -341,73 +445,20 @@ func UpdateOption(c *gin.Context) {
 			return
 		}
 	case "billing_setting.billing_expr":
-		expressions := make(map[string]string)
-		if err = common.UnmarshalJsonStr(option.Value.(string), &expressions); err != nil {
-			common.ApiErrorT(c, "Billing expressions must be a JSON object mapping models to expressions: {{error}}", map[string]any{"error": err.Error()})
+		if !validateBillingOptionInput(c, option.Key, option.Value.(string), 0, true) {
 			return
-		}
-		models := make([]string, 0, len(expressions))
-		for modelName := range expressions {
-			models = append(models, modelName)
-		}
-		sort.Strings(models)
-		storedVariants := billing_setting.GetPluginBillingExprCopy()
-		for _, modelName := range models {
-			variants := make(map[string]any)
-			for key, expression := range storedVariants {
-				if plugin, name, ok := billing_setting.SplitPluginBillingExprKey(key); ok && name == modelName {
-					variants[plugin] = expression
-				}
-			}
-			err = model.ValidateModelPricing(modelName, model.PricingValues{
-				"billing_setting.billing_expr":          expressions[modelName],
-				billing_setting.PluginBillingExprOption: variants,
-			})
-			if err != nil {
-				common.ApiErrorT(c, "Invalid billing expression for model {{model}}: {{error}}", map[string]any{"model": modelName, "error": err.Error()})
-				return
-			}
 		}
 	case billing_setting.PluginBillingExprOption:
-		var expressions map[string]string
-		if err = common.UnmarshalJsonStr(option.Value.(string), &expressions); err != nil || expressions == nil {
-			common.ApiErrorMsg(c, "plugin billing expressions must be a JSON object")
+		if !validateBillingOptionInput(c, option.Key, option.Value.(string), 0, true) {
 			return
 		}
-		for key, expression := range expressions {
-			plugin, name, valid := billing_setting.SplitPluginBillingExprKey(key)
-			if !valid {
-				common.ApiErrorMsg(c, "invalid plugin billing expression key: "+key)
-				return
-			}
-			if err = model.ValidateModelPricing(name, model.PricingValues{
-				billing_setting.PluginBillingExprOption: map[string]any{plugin: expression},
-			}); err != nil {
-				common.ApiError(c, err)
-				return
-			}
-		}
-	case "console_setting.api_info":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "ApiInfo")
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-	case "console_setting.announcements":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "Announcements")
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-	case "console_setting.faq":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "FAQ")
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-	case "console_setting.uptime_kuma_groups":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "UptimeKumaGroups")
-		if err != nil {
+	}
+	if isPaymentComplianceOptionKey(option.Key) {
+		common.ApiErrorT(c, "Compliance confirmation fields cannot be changed through the general settings API")
+		return
+	}
+	if option.Key == "TaskPublicAddress" && option.Value.(string) != "" {
+		if err := service.ValidateTaskArtifactBaseURL(option.Value.(string)); err != nil {
 			common.ApiError(c, err)
 			return
 		}
@@ -432,7 +483,7 @@ func UpdateOption(c *gin.Context) {
 		}
 		return
 	}
-	// 出于安全考虑只记录被修改的配置项名称，不记录配置值（可能含密钥等敏感信息）。
+	// 出于安全原因只记录被修改的配置项名称，不记录配置值（可能包含密钥等敏感信息）。
 	recordManageAudit(c, "option.update", map[string]any{
 		"key": option.Key,
 	})
@@ -440,4 +491,68 @@ func UpdateOption(c *gin.Context) {
 		"success": true,
 		"message": "",
 	})
+}
+
+func validateBillingOptionInput(c *gin.Context, key, value string, tenantID int, isDefault bool) bool {
+	switch key {
+	case "billing_setting.billing_expr":
+		expressions := make(map[string]string)
+		if err := common.UnmarshalJsonStr(value, &expressions); err != nil {
+			common.ApiErrorT(c, "Billing expressions must be a JSON object mapping models to expressions: {{error}}", map[string]any{"error": err.Error()})
+			return false
+		}
+		models := make([]string, 0, len(expressions))
+		for modelName := range expressions {
+			models = append(models, modelName)
+		}
+		sort.Strings(models)
+		var storedVariants map[string]string
+		if isDefault || tenantID <= 0 {
+			storedVariants = billing_setting.GetPluginBillingExprCopy()
+		} else {
+			tenantOpts, err := model.TenantOptions(tenantID)
+			if err != nil {
+				common.ApiError(c, err)
+				return false
+			}
+			if raw := tenantOpts[billing_setting.PluginBillingExprOption]; raw != "" {
+				_ = common.UnmarshalJsonStr(raw, &storedVariants)
+			}
+		}
+		for _, modelName := range models {
+			variants := make(map[string]any)
+			for exprKey, expression := range storedVariants {
+				if plugin, name, ok := billing_setting.SplitPluginBillingExprKey(exprKey); ok && name == modelName {
+					variants[plugin] = expression
+				}
+			}
+			if err := model.ValidateModelPricing(modelName, model.PricingValues{
+				"billing_setting.billing_expr":          expressions[modelName],
+				billing_setting.PluginBillingExprOption: variants,
+			}); err != nil {
+				common.ApiErrorT(c, "Invalid billing expression for model {{model}}: {{error}}", map[string]any{"model": modelName, "error": err.Error()})
+				return false
+			}
+		}
+	case billing_setting.PluginBillingExprOption:
+		var expressions map[string]string
+		if err := common.UnmarshalJsonStr(value, &expressions); err != nil || expressions == nil {
+			common.ApiErrorMsg(c, "plugin billing expressions must be a JSON object")
+			return false
+		}
+		for exprKey, expression := range expressions {
+			plugin, name, valid := billing_setting.SplitPluginBillingExprKey(exprKey)
+			if !valid {
+				common.ApiErrorMsg(c, "invalid plugin billing expression key: "+exprKey)
+				return false
+			}
+			if err := model.ValidateModelPricing(name, model.PricingValues{
+				billing_setting.PluginBillingExprOption: map[string]any{plugin: expression},
+			}); err != nil {
+				common.ApiError(c, err)
+				return false
+			}
+		}
+	}
+	return true
 }

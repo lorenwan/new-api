@@ -17,8 +17,10 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
 
-var group2model2channels map[string]map[string][]int // enabled channel
-var channelsIDM map[int]*Channel                     // all channels include disabled
+var tenantGroup2model2channels map[int]map[string]map[string][]int // tenant -> group -> model -> enabled channel IDs
+var group2model2channels map[string]map[string][]int               // default tenant enabled channel view (compat)
+var cachedDefaultTenantID int                                      // refreshed by InitChannelCache outside hot-path locks
+var channelsIDM map[int]*Channel                                   // all channels include disabled
 // channel2advancedCustomConfig caches parsed Advanced Custom (type 58) configs so
 // path-aware selection avoids re-parsing JSON per request. Refreshed on full sync.
 var channel2advancedCustomConfig map[int]*kitdto.AdvancedCustomConfig
@@ -48,43 +50,50 @@ func InitChannelCache() {
 			}
 		}
 	}
-	var abilities []*Ability
-	DB.Find(&abilities)
-	groups := make(map[string]bool)
-	for _, ability := range abilities {
-		groups[ability.Group] = true
-	}
-	newGroup2model2channels := make(map[string]map[string][]int)
-	for group := range groups {
-		newGroup2model2channels[group] = make(map[string][]int)
-	}
+	newTenantGroup2model2channels := make(map[int]map[string]map[string][]int)
 	for _, channel := range channels {
 		if channel.Status != common.ChannelStatusEnabled {
 			continue // skip disabled channels
 		}
+		effectiveTID := resolveEffectiveTenantID(DB, channel.TenantID)
+		groupMap := newTenantGroup2model2channels[effectiveTID]
+		if groupMap == nil {
+			groupMap = make(map[string]map[string][]int)
+			newTenantGroup2model2channels[effectiveTID] = groupMap
+		}
 		groups := strings.SplitSeq(channel.Group, ",")
 		for group := range groups {
+			if groupMap[group] == nil {
+				groupMap[group] = make(map[string][]int)
+			}
 			models := channel.GetModels()
 			for _, model := range models {
-				if _, ok := newGroup2model2channels[group][model]; !ok {
-					newGroup2model2channels[group][model] = make([]int, 0)
-				}
-				newGroup2model2channels[group][model] = append(newGroup2model2channels[group][model], channel.Id)
+				groupMap[group][model] = append(groupMap[group][model], channel.Id)
 			}
 		}
 	}
 
 	// sort by priority
-	for group, model2channels := range newGroup2model2channels {
-		for model, channels := range model2channels {
-			sort.Slice(channels, func(i, j int) bool {
-				return newChannelId2channel[channels[i]].GetPriority() > newChannelId2channel[channels[j]].GetPriority()
-			})
-			newGroup2model2channels[group][model] = channels
+	for _, groupMap := range newTenantGroup2model2channels {
+		for group, model2channels := range groupMap {
+			for model, channels := range model2channels {
+				sort.Slice(channels, func(i, j int) bool {
+					return newChannelId2channel[channels[i]].GetPriority() > newChannelId2channel[channels[j]].GetPriority()
+				})
+				groupMap[group][model] = channels
+			}
 		}
 	}
 
+	defTenantID := resolveEffectiveTenantID(DB, 0)
+	newGroup2model2channels := newTenantGroup2model2channels[defTenantID]
+	if newGroup2model2channels == nil {
+		newGroup2model2channels = make(map[string]map[string][]int)
+	}
+
 	channelSyncLock.Lock()
+	cachedDefaultTenantID = defTenantID
+	tenantGroup2model2channels = newTenantGroup2model2channels
 	group2model2channels = newGroup2model2channels
 	//channelsIDM = newChannelId2channel
 	for i, channel := range newChannelId2channel {
@@ -120,7 +129,33 @@ func SyncChannelCache(frequency int) {
 	}
 }
 
+func tenantBucketLocked(tenantID int, isDefault bool) map[string]map[string][]int {
+	effectiveTID := tenantID
+	if effectiveTID <= 0 {
+		effectiveTID = cachedDefaultTenantID
+	}
+	if tenantGroup2model2channels != nil {
+		return tenantGroup2model2channels[effectiveTID]
+	}
+	if isDefault {
+		return group2model2channels
+	}
+	return nil
+}
+
 func GetRandomSatisfiedChannel(
+	group string,
+	model string,
+	retry int,
+	filters []dto.ChannelFilter,
+) (*Channel, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetRandomSatisfiedChannelForTenant(tenantID, isDefault, group, model, retry, filters)
+}
+
+func GetRandomSatisfiedChannelForTenant(
+	tenantID int,
+	isDefault bool,
 	group string,
 	model string,
 	retry int,
@@ -128,19 +163,21 @@ func GetRandomSatisfiedChannel(
 ) (*Channel, error) {
 	// if memory cache is disabled, get channel directly from database
 	if !common.MemoryCacheEnabled {
-		return GetChannel(group, model, retry, filters)
+		return GetTenantChannel(tenantID, isDefault, group, model, retry, filters)
 	}
 
 	channelSyncLock.RLock()
 	defer channelSyncLock.RUnlock()
 
+	bucket := tenantBucketLocked(tenantID, isDefault)
+
 	// First, try to find channels with the exact model name.
-	channels, _ := filterCandidateIDs(group2model2channels[group][model], model, filters)
+	channels, _ := filterCandidateIDs(bucket[group][model], model, filters)
 
 	// If no channels found, try to find channels with the normalized model name.
 	if len(channels) == 0 {
 		normalizedModel := ratio_setting.RoutingMatchModelName(model)
-		channels, _ = filterCandidateIDs(group2model2channels[group][normalizedModel], model, filters)
+		channels, _ = filterCandidateIDs(bucket[group][normalizedModel], model, filters)
 	}
 
 	if len(channels) == 0 {
@@ -236,6 +273,17 @@ func CacheGetChannel(id int) (*Channel, error) {
 	return c, nil
 }
 
+func CacheGetChannelForTenant(tenantID int, isDefault bool, id int) (*Channel, error) {
+	c, err := CacheGetChannel(id)
+	if err != nil {
+		return nil, err
+	}
+	if !matchesTenantID(c.TenantID, tenantID, isDefault) {
+		return nil, fmt.Errorf("channel #%d no longer exists", id)
+	}
+	return c, nil
+}
+
 func CacheGetChannelInfo(id int) (*ChannelInfo, error) {
 	if !common.MemoryCacheEnabled {
 		channel, err := GetChannelById(id, true)
@@ -264,15 +312,20 @@ func CacheUpdateChannelStatus(id int, status int) {
 		channel.Status = status
 	}
 	if status != common.ChannelStatusEnabled {
-		// delete the channel from group2model2channels
-		for group, model2channels := range group2model2channels {
-			for model, channels := range model2channels {
-				for i, channelId := range channels {
-					if channelId == id {
-						// remove the channel from the slice
-						group2model2channels[group][model] = append(channels[:i], channels[i+1:]...)
-						break
-					}
+		removeChannelFromGroupMap(group2model2channels, id)
+		for _, groupMap := range tenantGroup2model2channels {
+			removeChannelFromGroupMap(groupMap, id)
+		}
+	}
+}
+
+func removeChannelFromGroupMap(groupMap map[string]map[string][]int, id int) {
+	for group, model2channels := range groupMap {
+		for model, channels := range model2channels {
+			for i, channelId := range channels {
+				if channelId == id {
+					groupMap[group][model] = append(channels[:i], channels[i+1:]...)
+					break
 				}
 			}
 		}

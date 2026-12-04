@@ -345,7 +345,7 @@ func TestAdminUserVerificationPolicy(t *testing.T) {
 		operator, identity, target := setupAdminUserTest(t)
 		require.NoError(t, model.DB.Model(operator).Update("access_token", "legacy-admin-token").Error)
 		proof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAdminUserDelete, Context: []byte(fmt.Sprintf(`{"user_id":%d}`, target.Id))}, service.VerificationMethodPassword)
-		response := accessTokenRequest(newAccessTokenTestRouter(), http.MethodDelete, fmt.Sprintf("/api/user/%d", target.Id), "legacy-admin-token", proof, "")
+		response := accessTokenRequest(newAccessTokenTestRouter(), http.MethodDelete, fmt.Sprintf("/api/user/%d?scope=platform", target.Id), "legacy-admin-token", proof, "")
 		assert.Equal(t, http.StatusForbidden, response.Code)
 		assert.Equal(t, "SECURITY_PROOF_INVALID", decodeSecurityEnrollmentResponse(t, response).Code)
 		_, err := model.GetUserById(target.Id, false)
@@ -362,7 +362,7 @@ func TestAdminUserVerificationPolicy(t *testing.T) {
 		var proof service.SecurityProof
 		require.NoError(t, common.Unmarshal(body.Data, &proof))
 
-		response = accessTokenRequest(router, http.MethodDelete, fmt.Sprintf("/api/user/%d", target.Id), raw, proof.ProofToken, "")
+		response = accessTokenRequest(router, http.MethodDelete, fmt.Sprintf("/api/user/%d?scope=platform", target.Id), raw, proof.ProofToken, "")
 		body = decodeSecurityEnrollmentResponse(t, response)
 		require.True(t, body.Success, body.Message)
 		_, err := model.GetUserById(target.Id, true)

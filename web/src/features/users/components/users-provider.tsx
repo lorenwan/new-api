@@ -24,9 +24,13 @@ import {
 } from '@/features/auth/secure-verification'
 import useDialogState from '@/hooks/use-dialog'
 
+import type { UserScope } from '../api'
 import type { User, UsersDialogType } from '../types'
 
+const defaultScope: UserScope = { scope: 'platform' }
+
 type UsersContextType = {
+  scope: UserScope
   open: UsersDialogType | null
   setOpen: (str: UsersDialogType | null) => void
   currentRow: User | null
@@ -43,7 +47,7 @@ type UsersContextType = {
 
 const UsersContext = React.createContext<UsersContextType | null>(null)
 
-export function UsersProvider({ children }: { children: React.ReactNode }) {
+export function UsersProvider({ children, scope = defaultScope }: { children: React.ReactNode; scope?: UserScope }) {
   const [open, setOpen] = useDialogState<UsersDialogType>(null)
   const [currentRow, setCurrentRow] = useState<User | null>(null)
   const [refreshTrigger, setRefreshTrigger] = useState(0)
@@ -60,6 +64,7 @@ export function UsersProvider({ children }: { children: React.ReactNode }) {
 
   const value = useMemo(
     () => ({
+      scope,
       open,
       setOpen,
       currentRow,
@@ -70,6 +75,7 @@ export function UsersProvider({ children }: { children: React.ReactNode }) {
       verificationActive,
     }),
     [
+      scope,
       open,
       setOpen,
       currentRow,

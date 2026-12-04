@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { api, getFreshAuthHeaders, type ApiRequestConfig } from '@/lib/api'
 import { createServerError } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 import type { UsageLog } from './data/schema'
 import { buildQueryParams } from './lib/query-params'
@@ -101,6 +102,12 @@ export async function exportLogs(
   const queryParams = buildQueryParams(
     params as unknown as Record<string, unknown>
   )
+  if (typeof window !== 'undefined' && !queryParams.has('tenant')) {
+    const tenant = new URLSearchParams(window.location.search).get('tenant')
+    if (tenant) {
+      queryParams.set('tenant', tenant)
+    }
+  }
   const response = await fetch(
     `${buildApiPath('/api/log', isAdmin)}/export?${queryParams}`,
     {
@@ -174,10 +181,16 @@ const taskArtifactRequestConfig = {
   skipErrorHandler: true,
 } satisfies ApiRequestConfig
 
-export async function getTaskArtifacts(taskId: string) {
+export async function getTaskArtifacts(
+  taskId: string,
+  tenant = getCurrentTenantKey()
+) {
   const response = await api.get<TaskArtifactsResponse>(
     `/api/task/${encodeURIComponent(taskId)}/artifacts`,
-    taskArtifactRequestConfig
+    {
+      ...taskArtifactRequestConfig,
+      params: tenant && tenant !== 'default' ? { tenant } : undefined,
+    }
   )
   return parseTaskArtifactsResponse(response.data)
 }

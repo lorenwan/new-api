@@ -44,6 +44,7 @@ const (
 
 var channelUpstreamModelUpdateSelectFields = []string{
 	"id",
+	"tenant_id",
 	"name",
 	"type",
 	"key",
@@ -786,7 +787,7 @@ type upstreamModelUpdateSummary struct {
 // scheduled job calls (force=false, allowAutoApply=true); the manual "detect
 // all" trigger calls (force=true, allowAutoApply=false) so it always re-checks
 // and only stages changes for explicit review.
-func runChannelUpstreamModelUpdateTaskOnce(ctx context.Context, force bool, allowAutoApply bool, report func(processed, total int)) upstreamModelUpdateSummary {
+func runChannelUpstreamModelUpdateTaskOnce(ctx context.Context, taskTenantID int, force bool, allowAutoApply bool, report func(processed, total int)) upstreamModelUpdateSummary {
 	checkedChannels := 0
 	failedChannels := 0
 	failedChannelIDs := make([]int, 0)
@@ -799,10 +800,21 @@ func runChannelUpstreamModelUpdateTaskOnce(ctx context.Context, force bool, allo
 	removeModelSamples := make([]string, 0)
 	refreshNeeded := false
 
+	scopeTenant := taskTenantID > 0
+	var filterTID int
+	var filterIsDefault bool
+	if scopeTenant {
+		filterTID, filterIsDefault = model.ResolveTenantFilterTarget(model.DB, taskTenantID)
+	}
+
 	// Count the enabled channels up front so progress can be reported as a
 	// percentage; a count error is non-fatal (progress just won't show a %).
 	var totalChannels int64
-	if err := model.DB.Model(&model.Channel{}).Where("status = ?", common.ChannelStatusEnabled).Count(&totalChannels).Error; err != nil {
+	countQuery := model.DB.Model(&model.Channel{}).Where("status = ?", common.ChannelStatusEnabled)
+	if scopeTenant {
+		countQuery = model.ApplyChannelTenantFilter(countQuery, filterTID, filterIsDefault)
+	}
+	if err := countQuery.Count(&totalChannels).Error; err != nil {
 		totalChannels = 0
 	}
 	processed := 0
@@ -819,6 +831,9 @@ scanLoop:
 			Where("status = ?", common.ChannelStatusEnabled).
 			Order("id asc").
 			Limit(channelUpstreamModelUpdateTaskBatchSize)
+		if scopeTenant {
+			query = model.ApplyChannelTenantFilter(query, filterTID, filterIsDefault)
+		}
 		if lastID > 0 {
 			query = query.Where("id > ?", lastID)
 		}
@@ -968,7 +983,8 @@ func ApplyChannelUpstreamModelUpdates(c *gin.Context) {
 		return
 	}
 
-	channel, err := model.GetChannelById(req.ID, true)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	channel, err := model.GetChannelByIdForTenant(tenantID, isDefault, req.ID, true)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1024,7 +1040,8 @@ func DetectChannelUpstreamModelUpdates(c *gin.Context) {
 		return
 	}
 
-	channel, err := model.GetChannelById(req.ID, true)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	channel, err := model.GetChannelByIdForTenant(tenantID, isDefault, req.ID, true)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1110,9 +1127,9 @@ func collectPendingApplyUpstreamModelChanges(settings dto.ChannelOtherSettings) 
 	return normalizeModelNames(settings.UpstreamModelUpdateLastDetectedModels), normalizeModelNames(settings.UpstreamModelUpdateLastRemovedModels)
 }
 
-func findEnabledChannelsAfterID(lastID int, batchSize int) ([]*model.Channel, error) {
+func findEnabledChannelsAfterID(tenantID int, isDefault bool, lastID int, batchSize int) ([]*model.Channel, error) {
 	var channels []*model.Channel
-	query := model.DB.
+	query := model.ApplyChannelTenantFilter(model.DB, tenantID, isDefault).
 		Select(channelUpstreamModelUpdateSelectFields).
 		Where("status = ?", common.ChannelStatusEnabled).
 		Order("id asc").
@@ -1124,6 +1141,7 @@ func findEnabledChannelsAfterID(lastID int, batchSize int) ([]*model.Channel, er
 }
 
 func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	results := make([]applyAllChannelUpstreamModelUpdatesResult, 0)
 	failed := make([]int, 0)
 	refreshNeeded := false
@@ -1132,7 +1150,7 @@ func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 
 	lastID := 0
 	for {
-		channels, err := findEnabledChannelsAfterID(lastID, channelUpstreamModelUpdateTaskBatchSize)
+		channels, err := findEnabledChannelsAfterID(tenantID, isDefault, lastID, channelUpstreamModelUpdateTaskBatchSize)
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -1214,7 +1232,8 @@ func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 // manual run is rejected so the caller does not mistake a scheduled run for this
 // manual one.
 func DetectAllChannelUpstreamModelUpdates(c *gin.Context) {
-	task, created, err := service.EnqueueSystemTask(model.SystemTaskTypeModelUpdate, modelUpdateTaskPayload{Manual: true})
+	tenantID, isDefault := resolveCatalogTenant(c)
+	task, created, err := service.EnqueueSystemTaskForTenant(tenantID, isDefault, model.SystemTaskTypeModelUpdate, modelUpdateTaskPayload{Manual: true})
 	if err != nil {
 		common.ApiError(c, err)
 		return

@@ -146,6 +146,18 @@ Accounts, channels, plugin installation states, usage, prices, and costs shown b
 | Asynchronous tasks | Extend image, video, and other task APIs with JavaScript plugins, including task status and output retrieval |
 | Web console | Configure channels and models, inspect usage and audit logs, and try models in the playground; available in English, Simplified Chinese, Traditional Chinese, French, Japanese, Russian, and Vietnamese |
 
+### Multi-tenancy
+
+A deployment can serve multiple tenants through one site and sign-in. A user can belong to several tenants and have a different role and user group in each.
+
+- **Platform Root** uses **Manage tenants** to create or disable tenants, assign existing users to tenants, and appoint tenant Roots. Site branding and sign-in settings are shared across the deployment.
+- **Tenant Roots and Admins** manage their tenant's users, channels, channel groups, user groups, and models according to their permissions. Each tenant creates its own upstream channels. Tenant-level pricing and payment merchant settings follow the existing role requirements.
+- **Members** switch tenants using **Current tenant** next to the avatar. Create a separate API key in each tenant you want to call. Balances, subscriptions, usage logs, and tasks are scoped to their tenant.
+
+For a fresh deployment, finish the setup wizard, sign in as the platform Root, and open **Manage tenants**. After assigning members, switch to the new tenant, add an upstream channel and its models, then create a key and try a request. Public registration on the shared site places new users in the automatically created default tenant.
+
+For an existing deployment, back up the database and rehearse the upgrade on a copy. The application prepares the schema and creates the default tenant. Operators handle historical business-data backfill and verify that existing keys, balances, pending orders, and tasks still work in the default tenant. See the [multi-tenant specification](./MULTI_TENANT_SPEC.md) and [technical design](./MULTI_TENANT_TECH_DESIGN.md) for details in Chinese.
+
 ### Protocols and endpoints
 
 | Interface | Common endpoints |
@@ -207,6 +219,8 @@ curl --fail-with-body http://localhost:3000/v1/responses \
 <a id="deployment"></a>
 
 ## Deployment
+
+To deploy this checkout's multi-tenant code, build it with `docker build -t new-api:local .` and set the Compose service `new-api` image to `new-api:local`. Keep the existing database and persistent volumes when replacing the application container.
 
 ### Docker Compose
 

@@ -21,6 +21,7 @@ import { useTranslation } from 'react-i18next'
 
 import useDialogState from '@/hooks/use-dialog'
 import { handleServerError } from '@/lib/handle-server-error'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 import { fetchTokenKey, fetchTokenKeysBatch } from '../api'
 import { ERROR_MESSAGES } from '../constants'
@@ -58,6 +59,19 @@ export function ApiKeysProvider({ children }: { children: React.ReactNode }) {
 
   const [copiedKeyId, setCopiedKeyId] = useState<number | null>(null)
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const tenantKey = getCurrentTenantKey()
+  const prevTenantRef = useRef(tenantKey)
+
+  useEffect(() => {
+    if (prevTenantRef.current === tenantKey) return
+    prevTenantRef.current = tenantKey
+    setOpen(null)
+    setCurrentRow(null)
+    setResolvedKey('')
+    setResolvedKeys({})
+    setLoadingKeys({})
+    pendingRequests.current = {}
+  }, [tenantKey, setOpen])
 
   useEffect(() => {
     return () => clearTimeout(copiedTimerRef.current)

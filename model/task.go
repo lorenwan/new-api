@@ -51,18 +51,19 @@ const TaskRefundLegacyCutoff int64 = 1771718400 // 2026-02-22 00:00:00 UTC
 
 type Task struct {
 	ID         int64                 `json:"id" gorm:"primary_key;AUTO_INCREMENT"`
+	TenantID   int                   `json:"tenant_id" gorm:"not null;default:0;index;index:idx_tasks_tenant_user_task,priority:1;index:idx_tasks_tenant_submit,priority:1"`
 	CreatedAt  int64                 `json:"created_at" gorm:"index"`
 	UpdatedAt  int64                 `json:"updated_at"`
-	TaskID     string                `json:"task_id" gorm:"type:varchar(191);index"` // 第三方id，不一定有/ song id\ Task id
-	Platform   constant.TaskPlatform `json:"platform" gorm:"type:varchar(30);index"` // 平台
-	UserId     int                   `json:"user_id" gorm:"index"`
+	TaskID     string                `json:"task_id" gorm:"type:varchar(191);index;index:idx_tasks_tenant_user_task,priority:3"` // 第三方id，不一定有/ song id\ Task id
+	Platform   constant.TaskPlatform `json:"platform" gorm:"type:varchar(30);index"`                                             // 平台
+	UserId     int                   `json:"user_id" gorm:"index;index:idx_tasks_tenant_user_task,priority:2"`
 	Group      string                `json:"group" gorm:"type:varchar(50)"` // 修正计费用
 	ChannelId  int                   `json:"channel_id" gorm:"index"`
 	Quota      int                   `json:"quota"`
 	Action     string                `json:"action" gorm:"type:varchar(40);index"` // 任务类型, song, lyrics, description-mode
 	Status     TaskStatus            `json:"status" gorm:"type:varchar(20);index"` // 任务状态
 	FailReason string                `json:"fail_reason"`
-	SubmitTime int64                 `json:"submit_time" gorm:"index"`
+	SubmitTime int64                 `json:"submit_time" gorm:"index;index:idx_tasks_tenant_submit,priority:2"`
 	StartTime  int64                 `json:"start_time" gorm:"index"`
 	FinishTime int64                 `json:"finish_time" gorm:"index"`
 	Progress   string                `json:"progress" gorm:"type:varchar(20);index"`
@@ -148,6 +149,7 @@ type TaskPrivateData struct {
 // submission. The request id and path are in Execution; the model, group,
 // user, channel and token are on the task.
 type TaskRequestPlugins struct {
+	TenantID int `json:"tenant_id,omitempty"`
 	// Instances are the ids of the report instances that matched.
 	Instances   []string `json:"instances"`
 	Format      string   `json:"format"`
@@ -259,6 +261,7 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 
 // SyncTaskQueryParams 用于包含所有搜索条件的结构体，可以根据需求添加更多字段
 type SyncTaskQueryParams struct {
+	TenantID       int
 	Platform       constant.TaskPlatform
 	ChannelID      string
 	TaskID         string
@@ -273,43 +276,53 @@ type SyncTaskQueryParams struct {
 func InitTask(platform constant.TaskPlatform, relayInfo *commonRelay.RelayInfo) *Task {
 	properties := Properties{}
 	privateData := TaskPrivateData{}
-	if relayInfo != nil && relayInfo.ChannelMeta != nil {
-		// A New API channel may rotate between several gateway tokens, so the
-		// task keeps the key that submitted it and polls with the same identity.
-		if relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeGemini ||
-			relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeVertexAi ||
-			relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeNewAPI {
-			privateData.Key = relayInfo.ChannelMeta.ApiKey
-		}
-		if relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeTaskPlugin {
-			if credential, ok := jsplugin.ParseCredential(relayInfo.ChannelMeta.ApiKey); ok {
-				privateData.CredentialAccount = credential.AccountID
+	tenantID := 0
+	userID := 0
+	usingGroup := ""
+	channelID := 0
+	taskID := ""
+	if relayInfo != nil {
+		tenantID = relayInfo.TenantID
+		userID = relayInfo.UserId
+		usingGroup = relayInfo.UsingGroup
+		channelID = relayInfo.ChannelId
+		if relayInfo.ChannelMeta != nil {
+			// A New API channel may rotate between several gateway tokens, so the
+			// task keeps the key that submitted it and polls with the same identity.
+			if relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeGemini ||
+				relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeVertexAi ||
+				relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeNewAPI {
+				privateData.Key = relayInfo.ChannelMeta.ApiKey
+			}
+			if relayInfo.ChannelMeta.ChannelType == constant.ChannelTypeTaskPlugin {
+				if credential, ok := jsplugin.ParseCredential(relayInfo.ChannelMeta.ApiKey); ok {
+					privateData.CredentialAccount = credential.AccountID
+				}
+			}
+			if relayInfo.UpstreamModelName != "" {
+				properties.UpstreamModelName = relayInfo.UpstreamModelName
+			}
+			if relayInfo.OriginModelName != "" {
+				properties.OriginModelName = relayInfo.OriginModelName
 			}
 		}
-		if relayInfo.UpstreamModelName != "" {
-			properties.UpstreamModelName = relayInfo.UpstreamModelName
-		}
-		if relayInfo.OriginModelName != "" {
-			properties.OriginModelName = relayInfo.OriginModelName
+		if relayInfo.TaskRelayInfo != nil && relayInfo.TaskRelayInfo.PublicTaskID != "" {
+			taskID = relayInfo.TaskRelayInfo.PublicTaskID
 		}
 	}
-
-	// 使用预生成的公开 ID（如果有），否则新生成
-	taskID := ""
-	if relayInfo.TaskRelayInfo != nil && relayInfo.TaskRelayInfo.PublicTaskID != "" {
-		taskID = relayInfo.TaskRelayInfo.PublicTaskID
-	} else {
+	if taskID == "" {
 		taskID = GenerateTaskID()
 	}
 
 	t := &Task{
+		TenantID:    resolveEffectiveTenantID(DB, tenantID),
 		TaskID:      taskID,
-		UserId:      relayInfo.UserId,
-		Group:       relayInfo.UsingGroup,
+		UserId:      userID,
+		Group:       usingGroup,
 		SubmitTime:  time.Now().Unix(),
 		Status:      TaskStatusNotStart,
 		Progress:    "0%",
-		ChannelId:   relayInfo.ChannelId,
+		ChannelId:   channelID,
 		Platform:    platform,
 		Properties:  properties,
 		PrivateData: privateData,
@@ -323,6 +336,10 @@ func TaskGetAllUserTask(userId int, startIdx int, num int, queryParams SyncTaskQ
 
 	// 初始化查询构建器
 	query := DB.Where("user_id = ?", userId)
+	if queryParams.TenantID > 0 {
+		targetID, isDefault := ResolveTenantFilterTarget(DB, queryParams.TenantID)
+		query = applyTenantFilter(query, "", targetID, isDefault)
+	}
 
 	if queryParams.TaskID != "" {
 		query = query.Where("task_id = ?", queryParams.TaskID)
@@ -361,6 +378,10 @@ func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) []*
 
 	// 初始化查询构建器
 	query := DB
+	if queryParams.TenantID > 0 {
+		targetID, isDefault := ResolveTenantFilterTarget(DB, queryParams.TenantID)
+		query = applyTenantFilter(query, "", targetID, isDefault)
+	}
 
 	// 添加过滤条件
 	if queryParams.ChannelID != "" {
@@ -478,14 +499,55 @@ func GetUniqueByOnlyTaskId(taskId string) (*Task, bool, error) {
 	return tasks[0], true, nil
 }
 
-func GetByTaskId(userId int, taskId string) (*Task, bool, error) {
+func TaskMatchesTenant(task *Task, tenantID int) bool {
+	if task == nil {
+		return false
+	}
+	targetID, isDefault := ResolveTenantFilterTarget(DB, tenantID)
+	return matchesTenantID(task.TenantID, targetID, isDefault)
+}
+
+func IsDefaultTenantTask(task *Task) bool {
+	if task == nil {
+		return false
+	}
+	targetID, isDefault := ResolveTenantFilterTarget(DB, 0)
+	return isDefault && matchesTenantID(task.TenantID, targetID, true)
+}
+
+func GetByOnlyTaskIdForTenant(tenantID int, taskId string) (*Task, bool, error) {
 	if taskId == "" {
 		return nil, false, nil
 	}
 	var task *Task
-	var err error
-	err = DB.Where("user_id = ? and task_id = ?", userId, taskId).
-		First(&task).Error
+	query := DB.Where("task_id = ?", taskId)
+	if tenantID > 0 {
+		targetID, isDefault := ResolveTenantFilterTarget(DB, tenantID)
+		query = applyTenantFilter(query, "", targetID, isDefault)
+	}
+	err := query.First(&task).Error
+	exist, err := RecordExist(err)
+	if err != nil {
+		return nil, false, err
+	}
+	return task, exist, err
+}
+
+func GetByTaskId(userId int, taskId string) (*Task, bool, error) {
+	return GetByTaskIdForTenant(0, userId, taskId)
+}
+
+func GetByTaskIdForTenant(tenantID, userId int, taskId string) (*Task, bool, error) {
+	if taskId == "" {
+		return nil, false, nil
+	}
+	var task *Task
+	query := DB.Where("user_id = ? and task_id = ?", userId, taskId)
+	if tenantID > 0 {
+		targetID, isDefault := ResolveTenantFilterTarget(DB, tenantID)
+		query = applyTenantFilter(query, "", targetID, isDefault)
+	}
+	err := query.First(&task).Error
 	exist, err := RecordExist(err)
 	if err != nil {
 		return nil, false, err
@@ -494,13 +556,20 @@ func GetByTaskId(userId int, taskId string) (*Task, bool, error) {
 }
 
 func GetByTaskIdsForPlatforms(userID int, platforms []constant.TaskPlatform, taskIDs []string) ([]*Task, error) {
+	return GetByTaskIdsForPlatformsForTenant(0, userID, platforms, taskIDs)
+}
+
+func GetByTaskIdsForPlatformsForTenant(tenantID, userID int, platforms []constant.TaskPlatform, taskIDs []string) ([]*Task, error) {
 	if len(platforms) == 0 || len(taskIDs) == 0 {
 		return nil, nil
 	}
 	var tasks []*Task
-	err := DB.
-		Where("user_id = ? AND platform IN ? AND task_id IN ?", userID, platforms, taskIDs).
-		Find(&tasks).Error
+	query := DB.Where("user_id = ? AND platform IN ? AND task_id IN ?", userID, platforms, taskIDs)
+	if tenantID > 0 {
+		targetID, isDefault := ResolveTenantFilterTarget(DB, tenantID)
+		query = applyTenantFilter(query, "", targetID, isDefault)
+	}
+	err := query.Find(&tasks).Error
 	if err != nil {
 		return nil, err
 	}
@@ -533,6 +602,9 @@ func (Task *Task) Insert() error {
 // (for example "data" when the submit route discards the upstream snapshot)
 // while the in-memory task keeps its values for presentation.
 func (Task *Task) InsertWithContext(ctx context.Context, omitColumns ...string) error {
+	if Task.TenantID == 0 {
+		Task.TenantID = resolveEffectiveTenantID(DB, 0)
+	}
 	tx := DB.WithContext(ctx)
 	if len(omitColumns) > 0 {
 		tx = tx.Omit(omitColumns...)
@@ -628,6 +700,10 @@ type TaskQuotaUsage struct {
 func TaskCountAllTasks(queryParams SyncTaskQueryParams) int64 {
 	var total int64
 	query := DB.Model(&Task{})
+	if queryParams.TenantID > 0 {
+		targetID, isDefault := ResolveTenantFilterTarget(DB, queryParams.TenantID)
+		query = applyTenantFilter(query, "", targetID, isDefault)
+	}
 	if queryParams.ChannelID != "" {
 		query = query.Where("channel_id = ?", queryParams.ChannelID)
 	}
@@ -663,6 +739,10 @@ func TaskCountAllTasks(queryParams SyncTaskQueryParams) int64 {
 func TaskCountAllUserTask(userId int, queryParams SyncTaskQueryParams) int64 {
 	var total int64
 	query := DB.Model(&Task{}).Where("user_id = ?", userId)
+	if queryParams.TenantID > 0 {
+		targetID, isDefault := ResolveTenantFilterTarget(DB, queryParams.TenantID)
+		query = applyTenantFilter(query, "", targetID, isDefault)
+	}
 	if queryParams.TaskID != "" {
 		query = query.Where("task_id = ?", queryParams.TaskID)
 	}

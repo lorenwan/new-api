@@ -617,6 +617,23 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 		return err
 	}
 
+	if tx.Migrator().HasTable(&Tenant{}) && tx.Migrator().HasTable(&TenantUserAccount{}) {
+		var defaultTenant Tenant
+		if err := tx.Select("id").Where("slug = ?", "default").First(&defaultTenant).Error; err == nil && defaultTenant.ID > 0 {
+			account, err := EnsureTenantUserAccountWithTx(tx, defaultTenant.ID, user.Id)
+			if err != nil {
+				return err
+			}
+			account.AffQuota = user.AffQuota
+			account.Quota = user.Quota
+			if err := tx.Save(account).Error; err != nil {
+				return err
+			}
+		} else if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+	}
+
 	// 提交事务
 	return tx.Commit().Error
 }
@@ -688,7 +705,10 @@ func (user *User) Insert(inviterId int) error {
 				user.SetSetting(defaultSetting)
 			}
 
-			return tx.Create(user).Error
+			if err := tx.Create(user).Error; err != nil {
+				return err
+			}
+			return createDefaultTenantAccount(tx, user)
 		})
 	}); err != nil {
 		return err
@@ -751,7 +771,10 @@ func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
 			user.SetSetting(defaultSetting)
 		}
 
-		return tx.Create(user).Error
+		if err := tx.Create(user).Error; err != nil {
+			return err
+		}
+		return createDefaultTenantAccount(tx, user)
 	})
 }
 

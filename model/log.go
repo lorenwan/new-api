@@ -57,8 +57,9 @@ func sanitizeClickHouseLikePattern(input string) (string, error) {
 
 type Log struct {
 	Id                int    `json:"id" gorm:"index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2"`
+	TenantID          int    `json:"tenant_id" gorm:"not null;default:0;index:idx_logs_tenant_created_at,priority:1"`
 	UserId            int    `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1"`
-	CreatedAt         int64  `json:"created_at" gorm:"bigint;index:idx_created_at_id,priority:1;index:idx_created_at_type"`
+	CreatedAt         int64  `json:"created_at" gorm:"bigint;index:idx_created_at_id,priority:1;index:idx_created_at_type;index:idx_logs_tenant_created_at,priority:2"`
 	Type              int    `json:"type" gorm:"index:idx_created_at_type"`
 	Content           string `json:"content"`
 	Username          string `json:"username" gorm:"index;index:index_username_model_name,priority:2;default:''"`
@@ -136,12 +137,12 @@ func FormatRootLogs(logs []*Log) {
 	}
 }
 
-func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
+func GetLogByTokenId(tokenId int, scopes ...TenantQueryScope) (logs []*Log, err error) {
 	order := "id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("")
 	}
-	err = LOG_DB.Model(&Log{}).Where("token_id = ?", tokenId).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
+	err = reportingScope(scopes).Apply(LOG_DB.Model(&Log{}), "").Where("token_id = ?", tokenId).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
 	formatUserLogs(logs, 0)
 	return logs, err
 }
@@ -251,6 +252,10 @@ func RecordOperationAuditLog(logUserId, actorRole int, content string, ip string
 }
 
 func RecordTopupLog(userId int, content *common.Message, callerIp string, paymentMethod string, callbackPaymentMethod string) {
+	RecordTopupLogForTenant(0, userId, content, callerIp, paymentMethod, callbackPaymentMethod)
+}
+
+func RecordTopupLogForTenant(tenantID int, userId int, content *common.Message, callerIp string, paymentMethod string, callbackPaymentMethod string) {
 	username, _ := GetUsernameById(userId, false)
 	other := NewLogOther()
 	other.MergeAdmin(map[string]any{
@@ -262,6 +267,7 @@ func RecordTopupLog(userId int, content *common.Message, callerIp string, paymen
 		"version":                 common.Version,
 	})
 	log := &Log{
+		TenantID:  resolveEffectiveTenantID(DB, tenantID),
 		UserId:    userId,
 		Username:  username,
 		CreatedAt: common.GetTimestamp(),
@@ -274,6 +280,15 @@ func RecordTopupLog(userId int, content *common.Message, callerIp string, paymen
 	if err != nil {
 		common.SysLog(common.LogText("failed to record topup log: %s", err.Error()))
 	}
+}
+
+func logTenantID(c *gin.Context) int {
+	if c != nil {
+		if id := c.GetInt("tenant_id"); id > 0 {
+			return id
+		}
+	}
+	return resolveEffectiveTenantID(DB, 0)
 }
 
 func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string, tokenName string, content string, tokenId int, useTimeSeconds int,
@@ -291,6 +306,7 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 		}
 	}
 	log := &Log{
+		TenantID:         logTenantID(c),
 		UserId:           userId,
 		Username:         username,
 		CreatedAt:        common.GetTimestamp(),
@@ -359,7 +375,9 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 			needRecordIp = true
 		}
 	}
+	tenantID := logTenantID(c)
 	log := &Log{
+		TenantID:         tenantID,
 		UserId:           userId,
 		Username:         username,
 		CreatedAt:        createdAt,
@@ -398,6 +416,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 			cacheCreationTokens, _ = other.public["cache_write_tokens"].(int)
 		}
 		LogQuotaData(QuotaDataLogParams{
+			TenantID:            tenantID,
 			UserID:              userId,
 			Username:            username,
 			ModelName:           params.ModelName,
@@ -415,6 +434,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 }
 
 type RecordTaskBillingLogParams struct {
+	TenantID  int
 	UserId    int
 	LogType   int
 	Content   []*common.Message
@@ -433,14 +453,25 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	}
 	username, _ := GetUsernameById(params.UserId, false)
 	tokenName := ""
+	tenantID := params.TenantID
 	if params.TokenId > 0 {
 		if token, err := GetTokenById(params.TokenId); err == nil {
 			tokenName = token.Name
+			if tenantID == 0 {
+				tenantID = token.TenantID
+			}
 		}
 	}
+	if tenantID == 0 && params.ChannelId > 0 {
+		if channel, err := CacheGetChannel(params.ChannelId); err == nil {
+			tenantID = channel.TenantID
+		}
+	}
+	tenantID = resolveEffectiveTenantID(DB, tenantID)
 	createdAt := common.GetTimestamp()
 	other := params.Other
 	log := &Log{
+		TenantID:  tenantID,
 		UserId:    params.UserId,
 		Username:  username,
 		CreatedAt: createdAt,
@@ -464,6 +495,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 			nodeName = common.NodeName
 		}
 		LogQuotaData(QuotaDataLogParams{
+			TenantID:  tenantID,
 			UserID:    params.UserId,
 			Username:  username,
 			ModelName: params.ModelName,
@@ -480,6 +512,8 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 // LogFilter is the usage-log search shared by the log list and the log export.
 // Username and Channel are administrator filters.
 type LogFilter struct {
+	Tenant            TenantQueryScope
+	UserID            int // Server-selected identity for self statistics.
 	Type              int
 	StartTimestamp    int64
 	EndTimestamp      int64
@@ -494,6 +528,10 @@ type LogFilter struct {
 
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	var err error
+	tx = f.Tenant.Apply(tx, "logs")
+	if f.UserID > 0 {
+		tx = tx.Where("logs.user_id = ?", f.UserID)
+	}
 	if f.Type != LogTypeUnknown {
 		tx = tx.Where("logs.type = ?", f.Type)
 	}
@@ -563,7 +601,7 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 		if common.MemoryCacheEnabled {
 			// Cache get channel
 			for _, channelId := range channelIds.Items() {
-				if cacheChannel, err := CacheGetChannel(channelId); err == nil {
+				if cacheChannel, err := CacheGetChannel(channelId); err == nil && filter.Tenant.Matches(cacheChannel.TenantID) {
 					channels = append(channels, struct {
 						Id   int    `gorm:"column:id"`
 						Name string `gorm:"column:name"`
@@ -575,7 +613,7 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 			}
 		} else {
 			// Bulk query channels from DB
-			if err = DB.Table("channels").Select("id, name").Where("id IN ?", channelIds.Items()).Find(&channels).Error; err != nil {
+			if err = filter.Tenant.Apply(DB.Table("channels"), "").Select("id, name").Where("id IN ?", channelIds.Items()).Find(&channels).Error; err != nil {
 				return logs, total, err
 			}
 		}
@@ -634,7 +672,7 @@ func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log
 		if log.ChannelId != 0 {
 			name, ok := channelNames[log.ChannelId]
 			if !ok {
-				if channel, err := CacheGetChannel(log.ChannelId); err == nil {
+				if channel, err := CacheGetChannel(log.ChannelId); err == nil && filter.Tenant.Matches(channel.TenantID) {
 					name = channel.Name
 				}
 				channelNames[log.ChannelId] = name
@@ -690,12 +728,21 @@ type Stat struct {
 	Tpm   int `json:"tpm"`
 }
 
-func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
+func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, filters ...LogFilter) (stat Stat, err error) {
 	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
 
 	// 为rpm和tpm创建单独的查询
 	rpmTpmQuery := LOG_DB.Table("logs").Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
 
+	if len(filters) > 0 {
+		tx = filters[0].Tenant.Apply(tx, "")
+		rpmTpmQuery = filters[0].Tenant.Apply(rpmTpmQuery, "")
+		if filters[0].UserID > 0 {
+			tx = tx.Where("user_id = ?", filters[0].UserID)
+			rpmTpmQuery = rpmTpmQuery.Where("user_id = ?", filters[0].UserID)
+			username = ""
+		}
+	}
 	if tx, err = applyExplicitLogTextFilter(tx, "username", username); err != nil {
 		return stat, err
 	}

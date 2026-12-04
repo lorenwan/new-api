@@ -77,7 +77,8 @@ func (j *JSONValue) UnmarshalJSON(data []byte) error {
 
 type PrefillGroup struct {
 	Id          int            `json:"id"`
-	Name        string         `json:"name" gorm:"size:64;not null;uniqueIndex:uk_prefill_name,where:deleted_at IS NULL"`
+	TenantID    int            `json:"tenant_id,omitempty" gorm:"not null;default:0;uniqueIndex:uk_tenant_prefill_name,priority:1,where:deleted_at IS NULL"`
+	Name        string         `json:"name" gorm:"size:64;not null;uniqueIndex:uk_tenant_prefill_name,priority:2,where:deleted_at IS NULL"`
 	Type        string         `json:"type" gorm:"size:32;index;not null"`
 	Items       JSONValue      `json:"items" gorm:"type:json"`
 	Description string         `json:"description,omitempty" gorm:"type:varchar(255)"`
@@ -88,6 +89,7 @@ type PrefillGroup struct {
 
 // Insert 新建组
 func (g *PrefillGroup) Insert() error {
+	g.TenantID = resolveEffectiveTenantID(DB, g.TenantID)
 	now := common.GetTimestamp()
 	g.CreatedTime = now
 	g.UpdatedTime = now
@@ -96,18 +98,33 @@ func (g *PrefillGroup) Insert() error {
 
 // IsPrefillGroupNameDuplicated 检查组名称是否重复（排除自身 ID）
 func IsPrefillGroupNameDuplicated(id int, name string) (bool, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return IsPrefillGroupNameDuplicatedForTenant(tenantID, isDefault, id, name)
+}
+
+func IsPrefillGroupNameDuplicatedForTenant(tenantID int, isDefault bool, id int, name string) (bool, error) {
 	if name == "" {
 		return false, nil
 	}
 	var cnt int64
-	err := DB.Model(&PrefillGroup{}).Where("name = ? AND id <> ?", name, id).Count(&cnt).Error
+	err := applyTenantFilter(DB.Model(&PrefillGroup{}), "", tenantID, isDefault).Where("name = ? AND id <> ?", name, id).Count(&cnt).Error
 	return cnt > 0, err
+}
+
+func GetPrefillGroupByIDForTenant(tenantID int, isDefault bool, id int) (*PrefillGroup, error) {
+	var g PrefillGroup
+	if err := applyTenantFilter(DB, "", tenantID, isDefault).First(&g, id).Error; err != nil {
+		return nil, err
+	}
+	return &g, nil
 }
 
 // Update 更新组
 func (g *PrefillGroup) Update() error {
 	g.UpdatedTime = common.GetTimestamp()
-	return DB.Save(g).Error
+	return DB.Model(&PrefillGroup{}).Where("id = ?", g.Id).
+		Select("name", "type", "items", "description", "updated_time").
+		Updates(g).Error
 }
 
 // DeleteByID 根据 ID 删除组
@@ -115,10 +132,26 @@ func DeletePrefillGroupByID(id int) error {
 	return DB.Delete(&PrefillGroup{}, id).Error
 }
 
+func DeletePrefillGroupByIDForTenant(tenantID int, isDefault bool, id int) error {
+	result := applyTenantFilter(DB, "", tenantID, isDefault).Delete(&PrefillGroup{}, id)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
+}
+
 // GetAllPrefillGroups 获取全部组，可按类型过滤（为空则返回全部）
 func GetAllPrefillGroups(groupType string) ([]*PrefillGroup, error) {
+	tenantID, isDefault := resolveTenantFilterTarget(DB, 0)
+	return GetAllPrefillGroupsForTenant(tenantID, isDefault, groupType)
+}
+
+func GetAllPrefillGroupsForTenant(tenantID int, isDefault bool, groupType string) ([]*PrefillGroup, error) {
 	var groups []*PrefillGroup
-	query := DB.Model(&PrefillGroup{})
+	query := applyTenantFilter(DB.Model(&PrefillGroup{}), "", tenantID, isDefault)
 	if groupType != "" {
 		query = query.Where("type = ?", groupType)
 	}

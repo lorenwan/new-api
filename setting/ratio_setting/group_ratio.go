@@ -3,6 +3,7 @@ package ratio_setting
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -61,6 +62,26 @@ func GetGroupRatioSetting() *GroupRatioSetting {
 
 func GetGroupRatioCopy() map[string]float64 {
 	return groupRatioMap.ReadAll()
+}
+
+func DefaultGroupRatioCopy() map[string]float64 {
+	return maps.Clone(defaultGroupRatio)
+}
+
+func DefaultGroupGroupRatioCopy() map[string]map[string]float64 {
+	result := make(map[string]map[string]float64, len(defaultGroupGroupRatio))
+	for k, v := range defaultGroupGroupRatio {
+		result[k] = maps.Clone(v)
+	}
+	return result
+}
+
+func DefaultGroupSpecialUsableGroupCopy() map[string]map[string]string {
+	result := make(map[string]map[string]string, len(defaultGroupSpecialUsableGroup))
+	for k, v := range defaultGroupSpecialUsableGroup {
+		result[k] = maps.Clone(v)
+	}
+	return result
 }
 
 func ContainsGroupRatio(name string) bool {

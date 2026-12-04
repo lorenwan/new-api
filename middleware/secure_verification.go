@@ -21,7 +21,18 @@ func SecureVerificationRequired() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"success": false, "code": "SECURITY_CONTEXT_INVALID", "message": service.ErrVerificationContextInvalid.Error()})
 			return
 		}
-		context, err := common.Marshal(service.ChannelKeyReadContext{ChannelID: channelID})
+		var rawContext any = service.ChannelKeyReadContext{ChannelID: channelID}
+		if rawScope, ok := c.Get("tenant_scope"); ok {
+			if scope, ok := rawScope.(TenantScope); ok && scope.Tenant.ID > 0 {
+				if slug, explicit := c.GetQuery("tenant"); (explicit && slug != "") || scope.Tenant.Slug != "default" {
+					rawContext = map[string]any{
+						"channel_id": channelID,
+						"tenant_id":  scope.Tenant.ID,
+					}
+				}
+			}
+		}
+		context, err := common.Marshal(rawContext)
 		if err != nil {
 			c.AbortWithStatus(http.StatusInternalServerError)
 			return

@@ -148,7 +148,11 @@ function withClient(children: React.ReactNode) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
-  queryClient.setQueryData(['status'], {}, { updatedAt: Date.now() + 60_000 })
+  queryClient.setQueryData(
+    ['status', 'default'],
+    {},
+    { updatedAt: Date.now() + 60_000 }
+  )
   queryClients.push(queryClient)
   return (
     <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>

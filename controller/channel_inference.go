@@ -61,7 +61,8 @@ func getInferenceChannelStatus(c *gin.Context, channelType int) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid channel id"})
 		return
 	}
-	channel, err := model.GetChannelById(id, true)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	channel, err := model.GetChannelByIdForTenant(tenantID, isDefault, id, true)
 	if err != nil || channel == nil {
 		c.JSON(http.StatusNotFound, gin.H{"success": false, "message": "Channel not found"})
 		return

@@ -21,6 +21,11 @@ func UserSubject(userID int) string {
 	return "user:" + strconv.Itoa(userID)
 }
 
+// TenantUserSubject isolates user overrides to one tenant.
+func TenantUserSubject(tenantID, userID int) string {
+	return "tenant:" + strconv.Itoa(tenantID) + ":user:" + strconv.Itoa(userID)
+}
+
 // RoleSubject is the casbin subject string for a role.
 func RoleSubject(roleKey string) string {
 	return "role:" + roleKey

@@ -135,27 +135,28 @@ var (
 	rankingCache   = map[string]rankingCacheItem{}
 )
 
-func GetRankingsSnapshot(period string) (*RankingsResponse, error) {
+func GetRankingsSnapshot(period string, scopes ...model.TenantQueryScope) (*RankingsResponse, error) {
 	config, err := rankingConfig(period)
 	if err != nil {
 		return nil, err
 	}
 
+	cacheKey := fmt.Sprintf("%s:%v", config.id, scopes)
 	now := time.Now()
 	rankingCacheMu.Lock()
-	if item, ok := rankingCache[config.id]; ok && now.Before(item.expiresAt) {
+	if item, ok := rankingCache[cacheKey]; ok && now.Before(item.expiresAt) {
 		rankingCacheMu.Unlock()
 		return item.data, nil
 	}
 	rankingCacheMu.Unlock()
 
-	data, err := buildRankingsSnapshot(config, now)
+	data, err := buildRankingsSnapshot(config, now, scopes...)
 	if err != nil {
 		return nil, err
 	}
 
 	rankingCacheMu.Lock()
-	rankingCache[config.id] = rankingCacheItem{
+	rankingCache[cacheKey] = rankingCacheItem{
 		expiresAt: now.Add(rankingCacheTTL),
 		data:      data,
 	}
@@ -179,13 +180,13 @@ func rankingConfig(period string) (rankingPeriodConfig, error) {
 	}
 }
 
-func buildRankingsSnapshot(config rankingPeriodConfig, now time.Time) (*RankingsResponse, error) {
+func buildRankingsSnapshot(config rankingPeriodConfig, now time.Time, scopes ...model.TenantQueryScope) (*RankingsResponse, error) {
 	startTime, endTime := rankingTimeRange(config, now)
-	currentTotals, err := model.GetRankingQuotaTotals(startTime, endTime)
+	currentTotals, err := model.GetRankingQuotaTotals(startTime, endTime, scopes...)
 	if err != nil {
 		return nil, err
 	}
-	currentBuckets, err := model.GetRankingQuotaBuckets(startTime, endTime, config.bucketSize)
+	currentBuckets, err := model.GetRankingQuotaBuckets(startTime, endTime, config.bucketSize, scopes...)
 	if err != nil {
 		return nil, err
 	}
@@ -193,13 +194,13 @@ func buildRankingsSnapshot(config rankingPeriodConfig, now time.Time) (*Rankings
 	var previousTotals []model.RankingQuotaTotal
 	if config.hasPrevious {
 		previousStart, previousEnd := previousRankingTimeRange(config, startTime)
-		previousTotals, err = model.GetRankingQuotaTotals(previousStart, previousEnd)
+		previousTotals, err = model.GetRankingQuotaTotals(previousStart, previousEnd, scopes...)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	meta := buildRankingModelMeta()
+	meta := buildRankingModelMeta(scopes...)
 	totalTokens := sumRankingTokens(currentTotals)
 	previousRankByModel := rankingRankMap(previousTotals)
 	previousTokensByModel := rankingTokenMap(previousTotals)
@@ -234,7 +235,31 @@ func previousRankingTimeRange(config rankingPeriodConfig, currentStart int64) (i
 	return previousStart, previousEnd
 }
 
-func buildRankingModelMeta() map[string]rankingModelMeta {
+func buildRankingModelMeta(scopes ...model.TenantQueryScope) map[string]rankingModelMeta {
+	if len(scopes) > 0 && !scopes[0].IsDefault {
+		scope := scopes[0]
+		vendors, err := model.GetAllVendorsForTenant(scope.TenantID, scope.IsDefault, 0, -1)
+		if err != nil {
+			return map[string]rankingModelMeta{}
+		}
+		models, _, err := model.SearchModelsWithChannelsForTenant(scope.TenantID, scope.IsDefault, "", "", "", "", 0, -1)
+		if err != nil {
+			return map[string]rankingModelMeta{}
+		}
+		vendorByID := make(map[int]*model.Vendor, len(vendors))
+		for _, vendor := range vendors {
+			vendorByID[vendor.Id] = vendor
+		}
+		meta := make(map[string]rankingModelMeta, len(models))
+		for _, item := range models {
+			entry := rankingModelMeta{vendor: rankingUnknownVendor}
+			if vendor := vendorByID[item.VendorID]; vendor != nil {
+				entry.vendor, entry.vendorIcon = vendor.Name, vendor.Icon
+			}
+			meta[item.ModelName] = entry
+		}
+		return meta
+	}
 	vendorByID := make(map[int]model.PricingVendor)
 	for _, vendor := range model.GetVendors() {
 		vendorByID[vendor.ID] = vendor

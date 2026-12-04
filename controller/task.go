@@ -37,7 +37,7 @@ var (
 )
 
 func GetTask(c *gin.Context) {
-	task, exists, err := model.GetByTaskId(c.GetInt("id"), c.Param("key"))
+	task, exists, err := model.GetByTaskIdForTenant(c.GetInt("tenant_id"), c.GetInt("id"), c.Param("key"))
 	if err != nil {
 		videoProxyError(c, http.StatusInternalServerError, "server_error", "Failed to query task")
 		return
@@ -66,7 +66,7 @@ func GetTask(c *gin.Context) {
 }
 
 func GetTaskArtifacts(c *gin.Context) {
-	task, exists, err := model.GetByTaskId(c.GetInt("id"), c.Param("key"))
+	task, exists, err := model.GetByTaskIdForTenant(c.GetInt("tenant_id"), c.GetInt("id"), c.Param("key"))
 	if err != nil {
 		writeTaskArtifactError(c, http.StatusInternalServerError, "artifact_internal_error", "Failed to query task")
 		return
@@ -100,7 +100,7 @@ func writeTaskArtifacts(c *gin.Context, task *model.Task, dashboard bool) {
 	}
 	items := make([]taskArtifactResponse, 0, len(artifacts))
 	for _, artifact := range artifacts {
-		contentURL, buildErr := service.BuildTaskArtifactContentURL(task.TaskID, artifact.Key)
+		contentURL, buildErr := service.BuildTaskArtifactContentURLForTenant(task.TenantID, task.TaskID, artifact.Key)
 		if buildErr != nil {
 			writeTaskArtifactError(c, http.StatusInternalServerError, "artifact_url_error", "Failed to build artifact content URL")
 			return
@@ -117,7 +117,7 @@ func writeTaskArtifacts(c *gin.Context, task *model.Task, dashboard bool) {
 		response["legacy_audio_clips"] = legacySunoAudioClips(task.Data)
 	}
 	if legacyVideoAvailable(task) {
-		legacyContentURL, buildErr := service.BuildTaskArtifactContentURL(task.TaskID, "video")
+		legacyContentURL, buildErr := service.BuildTaskArtifactContentURLForTenant(task.TenantID, task.TaskID, "video")
 		if buildErr != nil {
 			writeTaskArtifactError(c, http.StatusInternalServerError, "artifact_url_error", "Failed to build artifact content URL")
 			return
@@ -272,20 +272,73 @@ func legacyVideoAvailable(task *model.Task) bool {
 
 func getTaskForArtifactRequest(c *gin.Context, taskID string) (*model.Task, bool, error) {
 	if middleware.IsTaskArtifactAccess(c) {
-		task, exists, err := model.GetUniqueByOnlyTaskId(taskID)
-		if err != nil || !exists || task == nil {
-			return task, exists, err
+		accessTenantID, isLegacy := middleware.TaskArtifactAccessScope(c)
+		var task *model.Task
+		var exists bool
+		var err error
+		if isLegacy {
+			task, exists, err = model.GetUniqueByOnlyTaskId(taskID)
+			if err != nil || !exists || task == nil {
+				return task, exists, err
+			}
+			if !model.IsDefaultTenantTask(task) {
+				return nil, false, nil
+			}
+		} else {
+			task, exists, err = model.GetByOnlyTaskIdForTenant(accessTenantID, taskID)
+			if err != nil || !exists || task == nil {
+				return task, exists, err
+			}
+			if !model.TaskMatchesTenant(task, accessTenantID) {
+				return nil, false, nil
+			}
 		}
-		owner, err := model.GetUserCache(task.UserId)
-		if err != nil || owner == nil || owner.Status != common.UserStatusEnabled {
-			return nil, false, err
+		if !model.IsTenantMemberAccessible(task.TenantID, task.UserId) {
+			return nil, false, nil
 		}
 		return task, true, nil
 	}
+	tenantID := c.GetInt("tenant_id")
 	if c.GetInt("token_id") == 0 && c.GetInt("role") >= common.RoleAdminUser {
-		return model.GetByOnlyTaskId(taskID)
+		task, exists, err := model.GetByOnlyTaskIdForTenant(tenantID, taskID)
+		if err != nil || !exists || task == nil {
+			return task, exists, err
+		}
+		if task.UserId != c.GetInt("id") {
+			recordTaskArtifactInspectAudit(c, task)
+		}
+		return task, true, nil
 	}
-	return model.GetByTaskId(c.GetInt("id"), taskID)
+	return model.GetByTaskIdForTenant(tenantID, c.GetInt("id"), taskID)
+}
+
+func recordTaskArtifactInspectAudit(c *gin.Context, task *model.Task) {
+	if c == nil || task == nil {
+		return
+	}
+	actorID := c.GetInt("id")
+	actorName, _ := model.GetUsernameById(actorID, false)
+	model.RecordAuditLog(c, model.AuditLog{
+		TenantID:  task.TenantID,
+		UserId:    actorID,
+		Username:  actorName,
+		ActorRole: c.GetInt("role"),
+		Category:  model.AuditCategoryOperation,
+		Action:    "task.artifact.inspect",
+		Success:   true,
+		Content:   fmt.Sprintf("Inspect task %s artifacts (owner_user_id=%d)", task.TaskID, task.UserId),
+		Other: model.AuditOther{
+			Op: &model.AuditOperation{
+				Action: "task.artifact.inspect",
+				Params: model.AuditFields{
+					"tenant_id":     task.TenantID,
+					"task_id":       task.TaskID,
+					"owner_user_id": task.UserId,
+					"platform":      string(task.Platform),
+				},
+			},
+		},
+	})
 }
 
 func writeTaskArtifactProjectionError(c *gin.Context, err error) {
@@ -418,7 +471,7 @@ func GetAllTask(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	queryParams := model.SyncTaskQueryParams{Platform: constant.TaskPlatform(c.Query("platform")), TaskID: c.Query("task_id"), Status: c.Query("status"), Action: c.Query("action"), StartTimestamp: startTimestamp, EndTimestamp: endTimestamp, ChannelID: c.Query("channel_id")}
+	queryParams := model.SyncTaskQueryParams{TenantID: c.GetInt("tenant_id"), Platform: constant.TaskPlatform(c.Query("platform")), TaskID: c.Query("task_id"), Status: c.Query("status"), Action: c.Query("action"), StartTimestamp: startTimestamp, EndTimestamp: endTimestamp, ChannelID: c.Query("channel_id")}
 	items := model.TaskGetAllTasks(pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
 	pageInfo.SetTotal(int(model.TaskCountAllTasks(queryParams)))
 	pageInfo.SetItems(tasksToDto(items, true, c.GetInt("role")))
@@ -430,7 +483,7 @@ func GetUserTask(c *gin.Context) {
 	userID := c.GetInt("id")
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	queryParams := model.SyncTaskQueryParams{Platform: constant.TaskPlatform(c.Query("platform")), TaskID: c.Query("task_id"), Status: c.Query("status"), Action: c.Query("action"), StartTimestamp: startTimestamp, EndTimestamp: endTimestamp}
+	queryParams := model.SyncTaskQueryParams{TenantID: c.GetInt("tenant_id"), Platform: constant.TaskPlatform(c.Query("platform")), TaskID: c.Query("task_id"), Status: c.Query("status"), Action: c.Query("action"), StartTimestamp: startTimestamp, EndTimestamp: endTimestamp}
 	items := model.TaskGetAllUserTask(userID, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
 	pageInfo.SetTotal(int(model.TaskCountAllUserTask(userID, queryParams)))
 	pageInfo.SetItems(tasksToDto(items, false, common.RoleCommonUser))

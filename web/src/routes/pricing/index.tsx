@@ -20,6 +20,7 @@ import { createFileRoute, redirect } from '@tanstack/react-router'
 import z from 'zod'
 
 import { Pricing } from '@/features/pricing'
+import { resolveAuthentication } from '@/lib/auth-session'
 import { getModuleAccessForGuard } from '@/lib/nav-modules'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -39,11 +40,20 @@ const pricingSearchSchema = z.object({
 export const Route = createFileRoute('/pricing/')({
   validateSearch: pricingSearchSchema,
   beforeLoad: async ({ context, location }) => {
-    const access = await getModuleAccessForGuard(context.queryClient, 'pricing')
+    const tenantKey =
+      new URL(location.href, window.location.origin).searchParams.get(
+        'tenant'
+      ) || 'default'
+    const access = await getModuleAccessForGuard(
+      context.queryClient,
+      'pricing',
+      tenantKey
+    )
     if (!access.enabled) {
       throw redirect({ to: '/' })
     }
     if (access.requireAuth) {
+      await resolveAuthentication()
       const { auth } = useAuthStore.getState()
       if (!auth.user) {
         throw redirect({

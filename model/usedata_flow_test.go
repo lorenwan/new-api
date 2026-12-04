@@ -190,4 +190,21 @@ func TestLogQuotaDataSplitsRowsByUseGroupTokenChannelAndNode(t *testing.T) {
 	require.Equal(t, 60, rows[0].TokenUsed)
 	require.Equal(t, "default", rows[1].UseGroup)
 	require.Equal(t, 25, rows[1].Quota)
+
+	LogQuotaData(QuotaDataLogParams{
+		TenantID:  2,
+		UserID:    1,
+		Username:  "alice",
+		ModelName: "gpt-a",
+		CreatedAt: 3700,
+		UseGroup:  "vip",
+		TokenID:   11,
+		ChannelID: 1,
+		NodeName:  "node-a",
+		Quota:     75,
+		TokenUsed: 30,
+	})
+	SaveQuotaDataCache()
+	require.NoError(t, DB.Order("id ASC").Find(&rows).Error)
+	require.Len(t, rows, 3)
 }

@@ -17,6 +17,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var commonGroupCol string
@@ -61,6 +62,13 @@ func initCol() {
 		logGroupCol = "`group`"
 		logKeyCol = "`key`"
 	}
+}
+
+// InitColumnVars applies dialect-specific column quoting for the currently
+// configured main and log database types. Tests that open their own database
+// and set the database types directly must call it after SetDatabaseTypes.
+func InitColumnVars() {
+	initCol()
 }
 
 var DB *gorm.DB
@@ -329,6 +337,9 @@ func migrateDB() error {
 	if err := migratePrefillGroupUniqueness(DB); err != nil {
 		return err
 	}
+	if err := migrateTenantCatalogSchemas(DB); err != nil {
+		return err
+	}
 	// Migrate price_amount column from float/double to decimal for existing tables
 	migrateSubscriptionPlanPriceAmount()
 	// Migrate model_limits column from varchar to text for existing tables
@@ -343,6 +354,13 @@ func migrateDB() error {
 		&Channel{},
 		&Token{},
 		&User{},
+		&Tenant{},
+		&TenantMembership{},
+		&TenantUserAccount{},
+		&TenantOption{},
+		&TenantPaymentMerchant{},
+		&TenantDeployment{},
+		&TenantDeploymentReconciliation{},
 		&UserSession{},
 		&AuthFlow{},
 		&ExternalIdentityClaim{},
@@ -364,9 +382,6 @@ func migrateDB() error {
 		&TwoFA{},
 		&TwoFABackupCode{},
 		&Checkin{},
-		&SubscriptionOrder{},
-		&UserSubscription{},
-		&SubscriptionPreConsumeRecord{},
 		&CustomOAuthProvider{},
 		&UserOAuthBinding{},
 		&PerfMetric{},
@@ -380,6 +395,22 @@ func migrateDB() error {
 	if err != nil {
 		return err
 	}
+	if DB.Migrator().HasIndex(&PerfMetric{}, "idx_perf_model_group_bucket") {
+		if err := DB.Migrator().DropIndex(&PerfMetric{}, "idx_perf_model_group_bucket"); err != nil {
+			return err
+		}
+	}
+	if DB.Migrator().HasIndex(&Checkin{}, "idx_user_checkin_date") {
+		if err := DB.Migrator().DropIndex(&Checkin{}, "idx_user_checkin_date"); err != nil {
+			return err
+		}
+	}
+	if err := DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}).Error; err != nil {
+		return err
+	}
+	if err := backfillDefaultTenantOptions(DB); err != nil {
+		return err
+	}
 	if err := InitializeUserAuthVersions(); err != nil {
 		return err
 	}
@@ -389,14 +420,27 @@ func migrateDB() error {
 	if err := InitializeExternalIdentityClaims(); err != nil {
 		return err
 	}
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+	return migrateTenantSubscriptionSchemas(DB)
+}
+
+func migrateTenantSubscriptionSchemas(db *gorm.DB) error {
+	if db.Dialector.Name() == "sqlite" {
 		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
 			return err
 		}
-	} else {
-		if err := DB.AutoMigrate(&SubscriptionPlan{}); err != nil {
+	} else if err := db.AutoMigrate(&SubscriptionPlan{}); err != nil {
+		return err
+	}
+	if !db.Migrator().HasIndex(&SubscriptionPlan{}, "TenantID") {
+		if err := db.Migrator().CreateIndex(&SubscriptionPlan{}, "TenantID"); err != nil {
 			return err
 		}
+	}
+	if err := db.AutoMigrate(&SubscriptionOrder{}, &UserSubscription{}, &SubscriptionPreConsumeRecord{}); err != nil {
+		return err
+	}
+	if db.Migrator().HasIndex(&SubscriptionPreConsumeRecord{}, "idx_subscription_pre_consume_records_request_id") {
+		return db.Migrator().DropIndex(&SubscriptionPreConsumeRecord{}, "idx_subscription_pre_consume_records_request_id")
 	}
 	return nil
 }
@@ -414,6 +458,9 @@ func migrateLOGDB() error {
 func migrateClickHouseLogDB() error {
 	ttlDays := clickHouseLogTTLDays()
 	if err := LOG_DB.Exec(clickHouseLogCreateTableSQL(ttlDays)).Error; err != nil {
+		return err
+	}
+	if err := LOG_DB.Exec("ALTER TABLE logs ADD COLUMN IF NOT EXISTS tenant_id Int32 DEFAULT 0").Error; err != nil {
 		return err
 	}
 	return syncClickHouseLogTTL(ttlDays)
@@ -446,6 +493,7 @@ func clickHouseLogCreateTableSQL(ttlDays int) string {
 	return fmt.Sprintf(`
 CREATE TABLE IF NOT EXISTS logs (
 	id Int64 DEFAULT 0,
+	tenant_id Int32 DEFAULT 0,
 	user_id Int32 DEFAULT 0,
 	created_at Int64 DEFAULT 0,
 	type Int32 DEFAULT 0,
@@ -513,6 +561,7 @@ func ensureSubscriptionPlanTableSQLite() error {
 	if !DB.Migrator().HasTable(tableName) {
 		createSQL := `CREATE TABLE ` + "`" + tableName + "`" + ` (
 ` + "`id`" + ` integer,
+` + "`tenant_id`" + ` integer NOT NULL DEFAULT 0,
 ` + "`title`" + ` varchar(128) NOT NULL,
 ` + "`subtitle`" + ` varchar(255) DEFAULT '',
 ` + "`price_amount`" + ` decimal(10,6) NOT NULL,
@@ -550,6 +599,7 @@ PRIMARY KEY (` + "`id`" + `)
 		existing[c.Name] = struct{}{}
 	}
 	required := []sqliteColumnDef{
+		{Name: "tenant_id", DDL: "`tenant_id` integer NOT NULL DEFAULT 0"},
 		{Name: "title", DDL: "`title` varchar(128) NOT NULL"},
 		{Name: "subtitle", DDL: "`subtitle` varchar(255) DEFAULT ''"},
 		{Name: "price_amount", DDL: "`price_amount` decimal(10,6) NOT NULL"},

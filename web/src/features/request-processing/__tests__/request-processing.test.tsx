@@ -692,3 +692,50 @@ test('a plugin that changed its scope is marked and its review saves the new sco
     channel_types: [1, 14],
   })
 })
+
+test('switching tenants isolates cached instances and closes the previous editor', async () => {
+  const user = userEvent.setup()
+  const originalURL = window.location.href
+  const baseGet = vi.mocked(api.get).getMockImplementation()
+  if (!baseGet) throw new Error('GET fixture is required')
+  vi.mocked(api.get).mockImplementation(async (url, config) => {
+    if (url === '/api/request_plugin/instances') {
+      const tenant = (config?.params as { tenant?: string })?.tenant
+      return {
+        data: {
+          success: true,
+          data: {
+            instances: [{ ...instances[0], name: `${tenant} policy` }],
+          },
+        },
+      }
+    }
+    return baseGet(url, config)
+  })
+  try {
+    window.history.replaceState({}, '', '/request-processing?tenant=alpha')
+    const view = renderInstances()
+    await screen.findByText('alpha policy')
+    await user.click(screen.getByRole('button', { name: 'Edit alpha policy' }))
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+    window.history.replaceState({}, '', '/request-processing?tenant=beta')
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <RequestProcessing />
+      </QueryClientProvider>
+    )
+    await screen.findByText('beta policy')
+    expect(screen.queryByText('alpha policy')).not.toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    const save = mockSave()
+    await user.click(screen.getByRole('switch', { name: 'Enable beta policy' }))
+    await waitFor(() => expect(save).toHaveBeenCalledOnce())
+    expect(save).toHaveBeenCalledWith(
+      '/api/request_plugin/instances',
+      expect.anything(),
+      expect.objectContaining({ params: { tenant: 'beta' } })
+    )
+  } finally {
+    window.history.replaceState({}, '', originalURL)
+  }
+})

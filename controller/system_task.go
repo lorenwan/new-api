@@ -44,7 +44,8 @@ func GetCurrentSystemTask(c *gin.Context) {
 		return
 	}
 
-	task, err := model.GetActiveSystemTask(taskType)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	task, err := model.GetActiveSystemTaskForTenant(tenantID, isDefault, taskType)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -75,6 +76,10 @@ func ListSystemTasks(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid system task filters"})
 		return
 	}
+	tenantID, isDefault := resolveCatalogTenant(c)
+	query.SystemTaskFilter.TenantID = tenantID
+	query.SystemTaskFilter.IsDefault = isDefault
+	query.SystemTaskFilter.ScopeTenant = true
 
 	tasks, total, err := model.ListSystemTasks(query.SystemTaskFilter, query.Offset, query.Limit)
 	if err != nil {
@@ -101,6 +106,10 @@ func DeleteSystemTaskHistory(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid system task filters"})
 		return
 	}
+	tenantID, isDefault := resolveCatalogTenant(c)
+	filter.TenantID = tenantID
+	filter.IsDefault = isDefault
+	filter.ScopeTenant = true
 	deleted, err := model.DeleteSystemTaskHistory(filter)
 	if err != nil {
 		common.ApiError(c, err)
@@ -123,7 +132,8 @@ func GetSystemTask(c *gin.Context) {
 		return
 	}
 
-	task, err := model.GetSystemTaskByTaskID(taskID)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	task, err := model.GetSystemTaskByTaskIDForTenant(tenantID, isDefault, taskID)
 	if err != nil {
 		common.ApiError(c, err)
 		return

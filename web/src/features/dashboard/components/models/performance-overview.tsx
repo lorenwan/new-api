@@ -33,6 +33,7 @@ import {
 } from '@/features/performance-metrics/lib/format'
 import type { PerfModelSummary } from '@/features/performance-metrics/types'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 import { cn } from '@/lib/utils'
 
 const PERFORMANCE_WINDOW_HOURS = 24
@@ -41,7 +42,11 @@ const TOP_MODEL_LIMIT = 6
 export function PerformanceOverview() {
   const { t } = useTranslation()
   const metricsQuery = useQuery({
-    queryKey: ['dashboard-perf-metrics-summary', PERFORMANCE_WINDOW_HOURS],
+    queryKey: [
+      'dashboard-perf-metrics-summary',
+      PERFORMANCE_WINDOW_HOURS,
+      getCurrentTenantKey(),
+    ],
     queryFn: async () =>
       requireServerSuccess(
         await getDashboardPerfMetricsSummary(PERFORMANCE_WINDOW_HOURS)

@@ -34,13 +34,23 @@ import type {
   UpstreamRatiosResponse,
 } from './types'
 
-export async function getSystemOptions() {
-  const res = await api.get<SystemOptionsResponse>('/api/option/')
+export async function getSystemOptions(tenant?: string) {
+  const res = await api.get<SystemOptionsResponse>(
+    '/api/option/',
+    ...(tenant ? [{ params: { tenant } }] : [])
+  )
   return res.data
 }
 
-export async function updateSystemOption(request: UpdateOptionRequest) {
-  const res = await api.put<UpdateOptionResponse>('/api/option/', request)
+export async function updateSystemOption(
+  request: UpdateOptionRequest,
+  tenant?: string
+) {
+  const res = await api.put<UpdateOptionResponse>(
+    '/api/option/',
+    request,
+    ...(tenant ? [{ params: { tenant } }] : [])
+  )
   return res.data
 }
 

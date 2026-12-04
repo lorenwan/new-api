@@ -15,8 +15,9 @@ import (
 func GetAllVendors(c *gin.Context) { SearchVendors(c) }
 
 func SearchVendors(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	pageInfo := common.GetPageQuery(c)
-	vendors, total, err := model.SearchVendors(c.Query("keyword"), pageInfo.GetStartIdx(), pageInfo.GetPageSize(), c.Query("association"))
+	vendors, total, err := model.SearchVendorsForTenant(tenantID, isDefault, c.Query("keyword"), pageInfo.GetStartIdx(), pageInfo.GetPageSize(), c.Query("association"))
 	if err != nil {
 		vendorAPIError(c, err)
 		return
@@ -28,13 +29,14 @@ func SearchVendors(c *gin.Context) {
 
 // GetVendorMeta 根据 ID 获取供应商
 func GetVendorMeta(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	idStr := c.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
 		vendorAPIError(c, err)
 		return
 	}
-	v, err := model.GetVendorByID(id)
+	v, err := model.GetVendorByIDForTenant(tenantID, isDefault, id)
 	if err != nil {
 		vendorAPIError(c, err)
 		return
@@ -44,11 +46,13 @@ func GetVendorMeta(c *gin.Context) {
 
 // CreateVendorMeta 新建供应商
 func CreateVendorMeta(c *gin.Context) {
+	tenantID := resolveEffectiveCatalogTenantID(c)
 	var v model.Vendor
 	if err := c.ShouldBindJSON(&v); err != nil {
 		vendorAPIError(c, err)
 		return
 	}
+	v.TenantID = tenantID
 	if err := v.Insert(); err != nil {
 		vendorAPIError(c, err)
 		return
@@ -59,6 +63,7 @@ func CreateVendorMeta(c *gin.Context) {
 
 // UpdateVendorMeta 更新供应商
 func UpdateVendorMeta(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	var v model.Vendor
 	if err := c.ShouldBindJSON(&v); err != nil {
 		vendorAPIError(c, err)
@@ -68,6 +73,12 @@ func UpdateVendorMeta(c *gin.Context) {
 		common.ApiErrorT(c, "Missing vendor ID")
 		return
 	}
+	saved, err := model.GetVendorByIDForTenant(tenantID, isDefault, v.Id)
+	if err != nil {
+		vendorAPIError(c, err)
+		return
+	}
+	v.TenantID = saved.TenantID
 	if err := v.Update(); err != nil {
 		vendorAPIError(c, err)
 		return
@@ -78,13 +89,14 @@ func UpdateVendorMeta(c *gin.Context) {
 
 // DeleteVendorMeta 删除供应商
 func DeleteVendorMeta(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	idStr := c.Param("id")
 	id, err := strconv.Atoi(idStr)
 	if err != nil {
 		vendorAPIError(c, err)
 		return
 	}
-	if err := model.DeleteVendors([]int{id}); err != nil {
+	if err := model.DeleteVendorsForTenant(tenantID, isDefault, []int{id}); err != nil {
 		vendorAPIError(c, err)
 		return
 	}
@@ -109,12 +121,13 @@ func vendorAPIError(c *gin.Context, err error) {
 }
 
 func PreviewVendorOperation(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	var request model.VendorOperation
 	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
 		vendorAPIError(c, err)
 		return
 	}
-	preview, err := model.PreviewVendorOperation(request)
+	preview, err := model.PreviewVendorOperationForTenant(tenantID, isDefault, request)
 	if err != nil {
 		vendorAPIError(c, err)
 		return
@@ -123,12 +136,13 @@ func PreviewVendorOperation(c *gin.Context) {
 }
 
 func ApplyVendorOperation(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	var request model.VendorOperation
 	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
 		vendorAPIError(c, err)
 		return
 	}
-	result, err := model.ApplyVendorOperation(request)
+	result, err := model.ApplyVendorOperationForTenant(tenantID, isDefault, request)
 	if err != nil {
 		vendorAPIError(c, err)
 		return

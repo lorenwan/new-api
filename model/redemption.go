@@ -12,6 +12,7 @@ import (
 
 type Redemption struct {
 	Id           int            `json:"id"`
+	TenantID     int            `json:"-" gorm:"not null;default:0;index"`
 	UserId       int            `json:"user_id"`
 	Key          string         `json:"key" gorm:"type:char(32);uniqueIndex"`
 	Status       int            `json:"status" gorm:"default:1"`
@@ -25,8 +26,7 @@ type Redemption struct {
 	ExpiredTime  int64          `json:"expired_time" gorm:"bigint"` // 过期时间，0 表示不过期
 }
 
-func GetAllRedemptions(startIdx int, num int) (redemptions []*Redemption, total int64, err error) {
-	// 开始事务
+func SearchRedemptions(tenantID int, isDefault bool, keyword string, status string, startIdx int, num int) (redemptions []*Redemption, total int64, err error) {
 	tx := DB.Begin()
 	if tx.Error != nil {
 		return nil, 0, tx.Error
@@ -37,44 +37,11 @@ func GetAllRedemptions(startIdx int, num int) (redemptions []*Redemption, total 
 		}
 	}()
 
-	// 获取总数
-	err = tx.Model(&Redemption{}).Count(&total).Error
-	if err != nil {
-		tx.Rollback()
-		return nil, 0, err
-	}
-
-	// 获取分页数据
-	err = tx.Order("id desc").Limit(num).Offset(startIdx).Find(&redemptions).Error
-	if err != nil {
-		tx.Rollback()
-		return nil, 0, err
-	}
-
-	// 提交事务
-	if err = tx.Commit().Error; err != nil {
-		return nil, 0, err
-	}
-
-	return redemptions, total, nil
-}
-
-func SearchRedemptions(keyword string, status string, startIdx int, num int) (redemptions []*Redemption, total int64, err error) {
-	tx := DB.Begin()
-	if tx.Error != nil {
-		return nil, 0, tx.Error
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
-		}
-	}()
-
-	query := tx.Model(&Redemption{})
+	query := applyTenantFilter(tx.Model(&Redemption{}), "", tenantID, isDefault)
 
 	if keyword != "" {
 		if id, err := strconv.Atoi(keyword); err == nil {
-			query = query.Where("id = ? OR name LIKE ?", id, keyword+"%")
+			query = query.Where("(id = ? OR name LIKE ?)", id, keyword+"%")
 		} else {
 			query = query.Where("name LIKE ?", keyword+"%")
 		}
@@ -123,17 +90,17 @@ func SearchRedemptions(keyword string, status string, startIdx int, num int) (re
 	return redemptions, total, nil
 }
 
-func GetRedemptionById(id int) (*Redemption, error) {
+func GetRedemptionById(tenantID int, isDefault bool, id int) (*Redemption, error) {
 	if id == 0 {
 		return nil, common.NewMessage("ID is empty")
 	}
 	redemption := Redemption{Id: id}
 	var err error = nil
-	err = DB.First(&redemption, "id = ?", id).Error
+	err = applyTenantFilter(DB, "", tenantID, isDefault).First(&redemption, "id = ?", id).Error
 	return &redemption, err
 }
 
-func Redeem(key string, userId int) (quota int, err error) {
+func Redeem(tenantID int, isDefault bool, key string, userId int) (quota int, err error) {
 	if key == "" {
 		return 0, errors.New("redemption code not provided")
 	}
@@ -148,7 +115,7 @@ func Redeem(key string, userId int) (quota int, err error) {
 	}
 	common.RandomSleep()
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		err := lockForUpdate(tx).Where(keyCol+" = ?", key).First(redemption).Error
+		err := applyTenantFilter(lockForUpdate(tx), "", tenantID, isDefault).Where(keyCol+" = ?", key).First(redemption).Error
 		if err != nil {
 			return errors.New("invalid redemption code")
 		}
@@ -174,13 +141,18 @@ func Redeem(key string, userId int) (quota int, err error) {
 		if result.RowsAffected == 0 {
 			return errors.New("redemption code already used")
 		}
-		return creditTopUpQuota(tx, userId, redemption.Quota, nil)
+		if tenantID == 0 {
+			return creditTopUpQuota(tx, userId, redemption.Quota, nil)
+		}
+		return creditTenantWallet(tx, tenantID, userId, redemption.Quota, isDefault)
 	})
 	if err != nil {
 		common.SysError(common.LogText("redemption failed: %s", err.Error()))
 		return 0, ErrRedeemFailed
 	}
-	syncCreditUserQuotaCache(userId, redemption.Quota, common.LogText("redemption"))
+	if isDefault || tenantID == 0 {
+		syncCreditUserQuotaCache(userId, redemption.Quota, common.LogText("redemption"))
+	}
 	RecordLog(userId, LogTypeTopup, common.NewMessage("Topped up {{quota}} with a redemption code, code ID {{id}}", map[string]any{"quota": logger.FormatQuota(redemption.Quota), "id": redemption.Id}))
 	return redemption.Quota, nil
 }
@@ -221,26 +193,22 @@ func (redemption *Redemption) Delete() error {
 	return err
 }
 
-func DeleteRedemptionById(id int) (err error) {
-	if id == 0 {
-		return common.NewMessage("ID is empty")
-	}
-	redemption := Redemption{Id: id}
-	err = DB.Where(redemption).First(&redemption).Error
+func DeleteRedemptionById(tenantID int, isDefault bool, id int) error {
+	redemption, err := GetRedemptionById(tenantID, isDefault, id)
 	if err != nil {
 		return err
 	}
 	return redemption.Delete()
 }
 
-func DeleteInvalidRedemptions() (int64, error) {
+func DeleteInvalidRedemptions(tenantID int, isDefault bool) (int64, error) {
 	now := common.GetTimestamp()
-	result := DB.Where("status IN ? OR (status = ? AND expired_time != 0 AND expired_time < ?)", []int{common.RedemptionCodeStatusUsed, common.RedemptionCodeStatusDisabled}, common.RedemptionCodeStatusEnabled, now).Delete(&Redemption{})
+	result := applyTenantFilter(DB, "", tenantID, isDefault).Where("(status IN ? OR (status = ? AND expired_time != 0 AND expired_time < ?))", []int{common.RedemptionCodeStatusUsed, common.RedemptionCodeStatusDisabled}, common.RedemptionCodeStatusEnabled, now).Delete(&Redemption{})
 	return result.RowsAffected, result.Error
 }
 
 // BatchDeleteRedemptions soft-deletes the selected codes in one statement.
-func BatchDeleteRedemptions(ids []int) (int64, error) {
+func BatchDeleteRedemptions(tenantID int, isDefault bool, ids []int) (int64, error) {
 	if len(ids) == 0 || len(ids) > 1000 {
 		return 0, errors.New("select between 1 and 1000 redemption codes")
 	}
@@ -249,6 +217,6 @@ func BatchDeleteRedemptions(ids []int) (int64, error) {
 			return 0, errors.New("redemption IDs must be positive")
 		}
 	}
-	result := DB.Where("id IN ?", ids).Delete(&Redemption{})
+	result := applyTenantFilter(DB, "", tenantID, isDefault).Where("id IN ?", ids).Delete(&Redemption{})
 	return result.RowsAffected, result.Error
 }

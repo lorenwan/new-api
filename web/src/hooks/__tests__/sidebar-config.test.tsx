@@ -70,7 +70,7 @@ function sidebarFor(admin?: object, user?: object, canConfigure = true) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
-  client.setQueryData(['status'], {
+  client.setQueryData(['status', 'default'], {
     SidebarModulesAdmin: admin ? JSON.stringify(admin) : '',
   })
   useAuthStore.getState().auth.setUser({
@@ -242,7 +242,7 @@ describe('model pricing badge', () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
-    client.setQueryData(['status'], { SidebarModulesAdmin: '' })
+    client.setQueryData(['status', 'default'], { SidebarModulesAdmin: '' })
     useAuthStore.getState().auth.setUser({ id: 1, username: 'root', role })
     const router = createRouter({
       routeTree: createRootRoute({ component: BadgedEntries }),
@@ -318,5 +318,65 @@ describe('model pricing badge', () => {
     ).toBeInTheDocument()
     expect(get).not.toHaveBeenCalledWith('/api/option/model_pricing/issues')
     expect(badgedEntries()).toHaveLength(0)
+  })
+})
+
+describe('tenant settings navigation', () => {
+  it('shows only migrated tenant settings to a tenant root', async () => {
+    const get = vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: [] },
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['status', 'default'], { SidebarModulesAdmin: '' })
+    useAuthStore.getState().auth.setUser({
+      id: 1,
+      username: 'root',
+      role: ROLE.SUPER_ADMIN,
+      platform_root: false,
+    })
+    function Entries() {
+      const { navGroups } = useSidebarView()
+      return (
+        <div>
+          {navGroups
+            .flatMap((group) => group.items)
+            .flatMap((item) => item.items ?? [])
+            .map((item) => (
+              <span key={item.url}>{item.url}</span>
+            ))}
+        </div>
+      )
+    }
+    const router = createRouter({
+      routeTree: createRootRoute({ component: Entries }),
+      history: createMemoryHistory({
+        initialEntries: ['/system-settings/site/notice'],
+      }),
+    })
+    await router.load()
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    )
+    await screen.findByText('/system-settings/site/notice')
+    const shown = () =>
+      screen.queryAllByText(/^\/system-settings\//).map((item) => item.textContent)
+    expect(shown()).toEqual([
+      '/system-settings/site/notice',
+      '/system-settings/site/header-navigation',
+      '/system-settings/site/sidebar-modules',
+      '/system-settings/billing/model-pricing',
+      '/system-settings/billing/group-pricing',
+      '/system-settings/billing/payment',
+      '/system-settings/billing/checkin',
+      '/system-settings/content/announcements',
+      '/system-settings/content/api-info',
+      '/system-settings/content/faq',
+      '/system-settings/content/chat',
+    ])
+    expect(get).toHaveBeenCalledWith('/api/option/model_pricing/issues')
   })
 })

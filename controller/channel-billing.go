@@ -710,12 +710,13 @@ func updateStandardChannelBalance(channel *model.Channel) (float64, error) {
 }
 
 func UpdateChannelBalance(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	channel, err := model.CacheGetChannel(id)
+	channel, err := model.CacheGetChannelForTenant(tenantID, isDefault, id)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -776,8 +777,15 @@ type channelBalanceSummary struct {
 // balanceUpdateConcurrency channels at once, and reports how many of them it
 // has queried. Once ctx ends, as when the run loses its task lease, it starts
 // no more queries and returns ctx's error.
-func updateAllChannelsBalance(ctx context.Context, report func(processed, total int)) (channelBalanceSummary, error) {
-	channels, err := model.GetAllChannels(0, 0, true, false)
+func updateAllChannelsBalance(ctx context.Context, taskTenantID int, report func(processed, total int)) (channelBalanceSummary, error) {
+	var channels []*model.Channel
+	var err error
+	if taskTenantID > 0 {
+		tid, isDefault := model.ResolveTenantFilterTarget(model.DB, taskTenantID)
+		channels, err = model.GetAllChannelsForTenant(tid, isDefault, 0, 0, true, false)
+	} else {
+		channels, err = model.GetAllChannels(0, 0, true, false)
+	}
 	if err != nil {
 		return channelBalanceSummary{}, err
 	}
@@ -828,7 +836,8 @@ func updateAllChannelsBalance(ctx context.Context, report func(processed, total 
 // and answers at once with its task id. When one is already queued or
 // running, it answers with that one, and started is false.
 func UpdateAllChannelsBalance(c *gin.Context) {
-	task, created, err := service.EnqueueSystemTask(model.SystemTaskTypeChannelBalance, nil)
+	tenantID, isDefault := resolveCatalogTenant(c)
+	task, created, err := service.EnqueueSystemTaskForTenant(tenantID, isDefault, model.SystemTaskTypeChannelBalance, nil)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -846,7 +855,8 @@ func UpdateAllChannelsBalance(c *gin.Context) {
 // channels it has queried of how many, and its failure. It reads no other
 // kind of system task.
 func GetChannelBalanceTask(c *gin.Context) {
-	task, err := model.GetSystemTaskByTaskID(c.Param("task_id"))
+	tenantID, isDefault := resolveCatalogTenant(c)
+	task, err := model.GetSystemTaskByTaskIDForTenant(tenantID, isDefault, c.Param("task_id"))
 	if err != nil {
 		common.ApiError(c, err)
 		return

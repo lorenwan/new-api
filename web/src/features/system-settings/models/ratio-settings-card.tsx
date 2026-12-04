@@ -38,10 +38,12 @@ import {
 import { pricingOptions } from '@/features/model-pricing/pricing'
 import { useMediaQuery } from '@/hooks'
 import { handleServerError } from '@/lib/handle-server-error'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { SettingsPageTitleStatusPortal } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useUpdateOption } from '../hooks/use-update-option'
+import { isTenantOptionKey } from '../option-scope'
 import { positiveIntegerSchema } from '../utils/numeric-field'
 import { GroupRatioForm } from './group-ratio-form'
 import { ModelRatioForm } from './model-ratio-form'
@@ -174,6 +176,16 @@ export function RatioSettingsCard({
 }: RatioSettingsCardProps) {
   const { t } = useTranslation()
   const isMobile = useMediaQuery('(max-width: 639px)')
+  const isPlatformRoot = useAuthStore(
+    (s) => s.auth.user?.platform_root !== false
+  )
+  const displayedTabs = useMemo(
+    () =>
+      isPlatformRoot
+        ? visibleTabs
+        : visibleTabs.filter((tab) => tab !== 'tool-prices'),
+    [isPlatformRoot, visibleTabs]
+  )
   const updateOption = useUpdateOption()
   const [confirmOpen, setConfirmOpen] = useState(false)
 
@@ -384,8 +396,9 @@ export function RatioSettingsCard({
           pricingOptions(normalized)
         )
         const visibilityChanged =
+          isPlatformRoot &&
           normalized.ExposeRatioEnabled !==
-          modelNormalizedDefaults.current.ExposeRatioEnabled
+            modelNormalizedDefaults.current.ExposeRatioEnabled
         if (!changes.length && !visibilityChanged) {
           toast.info(t('No model price changes to save'))
           return
@@ -406,7 +419,14 @@ export function RatioSettingsCard({
         handleServerError(error)
       }
     },
-    [t, updateOption, pricingBaseline, savePricing, pricingQuery]
+    [
+      isPlatformRoot,
+      t,
+      updateOption,
+      pricingBaseline,
+      savePricing,
+      pricingQuery,
+    ]
   )
 
   const saveGroupRatios = useCallback(
@@ -432,9 +452,13 @@ export function RatioSettingsCard({
 
       const updates = (
         Object.keys(normalized) as Array<keyof typeof normalized>
-      ).filter(
-        (key) => normalized[key] !== groupNormalizedDefaults.current[key]
-      )
+      ).filter((key) => {
+        if (normalized[key] === groupNormalizedDefaults.current[key]) {
+          return false
+        }
+        const apiKey = apiKeyMap[key] || key
+        return isPlatformRoot || isTenantOptionKey(apiKey)
+      })
 
       for (const key of updates) {
         const apiKey = apiKeyMap[key] || key
@@ -443,7 +467,7 @@ export function RatioSettingsCard({
 
       groupNormalizedDefaults.current = normalized
     },
-    [updateOption]
+    [isPlatformRoot, updateOption]
   )
 
   const handleResetRatios = useCallback(() => {
@@ -469,8 +493,8 @@ export function RatioSettingsCard({
       3: 'grid-cols-3',
       4: 'grid-cols-4',
       5: 'grid-cols-5',
-    }[visibleTabs.length] ?? 'grid-cols-4'
-  const defaultTab = visibleTabs[0] ?? 'models'
+    }[displayedTabs.length] ?? 'grid-cols-4'
+  const defaultTab = displayedTabs[0] ?? 'models'
 
   const renderTabContent = (tab: RatioTabId) => {
     if (tab === 'models' || tab === 'unset-models') {
@@ -506,6 +530,7 @@ export function RatioSettingsCard({
             isSaving={updateOption.isPending || savePricing.isPending}
             isResetting={resetMutation.isPending}
             variant={tab === 'unset-models' ? 'unset' : 'default'}
+            showExposeRatio={isPlatformRoot}
           />
         </>
       )
@@ -516,6 +541,7 @@ export function RatioSettingsCard({
           form={groupForm}
           onSave={saveGroupRatios}
           isSaving={updateOption.isPending}
+          showTopupRatio
         />
       )
     }
@@ -533,7 +559,7 @@ export function RatioSettingsCard({
           : `grid w-fit max-w-full ${tabsGridClass}`
       }
     >
-      {visibleTabs.map((tab) => (
+      {displayedTabs.map((tab) => (
         <TabsTrigger
           key={tab}
           value={tab}
@@ -547,7 +573,7 @@ export function RatioSettingsCard({
 
   return (
     <>
-      {visibleTabs.length === 1 ? (
+      {displayedTabs.length === 1 ? (
         <SettingsSection
           title={t(titleKey)}
           className={
@@ -570,7 +596,7 @@ export function RatioSettingsCard({
           )}
 
           <SettingsSection title={t(titleKey)} className='min-h-0 flex-1'>
-            {visibleTabs.map((tab) => (
+            {displayedTabs.map((tab) => (
               <TabsContent
                 key={tab}
                 value={tab}

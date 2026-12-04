@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import type { TaskPluginOption } from '@/features/channels/api'
 import { api, type ApiRequestConfig } from '@/lib/api'
 import { createServerError } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 import type {
   ApiResponse,
@@ -210,37 +211,46 @@ export async function setTaskPluginEnabledOption(enabled: boolean) {
 }
 
 /** The request processing plugins an instance can use. */
-export async function listRequestPluginOptions() {
+export async function listRequestPluginOptions(tenant = getCurrentTenantKey()) {
   const response = await api.get<ApiResponse<TaskPluginOption[]>>(
-    '/api/task_plugin_options'
+    '/api/task_plugin_options',
+    { params: { tenant } }
   )
   return requireSuccess(response.data).filter((option) => option.transform)
 }
 
-export async function listRequestPluginInstances() {
+export async function listRequestPluginInstances(
+  tenant = getCurrentTenantKey()
+) {
   const response = await api.get<
     ApiResponse<{ instances: RequestPluginInstance[] | null }>
-  >('/api/request_plugin/instances')
+  >('/api/request_plugin/instances', { params: { tenant } })
   return requireSuccess(response.data).instances ?? []
 }
 
 /** Replaces the whole list; its order is the order instances run in. */
 export async function saveRequestPluginInstances(
-  instances: RequestPluginInstance[]
+  instances: RequestPluginInstance[],
+  tenant = getCurrentTenantKey()
 ) {
   const response = await api.put<
     ApiResponse<{ instances: RequestPluginInstance[] | null }>
-  >('/api/request_plugin/instances', { instances }, mutationConfig)
+  >(
+    '/api/request_plugin/instances',
+    { instances },
+    { ...mutationConfig, params: { tenant } }
+  )
   return requireSuccess(response.data).instances ?? []
 }
 
 export async function dryRunRequestPlugins(
-  request: RequestPluginDryRunRequest
+  request: RequestPluginDryRunRequest,
+  tenant = getCurrentTenantKey()
 ) {
   const response = await api.post<ApiResponse<RequestPluginDryRunResult>>(
     '/api/request_plugin/dry_run',
     request,
-    mutationConfig
+    { ...mutationConfig, params: { tenant } }
   )
   return requireSuccess(response.data)
 }

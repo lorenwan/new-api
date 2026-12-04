@@ -256,8 +256,13 @@ describe('access tokens card', () => {
     failCatalog(new Error('offline'))
     await waitFor(() =>
       expect(
-        client.getQueryState(['security', 'access-tokens', 'catalog', 1])
-          ?.status
+        client.getQueryState([
+          'security',
+          'access-tokens',
+          'catalog',
+          1,
+          'default',
+        ])?.status
       ).toBe('error')
     )
     expect(screen.getByRole('menuitem', { name: 'Edit' })).toHaveAttribute(
@@ -654,5 +659,95 @@ describe('access tokens card', () => {
         }),
       })
     )
+  })
+
+  it('scopes catalog, verification context, creation params, and tenant badge for non-default tenants', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 1,
+      username: 'admin',
+      role: 10,
+      tenant_id: 7,
+      tenant_slug: 'acme',
+    })
+    list = {
+      items: [
+        tokenItem({
+          id: 9,
+          name: 'existing-acme-pat',
+          tenant_id: 7,
+          tenant_slug: 'acme',
+          tenant_name: 'Acme',
+        }),
+      ],
+      legacy: null,
+    }
+    const createdItem = tokenItem({
+      id: 10,
+      name: 'new-acme-pat',
+      tenant_id: 7,
+      tenant_slug: 'acme',
+      tenant_name: 'Acme',
+    })
+    vi.spyOn(api, 'post').mockImplementation(async (url, data) => {
+      if (url === '/api/verify') {
+        return passwordProof((data as { scope: string }).scope)
+      }
+      if (url === '/api/user/access_tokens') {
+        return {
+          data: {
+            success: true,
+            data: { token: 'nap_acme_secret', item: createdItem },
+          },
+        }
+      }
+      throw new Error(`Unexpected POST ${url}`)
+    })
+
+    renderCard()
+    expect(await screen.findByText('Acme')).toBeVisible()
+    await waitFor(() =>
+      expect(api.get).toHaveBeenCalledWith('/api/user/access_tokens/catalog', {
+        params: { tenant: 'acme' },
+        skipBusinessError: true,
+        skipErrorHandler: true,
+      })
+    )
+
+    const user = userEvent.setup()
+    await user.click(
+      await screen.findByRole('button', { name: 'Create access token' })
+    )
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Create access token',
+    })
+    await user.type(within(dialog).getByLabelText('Token name'), 'new-acme-pat')
+    await user.click(permission(dialog, 'View'))
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Create access token' })
+    )
+    await verifyPassword(user)
+
+    await waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        '/api/user/access_tokens',
+        expect.objectContaining({
+          name: 'new-acme-pat',
+          scopes: ['tokens:read'],
+        }),
+        expect.objectContaining({
+          params: { tenant: 'acme' },
+          singleUseAuthorization: true,
+        })
+      )
+    )
+    expect(verifyCalls()).toEqual([
+      expect.objectContaining({
+        scope: 'access_token.generate',
+        context: expect.objectContaining({
+          scopes: ['tokens:read'],
+          tenant_id: 7,
+        }),
+      }),
+    ])
   })
 })

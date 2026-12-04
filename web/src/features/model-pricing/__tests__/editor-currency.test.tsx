@@ -100,7 +100,7 @@ function renderEditor(
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
-  client.setQueryData(['status'], null)
+  client.setQueryData(['status', 'default'], null)
   clients.push(client)
   const ref = createRef<ModelPricingEditorPanelHandle>()
   const dirty = vi.fn()

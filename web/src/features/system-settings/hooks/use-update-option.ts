@@ -22,8 +22,11 @@ import { toast } from 'sonner'
 
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { clearCachedStatus, getStatusQueryKey } from '@/lib/status-query'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 import { updatePasskeyDomains, updateSystemOption } from '../api'
+import { isTenantOptionKey } from '../option-scope'
 import type { UpdateOptionRequest, UpdatePasskeyDomainsRequest } from '../types'
 
 // Configuration keys that require status refresh
@@ -51,25 +54,37 @@ const STATUS_RELATED_KEYS = new Set([
   'QuotaRemindThreshold',
 ])
 
-export function useUpdateOption() {
+export function useUpdateOption(tenant?: string) {
   const queryClient = useQueryClient()
 
   return useMutation({
     mutationFn: async (request: UpdateOptionRequest) =>
-      requireServerSuccess(await updateSystemOption(request)),
+      requireServerSuccess(
+        await updateSystemOption(
+          request,
+          // The explicit tenant of the current console page scopes the
+          // classified tenant settings; platform settings stay platform.
+          isTenantOptionKey(request.key) ? tenant : undefined
+        )
+      ),
     onSuccess: (data, variables) => {
       if (data.success) {
         // Always refresh system-options
         queryClient.invalidateQueries({ queryKey: ['system-options'] })
 
+        if (variables.key === 'Notice') {
+          queryClient.invalidateQueries({
+            queryKey: ['notice', tenant ?? 'default'],
+          })
+        }
+
         // If updating frontend-display-related config, also refresh status
         if (STATUS_RELATED_KEYS.has(variables.key)) {
-          queryClient.invalidateQueries({ queryKey: ['status'] })
-          try {
-            window.localStorage.removeItem('status')
-          } catch {
-            /* empty */
-          }
+          const tenantKey = tenant ?? getCurrentTenantKey()
+          queryClient.invalidateQueries({
+            queryKey: getStatusQueryKey(tenantKey),
+          })
+          clearCachedStatus(tenantKey)
         }
 
         toast.success(i18next.t('Setting updated successfully'))
@@ -100,11 +115,7 @@ export function useUpdatePasskeyDomains() {
       if (request.preview || !result.success) return
       queryClient.invalidateQueries({ queryKey: ['system-options'] })
       queryClient.invalidateQueries({ queryKey: ['status'] })
-      try {
-        window.localStorage.removeItem('status')
-      } catch {
-        /* Storage may be disabled. */
-      }
+      clearCachedStatus()
       toast.success(i18next.t('Setting updated successfully'))
     },
     onError: (error: Error) =>

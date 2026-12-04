@@ -17,7 +17,6 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -62,13 +61,65 @@ func authHelper(c *gin.Context, minRole int) {
 		abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_USER_DISABLED", common.NewMessage("User has been banned"))
 		return
 	}
-	if user.Role < minRole {
-		abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
+	slug, explicit := c.GetQuery("tenant")
+	tenantRoute := requiresTenantScope(c) || (explicit && isTenantSettingsRoute(c))
+	if explicit && tenantRoute && slug != "default" && (!isTenantSelfRoute(c) && !isTenantUserManagementRoute(c) && !isTenantSettingsRoute(c) && !isTenantWalletRoute(c) && !isTenantCatalogRoute(c) && !isTenantRequestPluginRoute(c) && !isTenantDeploymentRoute(c) && !isTenantTokenRoute(c) && !isTenantRewardRoute(c) && !isTenantPaymentRoute(c) && !isTenantReportingRoute(c) && !isTenantTaskRoute(c) && !isTenantPlaygroundRoute(c)) {
+		abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
+		return
+	}
+	if tenantRoute && c.Query("scope") == "platform" && !isTenantUserManagementRoute(c) && !isTenantSelfRoute(c) {
+		abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
+		return
+	}
+	if !explicit && c.Query("scope") != "platform" && tenantRoute {
+		slug = "default"
+		explicit = true
+	}
+	if explicit && tenantRoute {
+		scope, err := ResolveTenantScope(slug, user)
+		if err != nil {
+			abortWithWebMessage(c, http.StatusForbidden, "TENANT_ACCESS_DENIED", common.NewMessage("Tenant access denied"))
+			return
+		}
+		c.Set("tenant_scope", scope)
+		c.Set("tenant_id", scope.Tenant.ID)
+		c.Set("tenant_slug", scope.Tenant.Slug)
+		if isTenantPlaygroundRoute(c) && scope.Group != "" {
+			c.Set("group", scope.Group)
+			c.Set("user_group", scope.Group)
+			common.SetContextKey(c, constant.ContextKeyUserGroup, scope.Group)
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, scope.Group)
+		}
+	}
+	if c.Query("scope") == "platform" && user.Role != common.RoleRootUser {
+		abortWithWebMessage(c, http.StatusForbidden, "TENANT_ACCESS_DENIED", common.NewMessage("Tenant access denied"))
 		return
 	}
 	var lookup *accessTokenLookup
 	if useAccessToken {
 		lookup = requestAccessTokenLookup(c)
+		if !enforceAccessTokenTenantScope(c, lookup, tenantRoute) {
+			return
+		}
+	}
+	// Dashboard access tokens never manage tenant settings.
+	if explicit && isTenantSettingsRoute(c) && useAccessToken {
+		abortWithWebMessage(c, http.StatusForbidden, "TENANT_SCOPE_UNAVAILABLE", common.NewMessage("Tenant scope is unavailable"))
+		return
+	}
+	effectiveRole := user.Role
+	if scope, ok := c.Get("tenant_scope"); ok {
+		if isTenantUserManagementRoute(c) || isTenantSettingsRoute(c) || isTenantCatalogRoute(c) || isTenantRequestPluginRoute(c) || isTenantDeploymentRoute(c) || isTenantTokenRoute(c) || isTenantRewardRoute(c) || isTenantPaymentRoute(c) || isTenantWalletRoute(c) || isTenantReportingRoute(c) || isTenantTaskRoute(c) {
+			effectiveRole = scope.(TenantScope).Role
+		} else {
+			effectiveRole = min(effectiveRole, scope.(TenantScope).Role)
+		}
+	}
+	if effectiveRole < minRole {
+		abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
+		return
+	}
+	if useAccessToken {
 		if !enforceAccessTokenRoute(c, lookup, true) {
 			return
 		}
@@ -78,6 +129,17 @@ func authHelper(c *gin.Context, minRole int) {
 		return
 	}
 	setDashboardAuthContext(c, user, identity, useAccessToken)
+	if tenantRoute {
+		c.Set("platform_role", user.Role)
+		c.Set("role", effectiveRole)
+		if rawScope, ok := c.Get("tenant_scope"); ok {
+			if scope := rawScope.(TenantScope); scope.Group != "" {
+				c.Set("group", scope.Group)
+				c.Set("user_group", scope.Group)
+				common.SetContextKey(c, constant.ContextKeyUserGroup, scope.Group)
+			}
+		}
+	}
 	if lookup != nil {
 		setAccessTokenContext(c, lookup)
 	}
@@ -93,6 +155,39 @@ func authHelper(c *gin.Context, minRole int) {
 	c.Next()
 
 	finishAdminAudit(c, auditWriter)
+}
+
+func enforceAccessTokenTenantScope(c *gin.Context, lookup *accessTokenLookup, tenantRoute bool) bool {
+	if c.Query("scope") == "platform" {
+		if lookup != nil && lookup.token != nil && lookup.token.TenantID > 0 {
+			_, isDefault, err := model.ResolveAccessTokenTenant(model.DB, lookup.token)
+			if err != nil || !isDefault {
+				setAccessTokenAuditParam(c, "failure_reason", "tenant_mismatch")
+				abortWithWebMessage(c, http.StatusForbidden, "ACCESS_TOKEN_TENANT_MISMATCH", common.NewMessage("The access token is not authorized for this tenant"))
+				return false
+			}
+		}
+		return true
+	}
+	rawScope, hasScope := c.Get("tenant_scope")
+	if !hasScope || !tenantRoute {
+		return true
+	}
+	scope := rawScope.(TenantScope)
+	if lookup == nil || lookup.legacy || lookup.token == nil || lookup.token.TenantID == 0 {
+		if scope.Tenant.Slug != "default" {
+			setAccessTokenAuditParam(c, "failure_reason", "tenant_mismatch")
+			abortWithWebMessage(c, http.StatusForbidden, "ACCESS_TOKEN_TENANT_MISMATCH", common.NewMessage("The access token is not authorized for this tenant"))
+			return false
+		}
+		return true
+	}
+	if lookup.token.TenantID != scope.Tenant.ID {
+		setAccessTokenAuditParam(c, "failure_reason", "tenant_mismatch")
+		abortWithWebMessage(c, http.StatusForbidden, "ACCESS_TOKEN_TENANT_MISMATCH", common.NewMessage("The access token is not authorized for this tenant"))
+		return false
+	}
+	return true
 }
 
 func TryUserAuth() func(c *gin.Context) {
@@ -117,6 +212,14 @@ func TryUserAuth() func(c *gin.Context) {
 			lookup = requestAccessTokenLookup(c)
 			if user.Status != common.UserStatusEnabled || !enforceAccessTokenRoute(c, lookup, false) {
 				credentialKind = dashboardCredentialUnmatched
+			} else if slug, explicit := c.GetQuery("tenant"); explicit && slug != "" {
+				if lookup.legacy || lookup.token == nil || lookup.token.TenantID == 0 {
+					if slug != "default" {
+						credentialKind = dashboardCredentialUnmatched
+					}
+				} else if tokenTenant, _, err := model.ResolveAccessTokenTenant(model.DB, lookup.token); err != nil || tokenTenant.Slug != slug {
+					credentialKind = dashboardCredentialUnmatched
+				}
 			}
 		}
 		if credentialKind != dashboardCredentialUnmatched {
@@ -411,7 +514,18 @@ func RequirePermission(permission authz.Permission) func(c *gin.Context) {
 	return func(c *gin.Context) {
 		role := c.GetInt("role")
 		userID := c.GetInt("id")
-		if authz.Can(userID, role, permission) {
+		// Console routes resolve one tenant per request: the permission is
+		// checked against that tenant's explicit overrides (deny wins over
+		// allow) combined with the role baseline. Requests without a tenant
+		// scope, such as the platform scope, keep the global policy.
+		allowed := false
+		if raw, ok := c.Get("tenant_scope"); ok {
+			scope := raw.(TenantScope)
+			allowed = authz.CanInTenant(scope.Tenant.ID, userID, role, permission)
+		} else {
+			allowed = authz.Can(userID, role, permission)
+		}
+		if allowed {
 			c.Next()
 			return
 		}
@@ -450,6 +564,60 @@ func TokenOrUserAuth() func(c *gin.Context) {
 		// Opaque credentials are relay API keys here, never dashboard PATs.
 		TokenAuth()(c)
 	}
+}
+
+func resolveAPIKeyTenantScope(c *gin.Context, token *model.Token, userCache *model.UserBase) (scope TenantScope, active bool, status int, msgKey string) {
+	var tenant model.Tenant
+	query := model.DB
+	if token.TenantID > 0 {
+		query = query.Where("id = ?", token.TenantID)
+	} else {
+		query = query.Where("slug = ?", "default")
+	}
+	if err := query.First(&tenant).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return TenantScope{}, false, http.StatusUnauthorized, i18n.MsgTokenInvalid
+		}
+		return TenantScope{}, false, http.StatusInternalServerError, i18n.MsgDatabaseError
+	}
+
+	if tenant.Status != common.UserStatusEnabled {
+		return TenantScope{}, false, http.StatusForbidden, i18n.MsgTokenStatusUnavailable
+	}
+	if explicitSlug, explicit := c.GetQuery("tenant"); explicit && explicitSlug != tenant.Slug {
+		return TenantScope{}, false, http.StatusForbidden, i18n.MsgTokenInvalid
+	}
+
+	role := userCache.Role
+	group := userCache.Group
+	var membership model.TenantMembership
+	err := model.DB.Where("tenant_id = ? AND user_id = ?", tenant.ID, token.UserId).First(&membership).Error
+	switch {
+	case err == nil:
+		if membership.Status == model.TenantMembershipRemoved {
+			return TenantScope{}, false, http.StatusUnauthorized, i18n.MsgTokenInvalid
+		}
+		if membership.Status != common.UserStatusEnabled {
+			return TenantScope{}, false, http.StatusForbidden, i18n.MsgAuthUserBanned
+		}
+		role = membership.Role
+		if membership.Group != "" {
+			group = membership.Group
+		}
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		if userCache.Role != common.RoleRootUser {
+			return TenantScope{}, false, http.StatusUnauthorized, i18n.MsgTokenInvalid
+		}
+	default:
+		return TenantScope{}, false, http.StatusInternalServerError, i18n.MsgDatabaseError
+	}
+
+	scope = TenantScope{
+		Tenant: tenant,
+		Role:   role,
+		Group:  group,
+	}
+	return scope, true, 0, ""
 }
 
 // TokenAuthReadOnly 宽松版本的令牌认证中间件，用于只读查询接口。
@@ -522,6 +690,18 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 			common.ApiErrorStatus(c, http.StatusForbidden, errors.New(common.TranslateMessage(c, i18n.MsgAuthUserBanned)))
 			c.Abort()
 			return
+		}
+
+		if scope, active, tenantStatus, msgKey := resolveAPIKeyTenantScope(c, token, userCache); tenantStatus != 0 {
+			common.ApiErrorStatus(c, tenantStatus, errors.New(common.TranslateMessage(c, msgKey)))
+			c.Abort()
+			return
+		} else if active {
+			c.Set("tenant_id", scope.Tenant.ID)
+			c.Set("tenant_slug", scope.Tenant.Slug)
+			c.Set("tenant_scope", scope)
+			c.Set("group", scope.Group)
+			c.Set("user_group", scope.Group)
 		}
 
 		c.Set("id", token.UserId)
@@ -631,15 +811,29 @@ func TokenAuth() func(c *gin.Context) {
 		userCache.WriteContext(c)
 
 		userGroup := userCache.Group
+		tenantID, isDefault := 0, true
+		if scope, active, tenantStatus, msgKey := resolveAPIKeyTenantScope(c, token, userCache); tenantStatus != 0 {
+			abortWithOpenAiMessage(c, tenantStatus, common.TranslateMessage(c, msgKey))
+			return
+		} else if active {
+			tenantID, isDefault = scope.Tenant.ID, scope.Tenant.Slug == "default"
+			c.Set("tenant_id", scope.Tenant.ID)
+			c.Set("tenant_slug", scope.Tenant.Slug)
+			c.Set("tenant_scope", scope)
+			if scope.Group != "" {
+				userGroup = scope.Group
+				c.Set("group", scope.Group)
+				c.Set("user_group", scope.Group)
+				common.SetContextKey(c, constant.ContextKeyUserGroup, scope.Group)
+			}
+		}
 		tokenGroup := token.Group
 		if tokenGroup != "" {
-			// check common.UserUsableGroups[userGroup]
-			if _, ok := service.GetUserUsableGroups(userGroup)[tokenGroup]; !ok {
+			if _, ok := service.GetUserUsableGroupsForTenant(tenantID, isDefault, userGroup)[tokenGroup]; !ok {
 				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenGroupForbidden, map[string]any{"Group": tokenGroup}))
 				return
 			}
-			// check group in common.GroupRatio
-			if !ratio_setting.ContainsGroupRatio(tokenGroup) {
+			if !service.ContainsGroupRatioForTenant(tenantID, isDefault, tokenGroup) {
 				if tokenGroup != "auto" {
 					abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthTokenGroupDeprecated, map[string]any{"Group": tokenGroup}))
 					return
@@ -712,7 +906,11 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 		}
 	}
 	if len(parts) > 1 {
-		if model.IsAdmin(token.UserId) {
+		canSelectChannel := model.IsAdmin(token.UserId)
+		if rawScope, ok := c.Get("tenant_scope"); ok {
+			canSelectChannel = rawScope.(TenantScope).Role >= common.RoleAdminUser
+		}
+		if canSelectChannel {
 			id, err := strconv.Atoi(parts[1])
 			if err != nil {
 				abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidChannelId))

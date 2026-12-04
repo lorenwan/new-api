@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useTranslation } from 'react-i18next'
 
 import { SectionPageLayout } from '@/components/layout'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 import { RedemptionsDialogs } from './components/redemptions-dialogs'
 import { RedemptionsPrimaryButtons } from './components/redemptions-primary-buttons'
@@ -28,7 +29,7 @@ import { RedemptionsTable } from './components/redemptions-table'
 export function Redemptions() {
   const { t } = useTranslation()
   return (
-    <RedemptionsProvider>
+    <RedemptionsProvider key={getCurrentTenantKey()}>
       <SectionPageLayout fixedContent>
         <SectionPageLayout.Title>
           {t('Redemption Codes')}

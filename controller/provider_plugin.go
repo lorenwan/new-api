@@ -68,12 +68,17 @@ func finishPluginLogin(c *gin.Context, result service.PluginLoginResult, data gi
 
 // StartPluginLogin opens a plugin login flow on a channel.
 func StartPluginLogin(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	identity, ok := pluginLoginIdentity(c)
 	if !ok {
 		return
 	}
 	channelID, ok := pluginLoginChannelID(c)
 	if !ok {
+		return
+	}
+	if _, err := model.GetChannelByIdForTenant(tenantID, isDefault, channelID, false); err != nil {
+		common.ApiErrorT(c, "Channel does not exist")
 		return
 	}
 	var request pluginLoginStartRequest
@@ -91,12 +96,17 @@ func StartPluginLogin(c *gin.Context) {
 
 // ContinuePluginLogin submits the browser's input to a login flow.
 func ContinuePluginLogin(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	identity, ok := pluginLoginIdentity(c)
 	if !ok {
 		return
 	}
 	channelID, ok := pluginLoginChannelID(c)
 	if !ok {
+		return
+	}
+	if _, err := model.GetChannelByIdForTenant(tenantID, isDefault, channelID, false); err != nil {
+		common.ApiErrorT(c, "Channel does not exist")
 		return
 	}
 	var request pluginLoginContinueRequest
@@ -134,11 +144,12 @@ func CompletePluginLoginCallback(c *gin.Context) {
 
 // GetPluginCredentials lists a channel's credentials without their secrets.
 func GetPluginCredentials(c *gin.Context) {
+	tenantID, isDefault := resolveCatalogTenant(c)
 	channelID, ok := pluginLoginChannelID(c)
 	if !ok {
 		return
 	}
-	channel, err := model.GetChannelById(channelID, true)
+	channel, err := model.GetChannelByIdForTenant(tenantID, isDefault, channelID, true)
 	if err != nil {
 		common.ApiErrorT(c, "Channel does not exist")
 		return

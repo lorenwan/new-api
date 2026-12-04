@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useState, useEffect, useCallback } from 'react'
 
 import { handleServerError } from '@/lib/handle-server-error'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 import { getTopupInfo } from '../api'
 import {
@@ -165,12 +166,15 @@ function parseDiscountMap(data: unknown): Record<number, number> {
   )
 }
 
-export function useTopupInfo() {
+export function useTopupInfo(tenantKey: string = getCurrentTenantKey()) {
   const [topupInfo, setTopupInfo] = useState<TopupInfo | null>(null)
   const [presetAmounts, setPresetAmounts] = useState<PresetAmount[]>([])
   const [loading, setLoading] = useState(true)
 
   const fetchTopupInfo = useCallback(async () => {
+    if (!tenantKey) {
+      return
+    }
     try {
       setLoading(true)
 
@@ -213,7 +217,7 @@ export function useTopupInfo() {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [tenantKey])
 
   useEffect(() => {
     let cancelled = false

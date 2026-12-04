@@ -34,6 +34,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { getCurrentTenantKey } from '@/lib/tenant'
 
 import {
   editTagChannels,
@@ -64,8 +65,9 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
   const [isSubmitting, setIsSubmitting] = useState(false)
 
   // Fetch tag models
+  const tenantKey = getCurrentTenantKey()
   const { data: tagModelsData, isLoading: isLoadingTagModels } = useQuery({
-    queryKey: ['tag-models', currentTag],
+    queryKey: ['tag-models', tenantKey, currentTag],
     queryFn: async () =>
       requireServerSuccess(
         await (currentTag ? getTagModels(currentTag) : null)
@@ -75,14 +77,14 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
 
   // Fetch all available models
   const { data: allModelsData } = useQuery({
-    queryKey: ['all-models'],
+    queryKey: ['all-models', tenantKey],
     queryFn: async () => requireServerSuccess(await getAllModels()),
     enabled: open,
   })
 
   // Fetch groups
   const { data: groupsData } = useQuery({
-    queryKey: ['groups'],
+    queryKey: ['groups', tenantKey],
     queryFn: async () => requireServerSuccess(await getGroups()),
     enabled: open,
   })
