@@ -564,9 +564,11 @@ func TestTenantAsyncTaskPlaygroundAndRatioConfigRoutes(t *testing.T) {
 	require.NoError(t, model.DB.AutoMigrate(&model.Task{}, &model.Midjourney{}))
 	alphaAuth := authBearerForUser(t, alphaUser.Id)
 
-	// 1. Tenant admin (common user globally) can access /api/task?tenant=alpha without privilege downgrade.
+	// 1. Tenant admin (common user globally) can access /api/task?tenant=alpha and /api/authz/catalog?tenant=alpha without privilege downgrade.
 	taskRec := doJSONRequest(t, engine, http.MethodGet, "/api/task?tenant=alpha", alphaAuth, "")
 	require.Equal(t, http.StatusOK, taskRec.Code, taskRec.Body.String())
+	authzRec := doJSONRequest(t, engine, http.MethodGet, "/api/authz/catalog?tenant=alpha", alphaAuth, "")
+	require.Equal(t, http.StatusOK, authzRec.Code, authzRec.Body.String())
 
 	// 2. Non-default tenant API key accessing /v1/videos/* is not blocked by TENANT_SCOPE_UNAVAILABLE.
 	alphaKey := &model.Token{

@@ -184,7 +184,7 @@ func isTenantUserManagementRoute(c *gin.Context) bool {
 	switch c.FullPath() {
 	case "/api/user/":
 		return c.Request.Method == http.MethodGet || c.Request.Method == http.MethodPost || c.Request.Method == http.MethodPut
-	case "/api/user/search":
+	case "/api/user/search", "/api/authz/catalog":
 		return c.Request.Method == http.MethodGet
 	case "/api/user/:id":
 		return c.Request.Method == http.MethodGet || c.Request.Method == http.MethodDelete
