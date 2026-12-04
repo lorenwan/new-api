@@ -38,6 +38,14 @@ import {
   ComboboxInput,
   type ComboboxInputOption,
 } from '@/components/ui/combobox-input'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -47,6 +55,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
   SecureVerificationDialog,
@@ -101,6 +117,11 @@ export function TenantManagement() {
   const [searchTerm, setSearchTerm] = useState('')
   const [statusFilter, setStatusFilter] = useState<'all' | '1' | '2'>('all')
   const [selected, setSelected] = useState<Tenant>()
+  const [tenantDialog, setTenantDialog] = useState<'create' | 'edit' | null>(
+    null
+  )
+  const [memberSheet, setMemberSheet] = useState<'assign' | 'edit' | null>(null)
+  const [editingMember, setEditingMember] = useState<PlatformUserSummary>()
   const [userID, setUserID] = useState('')
   const [memberships, setMemberships] = useState<{
     userID: string
@@ -121,6 +142,8 @@ export function TenantManagement() {
     },
   })
 
+  const activeTenant = selected ?? tenants.data?.items[0]
+
   const deploymentSettings = useQuery({
     queryKey: ['platform', 'deployment-settings'],
     retry: false,
@@ -137,14 +160,14 @@ export function TenantManagement() {
   })
 
   const tenantSummary = useQuery({
-    queryKey: ['platform', 'tenant-summary', selected?.id],
-    enabled: !!selected?.id,
+    queryKey: ['platform', 'tenant-summary', activeTenant?.id],
+    enabled: !!activeTenant?.id,
     retry: false,
     queryFn: async () => {
-      if (!selected?.id) return null
+      if (!activeTenant?.id) return null
       try {
         const { data } = await api.get<Result<TenantSummary>>(
-          `/api/tenants/${selected.id}/summary`
+          `/api/tenants/${activeTenant.id}/summary`
         )
         return data?.success ? data.data : null
       } catch {
@@ -154,16 +177,16 @@ export function TenantManagement() {
   })
 
   const tenantMembers = useQuery({
-    queryKey: ['platform', 'tenant-members', selected?.slug],
-    enabled: !!selected?.slug,
+    queryKey: ['platform', 'tenant-members', activeTenant?.slug],
+    enabled: !!activeTenant?.slug,
     retry: false,
     queryFn: async () => {
-      if (!selected?.slug) return []
+      if (!activeTenant?.slug) return []
       try {
         const { data } = await api.get<
           Result<{ items?: PlatformUserSummary[] }>
         >('/api/user/', {
-          params: { tenant: selected.slug, p: 1, page_size: 50 },
+          params: { tenant: activeTenant.slug, p: 1, page_size: 50 },
         })
         return data?.success && Array.isArray(data.data?.items)
           ? data.data.items
@@ -176,7 +199,7 @@ export function TenantManagement() {
 
   const platformUsers = useQuery({
     queryKey: ['platform', 'users-picker'],
-    enabled: !!selected,
+    enabled: !!activeTenant && memberSheet === 'assign',
     retry: false,
     queryFn: async () => {
       try {
@@ -240,10 +263,10 @@ export function TenantManagement() {
 
   async function saveTenant(form: FormData) {
     const name = String(form.get('name'))
-    if (selected) {
+    if (tenantDialog === 'edit' && activeTenant) {
       const status = Number(form.get('status'))
       const { data } = await api.patch<Result<Tenant>>(
-        `/api/tenants/${selected.id}`,
+        `/api/tenants/${activeTenant.id}`,
         { name, status }
       )
       setSelected(requireServerSuccess(data).data)
@@ -254,6 +277,7 @@ export function TenantManagement() {
       })
       setSelected(requireServerSuccess(data).data)
     }
+    setTenantDialog(null)
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['platform', 'tenants'] }),
       queryClient.invalidateQueries({
@@ -276,9 +300,9 @@ export function TenantManagement() {
   }
 
   async function assignUser(form: FormData) {
-    if (!selected) return
+    if (!activeTenant) return
     const { data } = await api.put<Result<null>>(
-      `/api/tenants/${selected.id}/users/${userID}`,
+      `/api/tenants/${activeTenant.id}/users/${userID}`,
       {
         role: Number(form.get('role')),
         group: form.get('group'),
@@ -289,27 +313,31 @@ export function TenantManagement() {
     await Promise.all([
       loadMemberships(userID),
       queryClient.invalidateQueries({
-        queryKey: ['platform', 'tenant-summary', selected.id],
+        queryKey: ['platform', 'tenant-summary', activeTenant.id],
       }),
       queryClient.invalidateQueries({
-        queryKey: ['platform', 'tenant-members', selected.slug],
+        queryKey: ['platform', 'tenant-members', activeTenant.slug],
       }),
     ])
+    setMemberSheet(null)
     toast.success(t('Saved successfully'))
   }
 
   const entries =
     memberships?.userID === userID ? memberships.entries : undefined
   const membership = entries?.find(
-    (entry) => entry.tenant_id === selected?.id && entry.membership_status !== 3
+    (entry) =>
+      entry.tenant_id === activeTenant?.id && entry.membership_status !== 3
   )
   const removed = entries?.some(
-    (entry) => entry.tenant_id === selected?.id && entry.membership_status === 3
+    (entry) =>
+      entry.tenant_id === activeTenant?.id && entry.membership_status === 3
   )
 
   async function removeUser() {
-    if (!selected || !membership) return
-    const tenantId = selected.id
+    if (!activeTenant || !membership) return
+    const tenantId = activeTenant.id
+    const tenantSlug = activeTenant.slug
     const targetUserID = userID
     setSaving(true)
     try {
@@ -339,7 +367,7 @@ export function TenantManagement() {
           queryKey: ['platform', 'tenant-summary', tenantId],
         }),
         queryClient.invalidateQueries({
-          queryKey: ['platform', 'tenant-members', selected.slug],
+          queryKey: ['platform', 'tenant-members', tenantSlug],
         }),
       ])
       toast.success(t('Saved successfully'))
@@ -371,9 +399,9 @@ export function TenantManagement() {
           <CardTitle className='text-base'>{t('Tenant')}</CardTitle>
           <Button
             size='sm'
-            variant={!selected ? 'default' : 'outline'}
+            variant='outline'
             disabled={saving}
-            onClick={() => setSelected(undefined)}
+            onClick={() => setTenantDialog('create')}
           >
             {t('Add tenant')}
           </Button>
@@ -415,7 +443,7 @@ export function TenantManagement() {
           )}
           <div className='flex flex-col gap-1.5'>
             {filteredTenants.map((tenant) => {
-              const isSelected = tenant.id === selected?.id
+              const isSelected = tenant.id === activeTenant?.id
               return (
                 <Button
                   key={tenant.id}
@@ -427,6 +455,8 @@ export function TenantManagement() {
                     setSelected(tenant)
                     setUserID('')
                     setMemberships(undefined)
+                    setEditingMember(undefined)
+                    setMemberSheet(null)
                   }}
                 >
                   <div className='min-w-0'>
@@ -469,7 +499,7 @@ export function TenantManagement() {
       </Card>
 
       <div className='min-w-0 space-y-4'>
-        {selected && (
+        {activeTenant ? (
           <>
             <Card>
               <CardHeader className='space-y-3'>
@@ -477,17 +507,19 @@ export function TenantManagement() {
                   <div className='min-w-0 space-y-1'>
                     <div className='flex flex-wrap items-center gap-2'>
                       <CardTitle className='text-base'>
-                        {selected.name}
+                        {activeTenant.name}
                       </CardTitle>
                       <Badge variant='secondary' className='font-mono'>
-                        {selected.slug}
+                        {activeTenant.slug}
                       </Badge>
                       <Badge
                         variant={
-                          selected.status === 1 ? 'outline' : 'destructive'
+                          activeTenant.status === 1 ? 'outline' : 'destructive'
                         }
                       >
-                        {selected.status === 1 ? t('Enabled') : t('Disabled')}
+                        {activeTenant.status === 1
+                          ? t('Enabled')
+                          : t('Disabled')}
                       </Badge>
                     </div>
                     {summaryData?.notice && (
@@ -500,8 +532,16 @@ export function TenantManagement() {
                     <Button
                       size='sm'
                       variant='outline'
+                      disabled={saving}
+                      onClick={() => setTenantDialog('edit')}
+                    >
+                      {t('Edit')}
+                    </Button>
+                    <Button
+                      size='sm'
+                      variant='outline'
                       onClick={() =>
-                        navigateToTenantPage('/channels', selected.slug)
+                        navigateToTenantPage('/channels', activeTenant.slug)
                       }
                     >
                       {t('Manage channels')}
@@ -510,7 +550,10 @@ export function TenantManagement() {
                       size='sm'
                       variant='outline'
                       onClick={() =>
-                        navigateToTenantPage('/system-settings', selected.slug)
+                        navigateToTenantPage(
+                          '/system-settings',
+                          activeTenant.slug
+                        )
                       }
                     >
                       {t('Tenant settings')}
@@ -519,7 +562,7 @@ export function TenantManagement() {
                       size='sm'
                       variant='outline'
                       onClick={() =>
-                        navigateToTenantPage('/usage-logs', selected.slug)
+                        navigateToTenantPage('/usage-logs', activeTenant.slug)
                       }
                     >
                       {t('Usage Logs')}
@@ -534,7 +577,7 @@ export function TenantManagement() {
                     <span>{t('Model Pricing')}</span>
                     <CopyButton
                       size='sm'
-                      value={buildTenantLink('/pricing', selected.slug)}
+                      value={buildTenantLink('/pricing', activeTenant.slug)}
                       aria-label={t('Model Pricing')}
                     />
                   </div>
@@ -542,7 +585,7 @@ export function TenantManagement() {
                     <span>{t('Rankings')}</span>
                     <CopyButton
                       size='sm'
-                      value={buildTenantLink('/rankings', selected.slug)}
+                      value={buildTenantLink('/rankings', activeTenant.slug)}
                       aria-label={t('Rankings')}
                     />
                   </div>
@@ -585,7 +628,7 @@ export function TenantManagement() {
                     </CardTitle>
                   </CardHeader>
                   <CardContent className='text-muted-foreground text-xs'>
-                    {selected.slug}
+                    {activeTenant.slug}
                   </CardContent>
                 </Card>
                 <Card>
@@ -603,160 +646,26 @@ export function TenantManagement() {
                 </Card>
               </div>
             )}
-          </>
-        )}
 
-        <Card>
-          <CardHeader>
-            <CardTitle className='text-base'>
-              {selected ? selected.name : t('Add tenant')}
-            </CardTitle>
-            {selected && <CardDescription>{selected.slug}</CardDescription>}
-          </CardHeader>
-          <CardContent>
-            <form
-              key={selected?.id ?? 'new'}
-              className='grid gap-4 sm:grid-cols-2'
-              onSubmit={(event) => void submit(event, saveTenant)}
-            >
-              <div className='min-w-0 space-y-1.5'>
-                <Label htmlFor='tenant-name'>{t('Name')}</Label>
-                <Input
-                  id='tenant-name'
-                  name='name'
-                  maxLength={255}
-                  defaultValue={selected?.name}
-                  required
-                />
-              </div>
-              <div className='min-w-0 space-y-1.5'>
-                <Label htmlFor='tenant-slug'>{t('Tenant slug')}</Label>
-                <Input
-                  id='tenant-slug'
-                  name='slug'
-                  maxLength={64}
-                  pattern='[a-z0-9]+(?:-[a-z0-9]+)*'
-                  defaultValue={selected?.slug}
-                  disabled={!!selected}
-                  required
-                />
-              </div>
-              {selected && (
-                <Status initial={selected.status} id='tenant-status' />
-              )}
-              <div className='sm:col-span-2'>
-                <Button type='submit' disabled={saving}>
-                  {t('Save')}
-                </Button>
-              </div>
-            </form>
-          </CardContent>
-        </Card>
-
-        {selected && (
-          <Card>
-            <CardHeader>
-              <CardTitle className='text-base'>
-                {t('Assign user to tenant')}
-              </CardTitle>
-            </CardHeader>
-            <CardContent className='space-y-4'>
-              <form
-                className='flex flex-wrap items-end gap-3'
-                onSubmit={(event) =>
-                  void submit(event, () => loadMemberships(userID))
-                }
-              >
-                <div className='min-w-[220px] flex-1 space-y-1.5 sm:max-w-sm'>
-                  <Label htmlFor='tenant-user-id'>{t('User ID')}</Label>
-                  <ComboboxInput
-                    id='tenant-user-id'
-                    options={userOptions}
-                    value={userID}
-                    allowCustomValue
-                    openOnFocus
-                    disabled={saving}
-                    placeholder={t('Search')}
-                    onValueChange={(nextValue) => {
-                      setUserID(nextValue)
-                      setMemberships(undefined)
-                      if (userOptions.some((opt) => opt.value === nextValue)) {
-                        void loadMemberships(nextValue).catch(() => undefined)
-                      }
-                    }}
-                  />
-                </div>
-                <Button type='submit' variant='outline' disabled={saving}>
-                  {t('Search')}
-                </Button>
-              </form>
-
-              {entries && (
-                <form
-                  key={`${selected.id}:${userID}:${membership?.membership_status ?? 3}`}
-                  className='grid gap-4 border-t pt-4 sm:grid-cols-2'
-                  onSubmit={(event) => void submit(event, assignUser)}
+            <Card>
+              <CardHeader className='flex flex-row items-center justify-between space-y-0'>
+                <CardTitle className='text-base'>
+                  {t('Tenant members')}
+                </CardTitle>
+                <Button
+                  size='sm'
+                  disabled={saving}
+                  onClick={() => {
+                    setEditingMember(undefined)
+                    setUserID('')
+                    setMemberships(undefined)
+                    setMemberSheet('assign')
+                  }}
                 >
-                  <div className='min-w-0 space-y-1.5'>
-                    <Label htmlFor='tenant-user-role'>{t('Role')}</Label>
-                    <Select
-                      name='role'
-                      defaultValue={String(membership?.role ?? ROLE.USER)}
-                    >
-                      <SelectTrigger id='tenant-user-role' className='w-full'>
-                        <SelectValue>
-                          {(val) => t(getRoleLabelKey(Number(val ?? ROLE.USER)))}
-                        </SelectValue>
-                      </SelectTrigger>
-                      <SelectContent>
-                        {[ROLE.USER, ROLE.ADMIN, ROLE.SUPER_ADMIN].map(
-                          (role) => (
-                            <SelectItem key={role} value={String(role)}>
-                              {t(getRoleLabelKey(role))}
-                            </SelectItem>
-                          )
-                        )}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className='min-w-0 space-y-1.5'>
-                    <Label htmlFor='tenant-user-group'>{t('Group')}</Label>
-                    <Input
-                      id='tenant-user-group'
-                      name='group'
-                      maxLength={64}
-                      defaultValue={membership?.group ?? 'default'}
-                      required
-                    />
-                  </div>
-                  <Status
-                    initial={membership?.membership_status ?? 1}
-                    id='tenant-user-status'
-                  />
-                  {removed && (
-                    <div className='flex items-end sm:col-span-2'>
-                      <Badge variant='destructive'>{t('Removed')}</Badge>
-                    </div>
-                  )}
-                  <div className='flex gap-2 sm:col-span-2'>
-                    <Button type='submit' disabled={saving}>
-                      {t('Save')}
-                    </Button>
-                    {membership && (
-                      <Button
-                        type='button'
-                        variant='destructive'
-                        disabled={saving}
-                        onClick={() => setRemoveOpen(true)}
-                      >
-                        {t('Remove')}
-                      </Button>
-                    )}
-                  </div>
-                </form>
-              )}
-
-              <div className='border-t pt-4'>
+                  {t('Assign user to tenant')}
+                </Button>
+              </CardHeader>
+              <CardContent>
                 {memberRows.length === 0 ? (
                   <EmptyState
                     title={t('No members in this tenant.')}
@@ -769,7 +678,9 @@ export function TenantManagement() {
                         <tr className='text-muted-foreground border-b'>
                           <th className='py-2 pr-3 font-medium'>{t('User')}</th>
                           <th className='py-2 pr-3 font-medium'>{t('Role')}</th>
-                          <th className='py-2 pr-3 font-medium'>{t('Group')}</th>
+                          <th className='py-2 pr-3 font-medium'>
+                            {t('Group')}
+                          </th>
                           <th className='py-2 pr-3 font-medium'>
                             {t('Balance')}
                           </th>
@@ -829,9 +740,12 @@ export function TenantManagement() {
                                 disabled={saving}
                                 onClick={() => {
                                   const nextId = String(member.id)
+                                  setEditingMember(member)
                                   setUserID(nextId)
-                                  void loadMemberships(nextId).catch(() =>
-                                    undefined
+                                  setMemberships(undefined)
+                                  setMemberSheet('edit')
+                                  void loadMemberships(nextId).catch(
+                                    () => undefined
                                   )
                                 }}
                               >
@@ -844,9 +758,21 @@ export function TenantManagement() {
                     </table>
                   </div>
                 )}
-              </div>
-            </CardContent>
-          </Card>
+              </CardContent>
+            </Card>
+          </>
+        ) : (
+          !tenants.isPending && (
+            <EmptyState
+              title={t('Tenant')}
+              className='min-h-[240px]'
+              action={
+                <Button size='sm' onClick={() => setTenantDialog('create')}>
+                  {t('Add tenant')}
+                </Button>
+              }
+            />
+          )
         )}
       </div>
     </div>
@@ -888,6 +814,247 @@ export function TenantManagement() {
         </SectionPageLayout.Content>
       </SectionPageLayout>
 
+      <Dialog
+        open={tenantDialog !== null}
+        onOpenChange={(open) => {
+          if (!open) setTenantDialog(null)
+        }}
+      >
+        <DialogContent className='sm:max-w-md'>
+          <DialogHeader>
+            <DialogTitle>
+              {tenantDialog === 'edit' && activeTenant
+                ? activeTenant.name
+                : t('Add tenant')}
+            </DialogTitle>
+            {tenantDialog === 'edit' && activeTenant && (
+              <DialogDescription className='font-mono'>
+                {activeTenant.slug}
+              </DialogDescription>
+            )}
+          </DialogHeader>
+          <form
+            id='tenant-editor-form'
+            key={
+              tenantDialog === 'edit' && activeTenant ? activeTenant.id : 'new'
+            }
+            className='space-y-4'
+            onSubmit={(event) => void submit(event, saveTenant)}
+          >
+            <div className='min-w-0 space-y-1.5'>
+              <Label htmlFor='tenant-name'>{t('Name')}</Label>
+              <Input
+                id='tenant-name'
+                name='name'
+                maxLength={255}
+                defaultValue={
+                  tenantDialog === 'edit' ? activeTenant?.name : undefined
+                }
+                required
+              />
+            </div>
+            <div className='min-w-0 space-y-1.5'>
+              <Label htmlFor='tenant-slug'>{t('Tenant slug')}</Label>
+              <Input
+                id='tenant-slug'
+                name='slug'
+                maxLength={64}
+                pattern='[a-z0-9]+(?:-[a-z0-9]+)*'
+                defaultValue={
+                  tenantDialog === 'edit' ? activeTenant?.slug : undefined
+                }
+                disabled={tenantDialog === 'edit'}
+                required
+              />
+            </div>
+            {tenantDialog === 'edit' && activeTenant && (
+              <Status initial={activeTenant.status} id='tenant-status' />
+            )}
+          </form>
+          <DialogFooter>
+            <Button
+              type='button'
+              variant='outline'
+              disabled={saving}
+              onClick={() => setTenantDialog(null)}
+            >
+              {t('Cancel')}
+            </Button>
+            <Button type='submit' form='tenant-editor-form' disabled={saving}>
+              {t('Save')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Sheet
+        open={memberSheet !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setMemberSheet(null)
+            setEditingMember(undefined)
+          }
+        }}
+      >
+        <SheetContent className='flex flex-col sm:max-w-md'>
+          <SheetHeader className='border-b'>
+            <SheetTitle>
+              {memberSheet === 'edit' ? t('Edit') : t('Assign user to tenant')}
+            </SheetTitle>
+            {activeTenant && (
+              <SheetDescription>
+                {activeTenant.name} ({activeTenant.slug})
+              </SheetDescription>
+            )}
+          </SheetHeader>
+
+          <div className='flex-1 space-y-4 overflow-y-auto px-4'>
+            {memberSheet === 'assign' && (
+              <form
+                className='flex items-end gap-2'
+                onSubmit={(event) =>
+                  void submit(event, () => loadMemberships(userID))
+                }
+              >
+                <div className='min-w-0 flex-1 space-y-1.5'>
+                  <Label htmlFor='tenant-user-id'>{t('User ID')}</Label>
+                  <ComboboxInput
+                    id='tenant-user-id'
+                    options={userOptions}
+                    value={userID}
+                    allowCustomValue
+                    openOnFocus
+                    disabled={saving}
+                    placeholder={t('Search')}
+                    onValueChange={(nextValue) => {
+                      setUserID(nextValue)
+                      setMemberships(undefined)
+                      if (userOptions.some((opt) => opt.value === nextValue)) {
+                        void loadMemberships(nextValue).catch(() => undefined)
+                      }
+                    }}
+                  />
+                </div>
+                <Button type='submit' variant='outline' disabled={saving}>
+                  {t('Search')}
+                </Button>
+              </form>
+            )}
+
+            {memberSheet === 'edit' && editingMember && (
+              <div className='bg-muted/40 flex items-center justify-between rounded-lg border px-3 py-2.5 text-xs'>
+                <div className='min-w-0'>
+                  <div className='truncate font-medium'>
+                    {editingMember.username}{' '}
+                    <span className='text-muted-foreground'>
+                      #{editingMember.id}
+                    </span>
+                  </div>
+                  {editingMember.display_name && (
+                    <div className='text-muted-foreground truncate'>
+                      {editingMember.display_name}
+                    </div>
+                  )}
+                </div>
+                <div className='text-muted-foreground shrink-0 tabular-nums'>
+                  {t('Balance')}: {formatQuota(editingMember.quota ?? 0)}
+                </div>
+              </div>
+            )}
+
+            {memberSheet === 'edit' && !entries && (
+              <p className='text-muted-foreground text-sm'>{t('Loading...')}</p>
+            )}
+
+            {entries && activeTenant && (
+              <form
+                id='tenant-member-form'
+                key={`${activeTenant.id}:${userID}:${membership?.membership_status ?? 3}`}
+                className='space-y-4'
+                onSubmit={(event) => void submit(event, assignUser)}
+              >
+                <div className='min-w-0 space-y-1.5'>
+                  <Label htmlFor='tenant-user-role'>{t('Role')}</Label>
+                  <Select
+                    name='role'
+                    defaultValue={String(membership?.role ?? ROLE.USER)}
+                  >
+                    <SelectTrigger id='tenant-user-role' className='w-full'>
+                      <SelectValue>
+                        {(val) => t(getRoleLabelKey(Number(val ?? ROLE.USER)))}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent>
+                      {[ROLE.USER, ROLE.ADMIN, ROLE.SUPER_ADMIN].map((role) => (
+                        <SelectItem key={role} value={String(role)}>
+                          {t(getRoleLabelKey(role))}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className='min-w-0 space-y-1.5'>
+                  <Label htmlFor='tenant-user-group'>{t('Group')}</Label>
+                  <Input
+                    id='tenant-user-group'
+                    name='group'
+                    maxLength={64}
+                    defaultValue={membership?.group ?? 'default'}
+                    required
+                  />
+                </div>
+                <Status
+                  initial={membership?.membership_status ?? 1}
+                  id='tenant-user-status'
+                />
+                {removed && (
+                  <div>
+                    <Badge variant='destructive'>{t('Removed')}</Badge>
+                  </div>
+                )}
+              </form>
+            )}
+          </div>
+
+          <SheetFooter className='border-t sm:flex-row sm:justify-between'>
+            <div>
+              {membership && (
+                <Button
+                  type='button'
+                  variant='destructive'
+                  disabled={saving}
+                  onClick={() => setRemoveOpen(true)}
+                >
+                  {t('Remove')}
+                </Button>
+              )}
+            </div>
+            <div className='flex gap-2'>
+              <Button
+                type='button'
+                variant='outline'
+                disabled={saving}
+                onClick={() => {
+                  setMemberSheet(null)
+                  setEditingMember(undefined)
+                }}
+              >
+                {t('Cancel')}
+              </Button>
+              {entries && (
+                <Button
+                  type='submit'
+                  form='tenant-member-form'
+                  disabled={saving}
+                >
+                  {t('Save')}
+                </Button>
+              )}
+            </div>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
+
       <ConfirmDialog
         open={removeOpen && !verification.isActive}
         onOpenChange={setRemoveOpen}
@@ -895,7 +1062,7 @@ export function TenantManagement() {
         desc={
           <>
             <p>
-              {selected?.name} · {t('User ID')}: {userID}
+              {activeTenant?.name} · {t('User ID')}: {userID}
             </p>
             <p>
               {t(
