@@ -493,3 +493,68 @@ func TestTestAllChannelsRejectsExistingActiveTask(t *testing.T) {
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
 	require.Contains(t, recorder.Body.String(), "A channel test task is already running or queued")
 }
+
+func TestChannelTestUsesTenantPricingAndLogsToTenant(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Tenant{}, &model.TenantMembership{}, &model.TenantOption{}, &model.User{}, &model.Channel{}, &model.Log{}))
+
+	defaultTenant := model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	novaTenant := model.Tenant{Slug: "nova-studio", Name: "Nova", Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&defaultTenant).Error)
+	require.NoError(t, db.Create(&novaTenant).Error)
+
+	user := model.User{Id: 11, Username: "nova-owner", Password: "unused", Status: common.UserStatusEnabled, Role: common.RoleCommonUser, Group: "default"}
+	require.NoError(t, db.Create(&user).Error)
+	require.NoError(t, db.Create(&model.TenantMembership{
+		TenantID: novaTenant.ID,
+		UserID:   user.Id,
+		Role:     common.RoleRootUser,
+		Group:    "pro",
+		Status:   common.UserStatusEnabled,
+	}).Error)
+
+	require.NoError(t, db.Create(&model.TenantOption{
+		TenantID: novaTenant.ID,
+		Key:      "billing_setting.billing_mode",
+		Value:    `{"tenant-only-model":"tiered_expr"}`,
+	}).Error)
+	require.NoError(t, db.Create(&model.TenantOption{
+		TenantID: novaTenant.ID,
+		Key:      "billing_setting.billing_expr",
+		Value:    `{"tenant-only-model":"tier(\"base\", p * 0.8 + c * 2.4)"}`,
+	}).Error)
+	require.NoError(t, db.Create(&model.TenantOption{
+		TenantID: novaTenant.ID,
+		Key:      "GroupRatio",
+		Value:    `{"default":1,"pro":0.9}`,
+	}).Error)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"chatcmpl-test","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`)
+	}))
+	defer upstream.Close()
+
+	baseURL := upstream.URL
+	group := "pro"
+	channel := &model.Channel{
+		Id:       42,
+		TenantID: novaTenant.ID,
+		Type:     constant.ChannelTypeOpenAI,
+		Key:      "sk-upstream-test",
+		Status:   common.ChannelStatusEnabled,
+		Name:     "nova-channel",
+		BaseURL:  &baseURL,
+		Models:   "tenant-only-model",
+		Group:    group,
+	}
+
+	result := testChannel(context.Background(), channel, user.Id, "tenant-only-model", "", false)
+	require.NoError(t, result.localErr)
+	require.Nil(t, result.newAPIError)
+
+	var logEntry model.Log
+	require.NoError(t, db.Where("tenant_id = ? AND model_name = ?", novaTenant.ID, "tenant-only-model").First(&logEntry).Error)
+	assert.Equal(t, novaTenant.ID, logEntry.TenantID)
+	assert.Equal(t, "pro", logEntry.Group)
+}

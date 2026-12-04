@@ -210,6 +210,25 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	c.Set("channel", channel.Type)
 	c.Set("base_url", channel.GetBaseURL())
 	group, _ := model.GetUserGroup(testUserID, false)
+	if channel != nil && channel.TenantID > 0 && model.DB != nil {
+		var tenant model.Tenant
+		if err := model.DB.Select("id", "slug").First(&tenant, channel.TenantID).Error; err == nil && tenant.ID > 0 {
+			c.Set("tenant_id", tenant.ID)
+			c.Set("tenant_slug", tenant.Slug)
+			if tenant.Slug != "default" {
+				if tenantGroup := model.GetTenantUserGroup(tenant.ID, testUserID); tenantGroup != "" {
+					group = tenantGroup
+				} else if chGroups := channel.GetGroups(); len(chGroups) > 0 && chGroups[0] != "" {
+					group = chGroups[0]
+				} else {
+					group = "default"
+				}
+				c.Set("user_group", group)
+				common.SetContextKey(c, constant.ContextKeyUserGroup, group)
+				common.SetContextKey(c, constant.ContextKeyUsingGroup, group)
+			}
+		}
+	}
 	c.Set("group", group)
 
 	newAPIError := middleware.SetupContextForSelectedChannel(c, channel, testModel)
