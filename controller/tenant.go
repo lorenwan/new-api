@@ -70,6 +70,91 @@ func GetTenant(c *gin.Context) {
 	common.ApiSuccess(c, tenant)
 }
 
+type tenantSummaryResponse struct {
+	MemberCount         int64  `json:"member_count"`
+	ActiveMemberCount   int64  `json:"active_member_count"`
+	ChannelCount        int64  `json:"channel_count"`
+	EnabledChannelCount int64  `json:"enabled_channel_count"`
+	ActiveTokenCount    int64  `json:"active_token_count"`
+	TotalQuota          int64  `json:"total_quota"`
+	TotalUsedQuota      int64  `json:"total_used_quota"`
+	Notice              string `json:"notice"`
+}
+
+func GetTenantSummary(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		common.ApiErrorT(c, "Invalid tenant ID")
+		return
+	}
+	var tenant model.Tenant
+	if err := model.DB.First(&tenant, id).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	var summary tenantSummaryResponse
+	if err := model.DB.Model(&model.TenantMembership{}).Where("tenant_id = ? AND status != ?", tenant.ID, model.TenantMembershipRemoved).Count(&summary.MemberCount).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := model.DB.Model(&model.TenantMembership{}).Where("tenant_id = ? AND status = ?", tenant.ID, common.UserStatusEnabled).Count(&summary.ActiveMemberCount).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	isDefault := tenant.Slug == "default"
+	channelQuery := model.DB.Model(&model.Channel{})
+	tokenQuery := model.DB.Model(&model.Token{})
+	if isDefault {
+		channelQuery = channelQuery.Where("tenant_id IN (?, ?)", 0, tenant.ID)
+		tokenQuery = tokenQuery.Where("tenant_id IN (?, ?)", 0, tenant.ID)
+	} else {
+		channelQuery = channelQuery.Where("tenant_id = ?", tenant.ID)
+		tokenQuery = tokenQuery.Where("tenant_id = ?", tenant.ID)
+	}
+	if err := channelQuery.Count(&summary.ChannelCount).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := channelQuery.Where("status = ?", common.ChannelStatusEnabled).Count(&summary.EnabledChannelCount).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := tokenQuery.Where("status = ?", common.TokenStatusEnabled).Count(&summary.ActiveTokenCount).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	var quotaSums struct {
+		TotalQuota     int64
+		TotalUsedQuota int64
+	}
+	if isDefault {
+		if err := model.DB.Model(&model.User{}).Select("COALESCE(SUM(quota), 0) AS total_quota, COALESCE(SUM(used_quota), 0) AS total_used_quota").Scan(&quotaSums).Error; err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	} else {
+		if err := model.DB.Model(&model.TenantUserAccount{}).Where("tenant_id = ?", tenant.ID).Select("COALESCE(SUM(quota), 0) AS total_quota, COALESCE(SUM(used_quota), 0) AS total_used_quota").Scan(&quotaSums).Error; err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+	summary.TotalQuota = quotaSums.TotalQuota
+	summary.TotalUsedQuota = quotaSums.TotalUsedQuota
+
+	if isDefault {
+		common.OptionMapRWMutex.RLock()
+		summary.Notice = common.OptionMap["Notice"]
+		common.OptionMapRWMutex.RUnlock()
+	} else if values, err := model.TenantOptions(tenant.ID); err == nil {
+		summary.Notice = values["Notice"]
+	}
+
+	common.ApiSuccess(c, summary)
+}
+
 func ListUserTenants(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil || id <= 0 {

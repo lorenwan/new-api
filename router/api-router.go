@@ -27,6 +27,7 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/tenants", middleware.RootAuth(), controller.ListTenants)
 		apiRouter.POST("/tenants", middleware.RootAuth(), controller.CreateTenant)
 		apiRouter.GET("/tenants/:id", middleware.RootAuth(), controller.GetTenant)
+		apiRouter.GET("/tenants/:id/summary", middleware.RootAuth(), controller.GetTenantSummary)
 		apiRouter.GET("/user/:id/tenants", middleware.RootAuth(), controller.ListUserTenants)
 		apiRouter.PATCH("/tenants/:id", middleware.RootAuth(), controller.UpdateTenant)
 		apiRouter.PUT("/tenants/:id/users/:user_id", middleware.RootAuth(), controller.AssignTenantUser)

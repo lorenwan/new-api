@@ -30,13 +30,29 @@ it('verifies the tenant and user before removal and refreshes membership', async
           data: { enabled: false },
         },
       }}
+    if (url === '/api/tenants/4/summary')
+      {return {
+        data: {
+          success: true,
+          data: {
+            member_count: removed ? 0 : 1,
+            active_member_count: removed ? 0 : 1,
+            channel_count: 2,
+            enabled_channel_count: 1,
+            active_token_count: 3,
+            total_quota: 5000000,
+            total_used_quota: 500000,
+            notice: 'Acme notice',
+          },
+        },
+      }}
     if (url === '/api/user/')
       {return {
         data: {
           success: true,
           data: {
             items: [
-              { id: 7, username: 'alice', display_name: 'Alice' },
+              { id: 7, username: 'alice', display_name: 'Alice', role: 1, group: 'default', quota: 5000000, status: 1 },
             ],
           },
         },

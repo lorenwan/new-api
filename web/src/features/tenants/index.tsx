@@ -22,6 +22,8 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
+import { CopyButton } from '@/components/copy-button'
+import { EmptyState } from '@/components/empty-state'
 import { SectionPageLayout } from '@/components/layout'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -50,6 +52,7 @@ import {
   SecureVerificationDialog,
   useSecureVerification,
 } from '@/features/auth/secure-verification'
+import { formatQuota } from '@/lib/format'
 import { api } from '@/lib/http-client'
 import { getRoleLabelKey, ROLE } from '@/lib/roles'
 import {
@@ -74,12 +77,29 @@ type PlatformUserSummary = {
   username: string
   display_name?: string
   email?: string
+  role?: number
+  group?: string
+  quota?: number
+  status?: number
+}
+
+type TenantSummary = {
+  member_count: number
+  active_member_count: number
+  channel_count: number
+  enabled_channel_count: number
+  active_token_count: number
+  total_quota: number
+  total_used_quota: number
+  notice: string
 }
 
 export function TenantManagement() {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const [page, setPage] = useState(1)
+  const [searchTerm, setSearchTerm] = useState('')
+  const [statusFilter, setStatusFilter] = useState<'all' | '1' | '2'>('all')
   const [selected, setSelected] = useState<Tenant>()
   const [userID, setUserID] = useState('')
   const [memberships, setMemberships] = useState<{
@@ -116,6 +136,44 @@ export function TenantManagement() {
     },
   })
 
+  const tenantSummary = useQuery({
+    queryKey: ['platform', 'tenant-summary', selected?.id],
+    enabled: !!selected?.id,
+    retry: false,
+    queryFn: async () => {
+      if (!selected?.id) return null
+      try {
+        const { data } = await api.get<Result<TenantSummary>>(
+          `/api/tenants/${selected.id}/summary`
+        )
+        return data?.success ? data.data : null
+      } catch {
+        return null
+      }
+    },
+  })
+
+  const tenantMembers = useQuery({
+    queryKey: ['platform', 'tenant-members', selected?.slug],
+    enabled: !!selected?.slug,
+    retry: false,
+    queryFn: async () => {
+      if (!selected?.slug) return []
+      try {
+        const { data } = await api.get<
+          Result<{ items?: PlatformUserSummary[] }>
+        >('/api/user/', {
+          params: { tenant: selected.slug, p: 1, page_size: 50 },
+        })
+        return data?.success && Array.isArray(data.data?.items)
+          ? data.data.items
+          : []
+      } catch {
+        return []
+      }
+    },
+  })
+
   const platformUsers = useQuery({
     queryKey: ['platform', 'users-picker'],
     enabled: !!selected,
@@ -147,6 +205,21 @@ export function TenantManagement() {
       })),
     [platformUsers.data]
   )
+
+  const filteredTenants = useMemo(() => {
+    const items = tenants.data?.items ?? []
+    const q = searchTerm.trim().toLowerCase()
+    return items.filter((item) => {
+      if (statusFilter !== 'all' && String(item.status) !== statusFilter) {
+        return false
+      }
+      if (!q) return true
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.slug.toLowerCase().includes(q)
+      )
+    })
+  }, [tenants.data?.items, searchTerm, statusFilter])
 
   const deploymentEnabled = deploymentSettings.data === true
 
@@ -181,16 +254,25 @@ export function TenantManagement() {
       })
       setSelected(requireServerSuccess(data).data)
     }
-    await queryClient.invalidateQueries({ queryKey: ['platform', 'tenants'] })
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ['platform', 'tenants'] }),
+      queryClient.invalidateQueries({
+        queryKey: ['platform', 'tenant-summary'],
+      }),
+    ])
     toast.success(t('Saved successfully'))
   }
 
   async function loadMemberships(id: string) {
-    if (!id.trim()) return
+    const trimmed = id.trim()
+    if (!trimmed) return
     const { data } = await api.get<Result<Membership[]>>(
-      `/api/user/${id.trim()}/tenants`
+      `/api/user/${trimmed}/tenants`
     )
-    setMemberships({ userID: id.trim(), entries: requireServerSuccess(data).data })
+    setMemberships({
+      userID: trimmed,
+      entries: requireServerSuccess(data).data,
+    })
   }
 
   async function assignUser(form: FormData) {
@@ -204,7 +286,15 @@ export function TenantManagement() {
       }
     )
     requireServerSuccess(data)
-    await loadMemberships(userID)
+    await Promise.all([
+      loadMemberships(userID),
+      queryClient.invalidateQueries({
+        queryKey: ['platform', 'tenant-summary', selected.id],
+      }),
+      queryClient.invalidateQueries({
+        queryKey: ['platform', 'tenant-members', selected.slug],
+      }),
+    ])
     toast.success(t('Saved successfully'))
   }
 
@@ -245,6 +335,12 @@ export function TenantManagement() {
         loadMemberships(targetUserID),
         queryClient.invalidateQueries({ queryKey: ['platform', 'tenants'] }),
         queryClient.invalidateQueries({ queryKey: ['tenants'] }),
+        queryClient.invalidateQueries({
+          queryKey: ['platform', 'tenant-summary', tenantId],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ['platform', 'tenant-members', selected.slug],
+        }),
       ])
       toast.success(t('Saved successfully'))
     } catch (error) {
@@ -254,8 +350,22 @@ export function TenantManagement() {
     }
   }
 
+  function buildTenantLink(path: string, slug: string) {
+    const query = slug === 'default' ? '' : `?tenant=${encodeURIComponent(slug)}`
+    if (typeof window === 'undefined') return `${path}${query}`
+    return `${window.location.origin}${path}${query}`
+  }
+
+  function navigateToTenantPage(path: string, slug: string) {
+    const query = slug === 'default' ? '' : `?tenant=${encodeURIComponent(slug)}`
+    window.location.assign(`${path}${query}`)
+  }
+
+  const summaryData = tenantSummary.data
+  const memberRows = tenantMembers.data ?? []
+
   const tenantWorkspace = (
-    <div className='grid items-start gap-4 lg:grid-cols-[260px_minmax(0,1fr)]'>
+    <div className='grid items-start gap-4 lg:grid-cols-[270px_minmax(0,1fr)]'>
       <Card className='min-w-0'>
         <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-3'>
           <CardTitle className='text-base'>{t('Tenant')}</CardTitle>
@@ -268,12 +378,43 @@ export function TenantManagement() {
             {t('Add tenant')}
           </Button>
         </CardHeader>
-        <CardContent className='space-y-2'>
+        <CardContent className='space-y-3'>
+          <div className='space-y-2'>
+            <Input
+              value={searchTerm}
+              onChange={(event) => setSearchTerm(event.target.value)}
+              placeholder={t('Search tenants...')}
+              aria-label={t('Search tenants...')}
+            />
+            <div className='bg-muted grid grid-cols-3 gap-1 rounded-lg p-1 text-xs'>
+              {(
+                [
+                  { value: 'all', label: t('All') },
+                  { value: '1', label: t('Enabled') },
+                  { value: '2', label: t('Disabled') },
+                ] as const
+              ).map((option) => (
+                <button
+                  key={option.value}
+                  type='button'
+                  onClick={() => setStatusFilter(option.value)}
+                  className={
+                    statusFilter === option.value
+                      ? 'bg-background text-foreground rounded-md py-1 font-medium shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground rounded-md py-1 font-medium'
+                  }
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {tenants.isPending && (
             <p className='text-muted-foreground text-sm'>{t('Loading...')}</p>
           )}
           <div className='flex flex-col gap-1.5'>
-            {tenants.data?.items.map((tenant) => {
+            {filteredTenants.map((tenant) => {
               const isSelected = tenant.id === selected?.id
               return (
                 <Button
@@ -282,7 +423,11 @@ export function TenantManagement() {
                   disabled={saving}
                   variant={isSelected ? 'secondary' : 'ghost'}
                   className='h-auto w-full justify-between px-3 py-2 text-left'
-                  onClick={() => setSelected(tenant)}
+                  onClick={() => {
+                    setSelected(tenant)
+                    setUserID('')
+                    setMemberships(undefined)
+                  }}
                 >
                   <div className='min-w-0'>
                     <div className='truncate font-medium'>{tenant.name}</div>
@@ -324,6 +469,143 @@ export function TenantManagement() {
       </Card>
 
       <div className='min-w-0 space-y-4'>
+        {selected && (
+          <>
+            <Card>
+              <CardHeader className='space-y-3'>
+                <div className='flex flex-wrap items-start justify-between gap-3'>
+                  <div className='min-w-0 space-y-1'>
+                    <div className='flex flex-wrap items-center gap-2'>
+                      <CardTitle className='text-base'>
+                        {selected.name}
+                      </CardTitle>
+                      <Badge variant='secondary' className='font-mono'>
+                        {selected.slug}
+                      </Badge>
+                      <Badge
+                        variant={
+                          selected.status === 1 ? 'outline' : 'destructive'
+                        }
+                      >
+                        {selected.status === 1 ? t('Enabled') : t('Disabled')}
+                      </Badge>
+                    </div>
+                    {summaryData?.notice && (
+                      <CardDescription className='line-clamp-2'>
+                        {summaryData.notice}
+                      </CardDescription>
+                    )}
+                  </div>
+                  <div className='flex flex-wrap items-center gap-2'>
+                    <Button
+                      size='sm'
+                      variant='outline'
+                      onClick={() =>
+                        navigateToTenantPage('/channels', selected.slug)
+                      }
+                    >
+                      {t('Manage channels')}
+                    </Button>
+                    <Button
+                      size='sm'
+                      variant='outline'
+                      onClick={() =>
+                        navigateToTenantPage('/system-settings', selected.slug)
+                      }
+                    >
+                      {t('Tenant settings')}
+                    </Button>
+                    <Button
+                      size='sm'
+                      variant='outline'
+                      onClick={() =>
+                        navigateToTenantPage('/usage-logs', selected.slug)
+                      }
+                    >
+                      {t('Usage Logs')}
+                    </Button>
+                  </div>
+                </div>
+                <div className='flex flex-wrap items-center gap-2 border-t pt-3 text-xs'>
+                  <span className='text-muted-foreground'>
+                    {t('Public links')}:
+                  </span>
+                  <div className='bg-muted/60 inline-flex items-center gap-1 rounded-md px-2 py-1'>
+                    <span>{t('Model Pricing')}</span>
+                    <CopyButton
+                      size='sm'
+                      value={buildTenantLink('/pricing', selected.slug)}
+                      aria-label={t('Model Pricing')}
+                    />
+                  </div>
+                  <div className='bg-muted/60 inline-flex items-center gap-1 rounded-md px-2 py-1'>
+                    <span>{t('Rankings')}</span>
+                    <CopyButton
+                      size='sm'
+                      value={buildTenantLink('/rankings', selected.slug)}
+                      aria-label={t('Rankings')}
+                    />
+                  </div>
+                </div>
+              </CardHeader>
+            </Card>
+
+            {summaryData && (
+              <div className='grid gap-3 sm:grid-cols-2 xl:grid-cols-4'>
+                <Card>
+                  <CardHeader className='pb-1'>
+                    <CardDescription>{t('Tenant members')}</CardDescription>
+                    <CardTitle className='text-2xl tabular-nums'>
+                      {summaryData.member_count}
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className='text-muted-foreground text-xs'>
+                    {t('Enabled')}: {summaryData.active_member_count}
+                  </CardContent>
+                </Card>
+                <Card>
+                  <CardHeader className='pb-1'>
+                    <CardDescription>
+                      {t('Active / Total channels')}
+                    </CardDescription>
+                    <CardTitle className='text-2xl tabular-nums'>
+                      {summaryData.enabled_channel_count} /{' '}
+                      {summaryData.channel_count}
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className='text-muted-foreground text-xs'>
+                    {t('Channels')}
+                  </CardContent>
+                </Card>
+                <Card>
+                  <CardHeader className='pb-1'>
+                    <CardDescription>{t('Active API keys')}</CardDescription>
+                    <CardTitle className='text-2xl tabular-nums'>
+                      {summaryData.active_token_count}
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className='text-muted-foreground text-xs'>
+                    {selected.slug}
+                  </CardContent>
+                </Card>
+                <Card>
+                  <CardHeader className='pb-1'>
+                    <CardDescription>
+                      {t('Wallet balance / Used')}
+                    </CardDescription>
+                    <CardTitle className='text-2xl tabular-nums'>
+                      {formatQuota(summaryData.total_quota)}
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className='text-muted-foreground text-xs'>
+                    {t('Used')}: {formatQuota(summaryData.total_used_quota)}
+                  </CardContent>
+                </Card>
+              </div>
+            )}
+          </>
+        )}
+
         <Card>
           <CardHeader>
             <CardTitle className='text-base'>
@@ -473,6 +755,96 @@ export function TenantManagement() {
                   </div>
                 </form>
               )}
+
+              <div className='border-t pt-4'>
+                {memberRows.length === 0 ? (
+                  <EmptyState
+                    title={t('No members in this tenant.')}
+                    className='min-h-[140px]'
+                  />
+                ) : (
+                  <div className='overflow-x-auto'>
+                    <table className='w-full border-collapse text-left text-xs'>
+                      <thead>
+                        <tr className='text-muted-foreground border-b'>
+                          <th className='py-2 pr-3 font-medium'>{t('User')}</th>
+                          <th className='py-2 pr-3 font-medium'>{t('Role')}</th>
+                          <th className='py-2 pr-3 font-medium'>{t('Group')}</th>
+                          <th className='py-2 pr-3 font-medium'>
+                            {t('Balance')}
+                          </th>
+                          <th className='py-2 pr-3 font-medium'>
+                            {t('Status')}
+                          </th>
+                          <th className='py-2 text-right font-medium'>
+                            {t('Actions')}
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className='divide-y'>
+                        {memberRows.map((member) => (
+                          <tr key={member.id}>
+                            <td className='py-2.5 pr-3'>
+                              <div className='font-medium'>
+                                {member.username}{' '}
+                                <span className='text-muted-foreground'>
+                                  #{member.id}
+                                </span>
+                              </div>
+                              {member.display_name && (
+                                <div className='text-muted-foreground'>
+                                  {member.display_name}
+                                </div>
+                              )}
+                            </td>
+                            <td className='py-2.5 pr-3'>
+                              <Badge variant='secondary'>
+                                {t(getRoleLabelKey(member.role ?? ROLE.USER))}
+                              </Badge>
+                            </td>
+                            <td className='py-2.5 pr-3 font-mono'>
+                              {member.group || 'default'}
+                            </td>
+                            <td className='py-2.5 pr-3 tabular-nums'>
+                              {formatQuota(member.quota ?? 0)}
+                            </td>
+                            <td className='py-2.5 pr-3'>
+                              <Badge
+                                variant={
+                                  member.status === 1
+                                    ? 'outline'
+                                    : 'destructive'
+                                }
+                              >
+                                {member.status === 1
+                                  ? t('Enabled')
+                                  : t('Disabled')}
+                              </Badge>
+                            </td>
+                            <td className='py-2.5 text-right'>
+                              <Button
+                                type='button'
+                                size='sm'
+                                variant='ghost'
+                                disabled={saving}
+                                onClick={() => {
+                                  const nextId = String(member.id)
+                                  setUserID(nextId)
+                                  void loadMemberships(nextId).catch(() =>
+                                    undefined
+                                  )
+                                }}
+                              >
+                                {t('Edit')}
+                              </Button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
             </CardContent>
           </Card>
         )}

@@ -1,6 +1,7 @@
 package router
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -325,4 +326,73 @@ func TestTenantRootManagesOwnTenantSettingsOnly(t *testing.T) {
 	engine.ServeHTTP(recorder, req)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	assert.Contains(t, recorder.Body.String(), `"success":true`)
+}
+
+func TestGetTenantSummary(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.UserSession{}, &model.UserAccessToken{}, &model.AuditLog{}, &model.Tenant{}, &model.TenantMembership{}, &model.TenantUserAccount{}, &model.TenantOption{}, &model.Channel{}, &model.Token{}))
+
+	root := model.User{Username: "platform-root", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, Quota: 1000, UsedQuota: 200, AffCode: "root99"}
+	member := model.User{Username: "member", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, Quota: 500, UsedQuota: 50, AffCode: "mem99"}
+	require.NoError(t, model.DB.Create(&root).Error)
+	require.NoError(t, model.DB.Create(&member).Error)
+
+	def := model.Tenant{Slug: "default", Name: "Default", Status: common.UserStatusEnabled}
+	acme := model.Tenant{Slug: "acme", Name: "Acme", Status: common.UserStatusEnabled}
+	require.NoError(t, model.DB.Create(&def).Error)
+	require.NoError(t, model.DB.Create(&acme).Error)
+
+	require.NoError(t, model.DB.Create(&model.TenantMembership{TenantID: acme.ID, UserID: member.Id, Role: common.RoleCommonUser, Group: "default", Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, model.DB.Create(&model.TenantMembership{TenantID: acme.ID, UserID: root.Id, Role: common.RoleCommonUser, Group: "default", Status: common.UserStatusDisabled}).Error)
+	require.NoError(t, model.DB.Create(&model.TenantUserAccount{TenantID: acme.ID, UserID: member.Id, Quota: 500000, UsedQuota: 12000}).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{TenantID: acme.ID, Name: "acme-enabled", Type: 1, Key: "sk-1", Status: common.ChannelStatusEnabled, Models: "gpt-4o", Group: "default"}).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{TenantID: acme.ID, Name: "acme-disabled", Type: 1, Key: "sk-2", Status: common.ChannelStatusManuallyDisabled, Models: "gpt-4o", Group: "default"}).Error)
+	require.NoError(t, model.DB.Create(&model.Token{TenantID: acme.ID, UserId: member.Id, Key: "acmeSum0123456789abcdef0123456789abcdef012345", Name: "k1", Status: common.TokenStatusEnabled}).Error)
+	require.NoError(t, model.DB.Create(&model.TenantOption{TenantID: acme.ID, Key: "Notice", Value: "Acme hello"}).Error)
+
+	rootBundle, err := service.CreateLoginSession(root.Id, "password", "127.0.0.1", "tenant-test")
+	require.NoError(t, err)
+	memberBundle, err := service.CreateLoginSession(member.Id, "password", "127.0.0.1", "tenant-test")
+	require.NoError(t, err)
+
+	engine := gin.New()
+	SetApiRouter(engine)
+
+	// Non-root user is denied.
+	forbidReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/tenants/%d/summary", acme.ID), nil)
+	forbidReq.Header.Set("Authorization", "Bearer "+memberBundle.AccessToken)
+	forbidRec := httptest.NewRecorder()
+	engine.ServeHTTP(forbidRec, forbidReq)
+	assert.Equal(t, http.StatusForbidden, forbidRec.Code)
+
+	// Platform root reads tenant summary.
+	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/tenants/%d/summary", acme.ID), nil)
+	req.Header.Set("Authorization", "Bearer "+rootBundle.AccessToken)
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var payload struct {
+		Success bool `json:"success"`
+		Data    struct {
+			MemberCount         int64  `json:"member_count"`
+			ActiveMemberCount   int64  `json:"active_member_count"`
+			ChannelCount        int64  `json:"channel_count"`
+			EnabledChannelCount int64  `json:"enabled_channel_count"`
+			ActiveTokenCount    int64  `json:"active_token_count"`
+			TotalQuota          int64  `json:"total_quota"`
+			TotalUsedQuota      int64  `json:"total_used_quota"`
+			Notice              string `json:"notice"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &payload))
+	require.True(t, payload.Success)
+	assert.EqualValues(t, 2, payload.Data.MemberCount)
+	assert.EqualValues(t, 1, payload.Data.ActiveMemberCount)
+	assert.EqualValues(t, 2, payload.Data.ChannelCount)
+	assert.EqualValues(t, 1, payload.Data.EnabledChannelCount)
+	assert.EqualValues(t, 1, payload.Data.ActiveTokenCount)
+	assert.EqualValues(t, 500000, payload.Data.TotalQuota)
+	assert.EqualValues(t, 12000, payload.Data.TotalUsedQuota)
+	assert.Equal(t, "Acme hello", payload.Data.Notice)
 }
