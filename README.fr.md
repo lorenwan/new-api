@@ -127,6 +127,18 @@ Utilisez-la pour partager des accès autorisés au sein d'une équipe, changer d
 | Tâches asynchrones | Extensions JavaScript pour les API de tâches d'image, de vidéo et autres, avec suivi d'état et récupération des résultats |
 | Console web | Gestion des canaux et modèles, journaux d'utilisation et d'audit, playground ; interface en anglais, chinois simplifié et traditionnel, français, japonais, russe et vietnamien |
 
+### Gestion multi-locataire
+
+Plusieurs locataires partagent le même site et le même accès de connexion. Un compte peut appartenir à plusieurs locataires et disposer d’un rôle et d’un groupe d’utilisateurs différents dans chacun.
+
+- **Administrateur racine de la plateforme (Root)**. Dans **Gestion des locataires**, il peut créer, activer ou désactiver des locataires, y ajouter des comptes existants et nommer leurs administrateurs racine. L’identité visuelle et les paramètres de connexion sont communs à toute la plateforme.
+- **Administrateurs racine et administrateurs du locataire**. Selon leurs autorisations, ils gèrent les membres, les canaux, les groupes de canaux, les groupes d’utilisateurs et les modèles de leur locataire. Chaque locataire crée ses propres canaux vers les fournisseurs. Les réglages de tarification et des comptes marchands restent soumis aux droits requis pour chaque opération.
+- **Membres**. Pour changer de locataire, utilisez **Locataire actuel**, à côté de l’avatar dans la barre supérieure de la console. Créez et utilisez une clé API distincte pour chaque locataire dont vous appelez l’API. Les soldes, abonnements, journaux d’utilisation et tâches sont rattachés à leur locataire.
+
+Après l’installation, ouvrez **Gestion des locataires** avec le compte racine de la plateforme, créez un locataire et ajoutez-y des membres. Passez sur ce locataire, ajoutez un canal et ses modèles, puis créez une clé API et envoyez une première requête. Le système crée automatiquement un locataire par défaut, auquel sont rattachés les comptes issus de l’inscription publique sur le site partagé.
+
+Avant de mettre à niveau une installation existante, sauvegardez la base et testez la procédure sur une copie. L’application prépare le schéma et initialise le locataire par défaut. L’équipe d’exploitation rattache les données historiques à ce locataire au moyen d’un script, puis vérifie que les anciennes clés, les soldes, les commandes en cours et les tâches asynchrones restent utilisables. Voir la [spécification multi-locataire](./MULTI_TENANT_SPEC.md) et la [conception technique](./MULTI_TENANT_TECH_DESIGN.md), en chinois.
+
 ### Protocoles et points d'accès
 
 | Interface | Points d'accès courants |
@@ -188,6 +200,8 @@ curl --fail-with-body http://localhost:3000/v1/responses \
 <a id="deployment"></a>
 
 ## Déploiement
+
+Pour déployer le code multi-locataire de cette branche, construisez l’image avec `docker build -t new-api:local .`, puis configurez le service Compose `new-api` pour utiliser l’image `new-api:local`. Conservez la base et les volumes persistants lors du remplacement du conteneur de l’application.
 
 ### Docker Compose
 
