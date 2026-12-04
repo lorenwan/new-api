@@ -23,7 +23,15 @@ import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Main } from '@/components/layout/components/main'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -33,6 +41,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
   SecureVerificationDialog,
   useSecureVerification,
@@ -185,168 +194,270 @@ export function TenantManagement() {
   }
 
   return (
-    <Main className='space-y-5'>
-      <h1 className='text-2xl font-semibold'>{t('Manage tenants')}</h1>
-      {tenants.isPending && <p>{t('Loading...')}</p>}
-      {tenants.error && (
-        <p role='alert'>{getServerErrorMessage(tenants.error)}</p>
-      )}
-      <div className='flex flex-wrap gap-2'>
-        <Button
-          variant='outline'
-          disabled={saving}
-          onClick={() => setSelected(undefined)}
-        >
-          {t('Add tenant')}
-        </Button>
-        {tenants.data?.items.map((tenant) => (
-          <Button
-            key={tenant.id}
-            disabled={saving}
-            variant={tenant.id === selected?.id ? 'secondary' : 'ghost'}
-            onClick={() => setSelected(tenant)}
-          >
-            {tenant.name}
-          </Button>
-        ))}
+    <Main className='space-y-6'>
+      <div>
+        <h1 className='text-2xl font-bold tracking-tight'>
+          {t('Manage tenants')}
+        </h1>
       </div>
-      {tenants.data && tenants.data.total > tenants.data.page_size && (
-        <div className='flex gap-2'>
-          <Button
-            variant='outline'
-            disabled={page === 1}
-            onClick={() => setPage(page - 1)}
-          >
-            {t('Previous')}
-          </Button>
-          <Button
-            variant='outline'
-            disabled={page * tenants.data.page_size >= tenants.data.total}
-            onClick={() => setPage(page + 1)}
-          >
-            {t('Next')}
-          </Button>
-        </div>
+
+      {tenants.error && (
+        <p role='alert' className='text-destructive text-sm'>
+          {getServerErrorMessage(tenants.error)}
+        </p>
       )}
-      <form
-        key={selected?.id ?? 'new'}
-        className='max-w-md space-y-3'
-        onSubmit={(event) => void submit(event, saveTenant)}
-      >
-        <div className='space-y-1'>
-          <Label htmlFor='tenant-name'>{t('Name')}</Label>
-          <Input
-            id='tenant-name'
-            name='name'
-            maxLength={255}
-            defaultValue={selected?.name}
-            required
-          />
-        </div>
-        <div className='space-y-1'>
-          <Label htmlFor='tenant-slug'>{t('Tenant slug')}</Label>
-          <Input
-            id='tenant-slug'
-            name='slug'
-            maxLength={64}
-            pattern='[a-z0-9]+(?:-[a-z0-9]+)*'
-            defaultValue={selected?.slug}
-            disabled={!!selected}
-            required
-          />
-        </div>
-        {selected && <Status initial={selected.status} id='tenant-status' />}
-        <Button type='submit' disabled={saving}>
-          {t('Save')}
-        </Button>
-      </form>
-      {selected && (
-        <section className='max-w-md space-y-3'>
-          <h2 className='text-lg font-medium'>{t('Assign user to tenant')}</h2>
-          <form
-            className='space-y-3'
-            onSubmit={(event) =>
-              void submit(event, () => loadMemberships(userID))
-            }
-          >
-            <div className='space-y-1'>
-              <Label htmlFor='tenant-user-id'>{t('User ID')}</Label>
-              <Input
-                id='tenant-user-id'
-                type='number'
-                min='1'
-                step='1'
-                required
-                disabled={saving}
-                value={userID}
-                onChange={(event) => {
-                  setUserID(event.target.value)
-                  setMemberships(undefined)
-                }}
-              />
-            </div>
-            <Button type='submit' variant='outline' disabled={saving}>
-              {t('Search')}
-            </Button>
-          </form>
-          {entries && (
-            <form
-              key={`${selected.id}:${userID}:${membership?.membership_status ?? 3}`}
-              className='space-y-3'
-              onSubmit={(event) => void submit(event, assignUser)}
-            >
-              <div className='space-y-1'>
-                <Label htmlFor='tenant-user-role'>{t('Role')}</Label>
-                <Select
-                  name='role'
-                  defaultValue={String(membership?.role ?? ROLE.USER)}
+
+      <Tabs defaultValue='tenants' className='space-y-4'>
+        <TabsList>
+          <TabsTrigger value='tenants'>{t('Manage tenants')}</TabsTrigger>
+          <TabsTrigger value='reconciliation'>
+            {t('External deployment reconciliation')}
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent value='tenants'>
+          <div className='grid items-start gap-6 lg:grid-cols-[280px_minmax(0,1fr)]'>
+            <Card>
+              <CardHeader className='flex flex-row items-center justify-between space-y-0 pb-3'>
+                <CardTitle className='text-base'>{t('Tenant')}</CardTitle>
+                <Button
+                  size='sm'
+                  variant={!selected ? 'default' : 'outline'}
+                  disabled={saving}
+                  onClick={() => setSelected(undefined)}
                 >
-                  <SelectTrigger id='tenant-user-role'>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {[ROLE.USER, ROLE.ADMIN, ROLE.SUPER_ADMIN].map((role) => (
-                      <SelectItem key={role} value={String(role)}>
-                        {t(getRoleLabelKey(role))}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className='space-y-1'>
-                <Label htmlFor='tenant-user-group'>{t('Group')}</Label>
-                <Input
-                  id='tenant-user-group'
-                  name='group'
-                  maxLength={64}
-                  defaultValue={membership?.group ?? 'default'}
-                  required
-                />
-              </div>
-              <Status
-                initial={membership?.membership_status ?? 1}
-                id='tenant-user-status'
-              />
-              {removed && <p>{t('Removed')}</p>}
-              <div className='flex gap-2'>
-                <Button type='submit' disabled={saving}>
-                  {t('Save')}
+                  {t('Add tenant')}
                 </Button>
-                {membership && (
-                  <Button
-                    type='button'
-                    variant='destructive'
-                    disabled={saving}
-                    onClick={() => setRemoveOpen(true)}
-                  >
-                    {t('Remove')}
-                  </Button>
+              </CardHeader>
+              <CardContent className='space-y-2'>
+                {tenants.isPending && (
+                  <p className='text-muted-foreground text-sm'>
+                    {t('Loading...')}
+                  </p>
                 )}
-              </div>
-            </form>
-          )}
-        </section>
-      )}
+                <div className='flex flex-col gap-1.5'>
+                  {tenants.data?.items.map((tenant) => {
+                    const isSelected = tenant.id === selected?.id
+                    return (
+                      <Button
+                        key={tenant.id}
+                        aria-label={tenant.name}
+                        disabled={saving}
+                        variant={isSelected ? 'secondary' : 'ghost'}
+                        className='h-auto w-full justify-between px-3 py-2 text-left'
+                        onClick={() => setSelected(tenant)}
+                      >
+                        <div className='min-w-0'>
+                          <div className='truncate font-medium'>
+                            {tenant.name}
+                          </div>
+                          <div className='text-muted-foreground truncate text-xs'>
+                            {tenant.slug}
+                          </div>
+                        </div>
+                        <Badge
+                          variant={
+                            tenant.status === 1 ? 'outline' : 'destructive'
+                          }
+                          className='ml-2 shrink-0'
+                        >
+                          {tenant.status === 1 ? t('Enabled') : t('Disabled')}
+                        </Badge>
+                      </Button>
+                    )
+                  })}
+                </div>
+                {tenants.data && tenants.data.total > tenants.data.page_size && (
+                  <div className='flex items-center justify-between pt-2'>
+                    <Button
+                      size='sm'
+                      variant='outline'
+                      disabled={page === 1}
+                      onClick={() => setPage(page - 1)}
+                    >
+                      {t('Previous')}
+                    </Button>
+                    <Button
+                      size='sm'
+                      variant='outline'
+                      disabled={page * tenants.data.page_size >= tenants.data.total}
+                      onClick={() => setPage(page + 1)}
+                    >
+                      {t('Next')}
+                    </Button>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+
+            <div className='space-y-6'>
+              <Card>
+                <CardHeader>
+                  <CardTitle className='text-base'>
+                    {selected ? selected.name : t('Add tenant')}
+                  </CardTitle>
+                  {selected && (
+                    <CardDescription>{selected.slug}</CardDescription>
+                  )}
+                </CardHeader>
+                <CardContent>
+                  <form
+                    key={selected?.id ?? 'new'}
+                    className='grid gap-4 sm:grid-cols-2'
+                    onSubmit={(event) => void submit(event, saveTenant)}
+                  >
+                    <div className='space-y-1.5'>
+                      <Label htmlFor='tenant-name'>{t('Name')}</Label>
+                      <Input
+                        id='tenant-name'
+                        name='name'
+                        maxLength={255}
+                        defaultValue={selected?.name}
+                        required
+                      />
+                    </div>
+                    <div className='space-y-1.5'>
+                      <Label htmlFor='tenant-slug'>{t('Tenant slug')}</Label>
+                      <Input
+                        id='tenant-slug'
+                        name='slug'
+                        maxLength={64}
+                        pattern='[a-z0-9]+(?:-[a-z0-9]+)*'
+                        defaultValue={selected?.slug}
+                        disabled={!!selected}
+                        required
+                      />
+                    </div>
+                    {selected && (
+                      <Status initial={selected.status} id='tenant-status' />
+                    )}
+                    <div className='sm:col-span-2'>
+                      <Button type='submit' disabled={saving}>
+                        {t('Save')}
+                      </Button>
+                    </div>
+                  </form>
+                </CardContent>
+              </Card>
+
+              {selected && (
+                <Card>
+                  <CardHeader>
+                    <CardTitle className='text-base'>
+                      {t('Assign user to tenant')}
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className='space-y-4'>
+                    <form
+                      className='flex flex-wrap items-end gap-3'
+                      onSubmit={(event) =>
+                        void submit(event, () => loadMemberships(userID))
+                      }
+                    >
+                      <div className='min-w-[200px] flex-1 space-y-1.5 sm:max-w-xs'>
+                        <Label htmlFor='tenant-user-id'>{t('User ID')}</Label>
+                        <Input
+                          id='tenant-user-id'
+                          type='number'
+                          min='1'
+                          step='1'
+                          required
+                          disabled={saving}
+                          value={userID}
+                          onChange={(event) => {
+                            setUserID(event.target.value)
+                            setMemberships(undefined)
+                          }}
+                        />
+                      </div>
+                      <Button type='submit' variant='outline' disabled={saving}>
+                        {t('Search')}
+                      </Button>
+                    </form>
+
+                    {entries && (
+                      <form
+                        key={`${selected.id}:${userID}:${membership?.membership_status ?? 3}`}
+                        className='grid gap-4 border-t pt-4 sm:grid-cols-2'
+                        onSubmit={(event) => void submit(event, assignUser)}
+                      >
+                        <div className='space-y-1.5'>
+                          <Label htmlFor='tenant-user-role'>{t('Role')}</Label>
+                          <Select
+                            name='role'
+                            defaultValue={String(membership?.role ?? ROLE.USER)}
+                          >
+                            <SelectTrigger
+                              id='tenant-user-role'
+                              className='w-full'
+                            >
+                              <SelectValue>
+                                {(val) =>
+                                  t(getRoleLabelKey(Number(val ?? ROLE.USER)))
+                                }
+                              </SelectValue>
+                            </SelectTrigger>
+                            <SelectContent>
+                              {[ROLE.USER, ROLE.ADMIN, ROLE.SUPER_ADMIN].map(
+                                (role) => (
+                                  <SelectItem key={role} value={String(role)}>
+                                    {t(getRoleLabelKey(role))}
+                                  </SelectItem>
+                                )
+                              )}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className='space-y-1.5'>
+                          <Label htmlFor='tenant-user-group'>
+                            {t('Group')}
+                          </Label>
+                          <Input
+                            id='tenant-user-group'
+                            name='group'
+                            maxLength={64}
+                            defaultValue={membership?.group ?? 'default'}
+                            required
+                          />
+                        </div>
+                        <Status
+                          initial={membership?.membership_status ?? 1}
+                          id='tenant-user-status'
+                        />
+                        {removed && (
+                          <div className='flex items-end sm:col-span-2'>
+                            <Badge variant='destructive'>{t('Removed')}</Badge>
+                          </div>
+                        )}
+                        <div className='flex gap-2 sm:col-span-2'>
+                          <Button type='submit' disabled={saving}>
+                            {t('Save')}
+                          </Button>
+                          {membership && (
+                            <Button
+                              type='button'
+                              variant='destructive'
+                              disabled={saving}
+                              onClick={() => setRemoveOpen(true)}
+                            >
+                              {t('Remove')}
+                            </Button>
+                          )}
+                        </div>
+                      </form>
+                    )}
+                  </CardContent>
+                </Card>
+              )}
+            </div>
+          </div>
+        </TabsContent>
+
+        <TabsContent value='reconciliation'>
+          <DeploymentReconciliationSection tenants={tenants.data?.items ?? []} />
+        </TabsContent>
+      </Tabs>
+
       <ConfirmDialog
         open={removeOpen && !verification.isActive}
         onOpenChange={setRemoveOpen}
@@ -369,7 +480,6 @@ export function TenantManagement() {
         handleConfirm={removeUser}
       />
       <SecureVerificationDialog {...verification.dialogProps} />
-      <DeploymentReconciliationSection tenants={tenants.data?.items ?? []} />
     </Main>
   )
 }
@@ -377,11 +487,13 @@ export function TenantManagement() {
 function Status({ initial, id }: { initial: number; id: string }) {
   const { t } = useTranslation()
   return (
-    <div className='space-y-1'>
+    <div className='space-y-1.5'>
       <Label htmlFor={id}>{t('Status')}</Label>
       <Select name='status' defaultValue={String(initial)}>
-        <SelectTrigger id={id}>
-          <SelectValue />
+        <SelectTrigger id={id} className='w-full'>
+          <SelectValue>
+            {(val) => (val === '2' ? t('Disabled') : t('Enabled'))}
+          </SelectValue>
         </SelectTrigger>
         <SelectContent>
           <SelectItem value='1'>{t('Enabled')}</SelectItem>

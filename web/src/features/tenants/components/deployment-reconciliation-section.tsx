@@ -24,6 +24,13 @@ import { toast } from 'sonner'
 import { EmptyState } from '@/components/empty-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -234,18 +241,22 @@ export function DeploymentReconciliationSection(
   const total = reconciliations.data?.total ?? 0
   const pageSize = reconciliations.data?.page_size ?? 10
 
+  const selectedTenant = props.tenants.find(
+    (tenant) => String(tenant.id) === targetTenantId
+  )
+
   return (
-    <section className='space-y-4 border-t pt-6'>
-      <div className='flex flex-wrap items-center justify-between gap-2'>
-        <div>
-          <h2 className='text-lg font-medium'>
+    <Card>
+      <CardHeader className='flex flex-row flex-wrap items-start justify-between gap-4'>
+        <div className='space-y-1'>
+          <CardTitle className='text-base'>
             {t('External deployment reconciliation')}
-          </h2>
-          <p className='text-muted-foreground text-sm'>
+          </CardTitle>
+          <CardDescription>
             {t(
               'Bind existing external deployment IDs to tenants or reconcile failed local bindings.'
             )}
-          </p>
+          </CardDescription>
         </div>
         <Button
           type='button'
@@ -255,94 +266,101 @@ export function DeploymentReconciliationSection(
         >
           {t('Auto reconcile')}
         </Button>
-      </div>
+      </CardHeader>
 
-      <form
-        className='grid max-w-3xl gap-3 sm:grid-cols-2'
-        onSubmit={(event) => void handleBindSubmit(event)}
-      >
-        <div className='space-y-1'>
-          <Label htmlFor='reconcile-tenant-id'>{t('Tenant')}</Label>
-          <Select
-            value={targetTenantId}
-            onValueChange={(value) => {
-              if (value !== null) setTargetTenantId(value)
-            }}
-          >
-            <SelectTrigger id='reconcile-tenant-id'>
-              <SelectValue placeholder={t('Select tenant')} />
-            </SelectTrigger>
-            <SelectContent>
-              {props.tenants.map((tenant) => (
-                <SelectItem key={tenant.id} value={String(tenant.id)}>
-                  {tenant.name} ({tenant.slug})
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-        <div className='space-y-1'>
-          <Label htmlFor='reconcile-external-id'>
-            {t('External deployment ID')}
-          </Label>
-          <Input
-            id='reconcile-external-id'
-            value={externalId}
-            onChange={(event) => setExternalId(event.target.value)}
-            placeholder='dep-...'
-          />
-        </div>
-        <div className='space-y-1'>
-          <Label htmlFor='reconcile-resource-name'>{t('Resource name')}</Label>
-          <Input
-            id='reconcile-resource-name'
-            value={resourceName}
-            onChange={(event) => setResourceName(event.target.value)}
-          />
-        </div>
-        <div className='space-y-1'>
-          <Label htmlFor='reconcile-record-id'>
-            {t('Reconciliation ID (optional)')}
-          </Label>
-          <Input
-            id='reconcile-record-id'
-            type='number'
-            min='1'
-            value={reconcileId}
-            onChange={(event) => setReconcileId(event.target.value)}
-          />
-        </div>
-        <div className='sm:col-span-2'>
-          <Button type='submit' disabled={submitting}>
-            {t('Bind deployment to tenant')}
-          </Button>
-        </div>
-      </form>
+      <CardContent className='space-y-6'>
+        <form
+          className='grid gap-4 sm:grid-cols-2'
+          onSubmit={(event) => void handleBindSubmit(event)}
+        >
+          <div className='space-y-1.5'>
+            <Label htmlFor='reconcile-tenant-id'>{t('Tenant')}</Label>
+            <Select
+              value={targetTenantId}
+              onValueChange={(value) => {
+                if (value !== null) setTargetTenantId(value)
+              }}
+            >
+              <SelectTrigger id='reconcile-tenant-id' className='w-full'>
+                <SelectValue placeholder={t('Select tenant')}>
+                  {selectedTenant
+                    ? `${selectedTenant.name} (${selectedTenant.slug})`
+                    : t('Select tenant')}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {props.tenants.map((tenant) => (
+                  <SelectItem key={tenant.id} value={String(tenant.id)}>
+                    {tenant.name} ({tenant.slug})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className='space-y-1.5'>
+            <Label htmlFor='reconcile-external-id'>
+              {t('External deployment ID')}
+            </Label>
+            <Input
+              id='reconcile-external-id'
+              value={externalId}
+              onChange={(event) => setExternalId(event.target.value)}
+              placeholder='dep-...'
+            />
+          </div>
+          <div className='space-y-1.5'>
+            <Label htmlFor='reconcile-resource-name'>
+              {t('Resource name')}
+            </Label>
+            <Input
+              id='reconcile-resource-name'
+              value={resourceName}
+              onChange={(event) => setResourceName(event.target.value)}
+            />
+          </div>
+          <div className='space-y-1.5'>
+            <Label htmlFor='reconcile-record-id'>
+              {t('Reconciliation ID (optional)')}
+            </Label>
+            <Input
+              id='reconcile-record-id'
+              type='number'
+              min='1'
+              value={reconcileId}
+              onChange={(event) => setReconcileId(event.target.value)}
+            />
+          </div>
+          <div className='sm:col-span-2'>
+            <Button type='submit' disabled={submitting}>
+              {t('Bind deployment to tenant')}
+            </Button>
+          </div>
+        </form>
 
-      <div className='space-y-2'>
-        <div className='flex items-center gap-3'>
-          <Label htmlFor='reconcile-status-filter'>{t('Status')}</Label>
-          <Select
-            value={statusFilter}
-            onValueChange={(value) => {
-              if (value !== null) {
-                setStatusFilter(value)
-                setPage(1)
-              }
-            }}
-          >
-            <SelectTrigger id='reconcile-status-filter' className='w-48'>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {STATUS_OPTIONS.map((status) => (
-                <SelectItem key={status} value={status}>
-                  {getStatusLabel(status)}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
+        <div className='space-y-3 border-t pt-4'>
+          <div className='flex items-center gap-3'>
+            <Label htmlFor='reconcile-status-filter'>{t('Status')}</Label>
+            <Select
+              value={statusFilter}
+              onValueChange={(value) => {
+                if (value !== null) {
+                  setStatusFilter(value)
+                  setPage(1)
+                }
+              }}
+            >
+              <SelectTrigger id='reconcile-status-filter' className='w-48'>
+                <SelectValue>{getStatusLabel(statusFilter)}</SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {STATUS_OPTIONS.map((status) => (
+                  <SelectItem key={status} value={status}>
+                    {getStatusLabel(status)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
 
         <div className='space-y-2'>
           {items.map((record) => (
@@ -427,7 +445,8 @@ export function DeploymentReconciliationSection(
             </Button>
           </div>
         )}
-      </div>
-    </section>
+        </div>
+      </CardContent>
+    </Card>
   )
 }
